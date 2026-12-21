@@ -1,0 +1,35 @@
+// Keeps the app itself available offline. Task data never passes through here:
+// requests to Todoist always go straight to the network.
+const VERSION = 'keel-v1';
+const SHELL = [
+  './', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'js/data.js', 'js/demo.js',
+  'fonts/bricolage-latin.woff2', 'fonts/atkinson-latin.woff2', 'fonts/atkinson-latin-ext.woff2',
+  'icons/icon.svg', 'icons/icon-192.png', 'manifest.webmanifest',
+];
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  // Fresh copy first so updates arrive; the saved copy covers being offline.
+  e.respondWith(
+    fetch(e.request)
+      .then((res) => {
+        const copy = res.clone();
+        caches.open(VERSION).then((c) => c.put(e.request, copy));
+        return res;
+      })
+      .catch(() => caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || caches.match('index.html'))),
+  );
+});

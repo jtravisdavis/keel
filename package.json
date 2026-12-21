@@ -1,0 +1,13 @@
+{
+  "name": "keel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A calm front end for Todoist: what to do now, and proof that nothing is lost.",
+  "scripts": {
+    "start": "python3 -m http.server 8765",
+    "test": "node --test tests/core.test.mjs",
+    "test:e2e": "node --test tests/e2e.test.mjs",
+    "test:all": "node --test tests/*.test.mjs"
+  }
+}

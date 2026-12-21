@@ -1,0 +1,452 @@
+// End-to-end checks in a real browser, against a stand-in for Todoist.
+// They prove the promise the app makes: nothing typed or changed here is lost.
+
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname, join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
+
+let server;
+let browser;
+let base;
+
+before(async () => {
+  server = http.createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://x').pathname;
+    try {
+      const body = await readFile(join(ROOT, path === '/' ? 'index.html' : path));
+      res.writeHead(200, { 'content-type': TYPES[extname(path)] || 'text/html' });
+      res.end(body);
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise((r) => server.listen(0, r));
+  base = `http://localhost:${server.address().port}/`;
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser.close();
+  server.close();
+});
+
+const pad = (n) => String(n).padStart(2, '0');
+const day = (offset = 0) => {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+// A small in-memory Todoist. It records every request so tests can inspect them.
+function fakeTodoist() {
+  let n = 0;
+  let version = 0;
+  const items = [];
+  const seenUuids = new Set();
+  const api = { items, requests: [], offline: false, refuse: null, hideFromQuick: new Set(), token: 'good-token' };
+  const stamp = (t) => {
+    version += 1;
+    t._v = version;
+    t.updated_at = new Date().toISOString();
+  };
+  api.add = (content, o = {}) => {
+    const t = {
+      id: `id${(n += 1)}`,
+      content,
+      description: o.description || '',
+      labels: o.labels || [],
+      due: o.day === undefined ? null : { date: o.day, string: o.every || '', is_recurring: Boolean(o.every), lang: 'en' },
+      deadline: null,
+      duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
+      priority: o.priority || 1,
+      parent_id: o.parent || null,
+      checked: false,
+      is_deleted: false,
+      added_at: new Date(Date.now() - 5 * 86400000).toISOString(),
+    };
+    stamp(t);
+    items.push(t);
+    return t;
+  };
+  api.open = () => items.filter((t) => !t.checked && !t.is_deleted);
+  const clean = (t) => {
+    const { _v, ...rest } = t;
+    return rest;
+  };
+
+  api.handle = async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const headers = req.headers();
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS' };
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (api.offline) return route.abort('internetdisconnected');
+    const body = req.postData() ? JSON.parse(req.postData()) : null;
+    api.requests.push({ path: url.pathname, body, auth: headers.authorization, requestId: headers['x-request-id'] });
+    const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (headers.authorization !== `Bearer ${api.token}`) return json(401, { error: 'bad token' });
+
+    if (url.pathname === '/api/v1/sync') {
+      if (body.commands) {
+        const out = { sync_status: {}, temp_id_mapping: {} };
+        for (const cmd of body.commands) {
+          if (api.refuse && api.refuse(cmd)) {
+            out.sync_status[cmd.uuid] = { error: 'Invalid argument value', error_code: 20, http_code: 400 };
+            continue;
+          }
+          if (!seenUuids.has(cmd.uuid)) {
+            seenUuids.add(cmd.uuid);
+            if (cmd.type === 'item_add') {
+              const t = api.add(cmd.args.content, { labels: cmd.args.labels, day: cmd.args.due ? cmd.args.due.date : undefined });
+              t.added_at = new Date().toISOString();
+              api.tempMap = { ...(api.tempMap || {}), [cmd.temp_id]: t.id };
+            } else if (cmd.type === 'item_update') {
+              const t = items.find((x) => x.id === cmd.args.id);
+              if (t) {
+                const { id, ...changes } = cmd.args;
+                if (changes.due) changes.due = { string: '', is_recurring: false, lang: 'en', ...changes.due };
+                Object.assign(t, changes);
+                stamp(t);
+              }
+            }
+          }
+          if (cmd.temp_id && api.tempMap && api.tempMap[cmd.temp_id]) out.temp_id_mapping[cmd.temp_id] = api.tempMap[cmd.temp_id];
+          out.sync_status[cmd.uuid] = 'ok';
+        }
+        return json(200, out);
+      }
+      const full = body.sync_token === '*';
+      const since = full ? 0 : Number(body.sync_token);
+      const changed = full ? api.open() : items.filter((t) => t._v > since && !api.hideFromQuick.has(t.id));
+      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [] });
+    }
+    const m = url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/(close|reopen)$/);
+    if (m) {
+      const t = items.find((x) => x.id === m[1]);
+      if (!t) return json(404, { error: 'not found' });
+      if (!seenUuids.has(headers['x-request-id'])) {
+        seenUuids.add(headers['x-request-id']);
+        if (m[2] === 'close') {
+          if (t.due && t.due.is_recurring) t.due = { ...t.due, date: day(30) };
+          else t.checked = true;
+        } else t.checked = false;
+        stamp(t);
+      }
+      return route.fulfill({ status: 204, headers: cors });
+    }
+    return json(404, { error: 'unknown' });
+  };
+  return api;
+}
+
+async function open(api, { signIn = true } = {}) {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await ctx.route('https://api.todoist.com/**', api.handle);
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base);
+  if (signIn) {
+    await page.fill('#token', api.token);
+    await page.click('#signin-form button[type="submit"]');
+    await page.waitForSelector('.tabs');
+    await page.click('[data-mode="all"]');
+  }
+  return { ctx, page, errors };
+}
+
+const settle = (page) => page.waitForTimeout(700);
+const pill = (page) => page.locator('.pill').innerText();
+
+test('connects with the token and accounts for every open task', async () => {
+  const api = fakeTodoist();
+  api.add('Reply to Dana', { day: day(0), labels: ['work'] });
+  api.add('Pay rent', { day: day(0), labels: ['personal'] });
+  api.add('Carried task', { day: day(-3), labels: ['work'] });
+  const parent = api.add('Birthday', { day: day(20), labels: ['personal'] });
+  api.add('Gift idea', { parent: parent.id });
+  api.add('Loose note');
+  api.add('Waiting on Lena', { day: day(2), labels: ['work', 'waiting'] });
+  const { ctx, page, errors } = await open(api);
+  assert.equal(api.requests[0].auth, 'Bearer good-token');
+  assert.equal(api.requests[0].body.sync_token, '*');
+  assert.match(await pill(page), /All 7 in place/);
+  await page.click('.tab[data-view="ledger"]');
+  assert.equal(await page.locator('.statement .big').innerText(), '7');
+  const cells = await page.locator('.sums td').allInnerTexts();
+  assert.deepEqual(cells, ['3', '1', '2', '1', '7'], 'due now, waiting, ahead, no date, total');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a wrong token is refused with a plain message and nothing is stored', async () => {
+  const api = fakeTodoist();
+  const { ctx, page } = await open(api, { signIn: false });
+  await page.fill('#token', 'wrong');
+  await page.click('#signin-form button[type="submit"]');
+  await page.waitForSelector('.warn-text');
+  assert.match(await page.locator('.warn-text').innerText(), /did not accept the key/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), null);
+  await ctx.close();
+});
+
+test('finishing a task closes it in Todoist once, and Undo brings it back', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Reply to Dana', { day: day(0), labels: ['work'] });
+  api.add('Second task', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click(`[data-row="${t.id}"] .lead-actions [data-act="done"]`);
+  await settle(page);
+  const closes = api.requests.filter((r) => r.path.endsWith('/close'));
+  assert.equal(closes.length, 1);
+  assert.ok(closes[0].requestId, 'the request carries an id so a retry cannot repeat it');
+  assert.equal(t.checked, true);
+  assert.match(await pill(page), /All 1 in place/);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(t.checked, false);
+  assert.match(await pill(page), /All 2 in place/);
+  await ctx.close();
+});
+
+test('a captured task reaches Todoist with a side and a date, and survives a reload', async () => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('[data-mode="personal"]');
+  await page.fill('#capture', 'Pickup laundry');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  const added = api.items.find((t) => t.content === 'Pickup laundry');
+  assert.ok(added, 'Todoist has the task');
+  assert.deepEqual(added.labels, ['personal']);
+  assert.equal(added.due.date, day(0), 'it always gets a date so it comes back');
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  assert.equal(await page.locator('.title', { hasText: 'Pickup laundry' }).count(), 1);
+  assert.equal(api.items.filter((t) => t.content === 'Pickup laundry').length, 1, 'no duplicate');
+  await ctx.close();
+});
+
+test('offline: changes wait on the device, survive a reload, then send exactly once', async () => {
+  const api = fakeTodoist();
+  const first = api.add('Finish me offline', { day: day(0), labels: ['work'] });
+  api.add('Stay', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  api.offline = true;
+  await page.fill('#capture', 'Thought while offline');
+  await page.press('#capture', 'Enter');
+  await page.click(`[data-row="${first.id}"] [data-act="done"]`);
+  await settle(page);
+  assert.match(await pill(page), /Offline\. 2 changes saved here/);
+  assert.equal(await page.locator('.title', { hasText: 'Thought while offline' }).count(), 1, 'shown at once');
+
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.equal(await page.locator('.title', { hasText: 'Thought while offline' }).count(), 1, 'still there after a reload with no connection');
+  assert.equal(await page.locator('.title', { hasText: 'Finish me offline' }).count(), 0, 'the finished task stays finished');
+  assert.equal(api.items.some((t) => t.content === 'Thought while offline'), false, 'not sent yet');
+
+  api.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.equal(api.items.filter((t) => t.content === 'Thought while offline').length, 1, 'sent exactly once');
+  assert.equal(first.checked, true);
+  assert.match(await pill(page), /All 2 in place/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  await ctx.close();
+});
+
+test('a change Todoist refuses is kept in the Ledger, not dropped', async () => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: day(0), labels: ['work'] });
+  api.refuse = (cmd) => cmd.type === 'item_add';
+  const { ctx, page } = await open(api);
+  await page.fill('#capture', 'Refused thought');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  assert.match(await pill(page), /1 change refused/);
+  await page.click('.pill');
+  assert.match(await page.locator('.failed').innerText(), /Add "Refused thought"/);
+  api.refuse = null;
+  await page.click('[data-act="retry"]');
+  await settle(page);
+  assert.equal(api.items.filter((t) => t.content === 'Refused thought').length, 1, 'Try again sends it');
+  assert.match(await pill(page), /All 2 in place/);
+  await ctx.close();
+});
+
+test('a full recount finds a task the quick updates missed', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  const hidden = api.add('Added elsewhere and missed', { day: day(0), labels: ['work'] });
+  api.hideFromQuick.add(hidden.id);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.match(await pill(page), /All 1 in place/, 'the quick update did not see it');
+  await page.click('.pill');
+  await page.click('[data-act="recount"]');
+  await settle(page);
+  assert.match(await pill(page), /All 2 in place/);
+  assert.match(await page.locator('.log').innerText(), /Corrected 1/);
+  await ctx.close();
+});
+
+test('moving a repeating task keeps it repeating', async () => {
+  const api = fakeTodoist();
+  const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every 22nd' });
+  const { ctx, page } = await open(api);
+  await page.click(`[data-row="${rent.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="move"][data-days="1"]');
+  await settle(page);
+  assert.equal(rent.due.date, day(1));
+  assert.equal(rent.due.is_recurring, true);
+  assert.equal(rent.due.string, 'every 22nd');
+  await ctx.close();
+});
+
+test('waiting, deep work and work or personal are saved as Todoist labels', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Sent the proposal to Sam', { day: day(0) });
+  const { ctx, page } = await open(api);
+  await page.click(`[data-row="${t.id}"] [data-act="toggle"]`);
+  await page.click(`[data-row="${t.id}"] .detail [data-act="deep"]`);
+  await settle(page);
+  assert.ok(t.labels.includes('deep'));
+  await page.click('.tab[data-view="deep"]');
+  assert.equal(await page.locator('.deep-row').count(), 1);
+  await page.click('.deep-row [data-act="sheet-block"]');
+  await page.fill('#block-form [name="time"]', '09:30');
+  await page.click('#block-form label:has(input[value="90"])');
+  await page.click('#block-form button[type="submit"]');
+  await settle(page);
+  assert.equal(t.due.date, `${day(0)}T09:30:00`);
+  assert.deepEqual(t.duration, { amount: 90, unit: 'minute' });
+  assert.match(await page.locator('.sheet a.button').getAttribute('href'), /calendar\.google\.com/);
+  await page.click('[data-act="close-sheet"]');
+  await page.click('.deep-row [data-act="toggle"]');
+  await page.click('.deep-row .detail [data-act="waiting"]');
+  await settle(page);
+  assert.ok(t.labels.includes('waiting'));
+  assert.equal(t.due.date, day(3), 'it comes back in 3 days to check');
+  await page.click('.tab[data-view="waiting"]');
+  assert.equal(await page.locator('.wait').count(), 1);
+  await page.click('.wait [data-act="sheet-area"]');
+  await page.click('.sheet [data-act="area"][data-area="personal"]');
+  await settle(page);
+  assert.ok(t.labels.includes('personal') && !t.labels.includes('work'));
+  await ctx.close();
+});
+
+test('dropping keeps the task in Todoist history with a label, and can be undone', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Maybe never', { day: day(-6), labels: ['work'] });
+  api.add('Keep', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click(`[data-row="${t.id}"] [data-act="toggle"]`);
+  await page.click(`[data-row="${t.id}"] .detail [data-act="drop"]`);
+  await settle(page);
+  assert.equal(t.checked, true);
+  assert.ok(t.labels.includes('dropped'));
+  assert.equal(t.is_deleted, false, 'nothing is ever deleted');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(t.checked, false);
+  assert.equal(t.labels.includes('dropped'), false);
+  await ctx.close();
+});
+
+test('carried tasks are sorted one at a time and nothing is shown in red', async () => {
+  const api = fakeTodoist();
+  const a = api.add('Old A', { day: day(-5), labels: ['work'] });
+  const b = api.add('Old B', { day: day(-4), labels: ['work'] });
+  const c = api.add('Old C', { day: day(-3), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('[data-act="sweep"][data-kind="carried"]');
+  await page.click('[data-do="tomorrow"]');
+  await page.click('[data-do="week"]');
+  await page.click('[data-do="today"]');
+  await settle(page);
+  assert.equal(a.due.date, day(1));
+  assert.equal(b.due.date, day(7));
+  assert.equal(c.due.date, day(0));
+  assert.match(await page.locator('.over-title').innerText(), /All sorted/);
+  await page.click('[data-act="sweep-close"]');
+  const reds = await page.evaluate(() => [...document.querySelectorAll('*')].filter((el) => {
+    const m = getComputedStyle(el).color.match(/\d+/g).map(Number);
+    return m[0] > 170 && m[1] < 90 && m[2] < 90;
+  }).length);
+  assert.equal(reds, 0);
+  await ctx.close();
+});
+
+test('a burst walks through tasks one at a time and records what was done', async () => {
+  const api = fakeTodoist();
+  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
+  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3 });
+  const three = api.add('Three', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('[data-act="burst"]');
+  assert.match(await page.locator('.over-title').innerText(), /One/);
+  await page.click('[data-do="done"]');
+  await page.click('[data-do="tomorrow"]');
+  await page.click('[data-do="skip"]');
+  await settle(page);
+  assert.match(await page.locator('.over-title').innerText(), /1 task done/);
+  assert.equal(one.checked, true);
+  assert.equal(two.due.date, day(1));
+  assert.equal(three.checked, false);
+  await ctx.close();
+});
+
+test('welcome back shows after days away and says nothing was lost', async () => {
+  const api = fakeTodoist();
+  api.add('Carried', { day: day(-2), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  // Leaving the page stamps the time, so set the old stamp as the next page starts.
+  await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
+  await page.reload();
+  await page.waitForSelector('.over-title');
+  assert.match(await page.locator('.over-title').innerText(), /Nothing was lost/);
+  assert.match(await page.locator('.facts').innerText(), /1 task passed its date and moved forward/);
+  await ctx.close();
+});
+
+test('a Claude session task copies the phrase and opens the thread', async () => {
+  const api = fakeTodoist();
+  api.add('Weekly review: open Planning and say "weekly review"', { day: day(0), labels: ['work'], description: 'https://claude.ai/code/project/abc' });
+  const { ctx, page } = await open(api);
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const [popup] = await Promise.all([ctx.waitForEvent('page'), page.click('[data-act="claude"]')]);
+  assert.match(popup.url(), /claude\.ai\/code\/project\/abc/);
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'weekly review');
+  assert.match(await page.locator('.claude').innerText(), /Say “weekly review” in Planning/);
+  await ctx.close();
+});
+
+test('the sample tasks run without any network and all have a place', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  let calls = 0;
+  await ctx.route('https://api.todoist.com/**', (route) => {
+    calls += 1;
+    route.abort();
+  });
+  const page = await ctx.newPage();
+  await page.goto(base);
+  await page.click('[data-act="demo"]');
+  await page.waitForSelector('.tabs');
+  assert.match(await pill(page), /All \d+ in place/);
+  assert.equal(calls, 0);
+  await ctx.close();
+});

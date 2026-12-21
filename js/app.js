@@ -1,0 +1,1150 @@
+import {
+  LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
+  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, parseCapture, waitingWho, waitingSince,
+  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried,
+} from './core.js';
+import { createStore } from './data.js';
+
+// ---------- small helpers ----------
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// Todoist task text can hold links and bold. Everything else is shown as plain text.
+function inline(text) {
+  let out = esc(text);
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (m, pre, url) => {
+    let host = url;
+    try {
+      host = new URL(url.replace(/&amp;/g, '&')).hostname.replace(/^www\./, '');
+    } catch {
+      host = url;
+    }
+    return `${pre}<a href="${url}" target="_blank" rel="noopener">${host}</a>`;
+  });
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  return out;
+}
+const block = (text) => inline(text).replace(/\n/g, '<br>');
+
+const local = {
+  get(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    localStorage.setItem(key, JSON.stringify(value));
+  },
+};
+
+// ---------- state ----------
+
+const settings = { ...DEFAULT_SETTINGS, ...local.get('keel.settings.v1', {}) };
+const saveSettings = () => local.set('keel.settings.v1', settings);
+
+const ui = {
+  view: 'now',
+  restOpen: false,
+  open: new Set(),
+  sheet: null,
+  sweep: null,
+  burst: null,
+  welcome: null,
+  search: '',
+  toast: null,
+  captureArea: null,
+  signInError: '',
+  leaving: new Set(),
+};
+
+const store = createStore({ onChange: () => render({ background: true }) });
+
+function currentMode() {
+  const o = local.get('keel.mode', null);
+  if (o && new Date(o.until) > new Date()) return o.mode;
+  return autoMode(new Date(), settings);
+}
+function setMode(mode) {
+  const now = new Date();
+  if (mode === autoMode(now, settings)) localStorage.removeItem('keel.mode');
+  else local.set('keel.mode', { mode, until: nextBoundary(now, settings).toISOString() });
+  ui.captureArea = null;
+  render();
+}
+
+let model = null;
+function compute() {
+  const today = dayString(new Date());
+  const rows = derive(store.items, store.notes, today, settings);
+  model = { today, rows, audit: audit(rows, today), mode: currentMode() };
+  return model;
+}
+
+// ---------- actions on tasks ----------
+
+function dueFor(item, day, time = null) {
+  const date = time ? `${day}T${time}:00` : day;
+  if (item && item.due && item.due.is_recurring) {
+    return { date, string: item.due.string, is_recurring: true, lang: item.due.lang || 'en' };
+  }
+  return { date };
+}
+
+function toast(text, undo = null) {
+  clearTimeout(toast.timer);
+  ui.toast = { text, undo };
+  toast.timer = setTimeout(() => {
+    ui.toast = null;
+    renderToast();
+  }, undo ? 7000 : 3500);
+  renderToast();
+}
+
+function animateOut(id, then) {
+  const el = document.querySelector(`[data-row="${CSS.escape(id)}"]`);
+  if (!el || reducedMotion()) return then();
+  el.classList.add('is-leaving');
+  setTimeout(then, 260);
+}
+
+const actions = {
+  done(id) {
+    const row = model.rows.get(id);
+    if (!row) return;
+    animateOut(id, () => {
+      const snap = store.close(id);
+      bump('done');
+      toast(row.recurring ? 'Done. It will come back on its next date.' : 'Done.', () => store.restore(snap));
+    });
+  },
+  move(id, day, label) {
+    const item = store.item(id);
+    if (!item) return;
+    const before = store.snapshot(id);
+    animateOut(id, () => {
+      store.update(id, { due: dueFor(item, day) }, `Move "${item.content}"`);
+      toast(`Moved to ${label || relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due }, 'Undo move'));
+    });
+  },
+  waiting(id, days = 3) {
+    const item = store.item(id);
+    if (!item) return;
+    const before = store.snapshot(id);
+    const day = addDays(model.today, days);
+    const labels = [...new Set([...(item.labels || []), LABEL.waiting])];
+    store.update(id, { labels, due: dueFor(item, day) }, `Waiting: "${item.content}"`);
+    toast(`In Waiting. It comes back ${relativeDay(day, model.today)} if nothing arrives.`, () =>
+      store.update(id, { labels: before.labels, due: before.due }, 'Undo waiting'));
+  },
+  notWaiting(id) {
+    const item = store.item(id);
+    if (!item) return;
+    store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.waiting) }, 'Not waiting');
+  },
+  confirmWaiting(id) {
+    const item = store.item(id);
+    if (!item) return;
+    store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.waiting])] }, 'Confirm waiting');
+  },
+  nudged(id, days = 3) {
+    const item = store.item(id);
+    if (!item) return;
+    const before = store.snapshot(id);
+    const day = addDays(model.today, days);
+    store.update(id, { due: dueFor(item, day) }, `Nudged: "${item.content}"`);
+    toast(`Nudge noted. Next check ${relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due }, 'Undo nudge'));
+  },
+  area(id, area) {
+    const item = store.item(id);
+    if (!item) return;
+    const labels = (item.labels || []).filter((l) => l !== LABEL.work && l !== LABEL.personal);
+    labels.push(area);
+    store.update(id, { labels }, `Sort "${item.content}" as ${area}`);
+  },
+  deep(id, on) {
+    const item = store.item(id);
+    if (!item) return;
+    const labels = (item.labels || []).filter((l) => l !== LABEL.deep);
+    if (on) labels.push(LABEL.deep);
+    store.update(id, { labels }, on ? 'Mark as deep work' : 'Not deep work');
+  },
+  drop(id) {
+    const row = model.rows.get(id);
+    const item = store.item(id);
+    if (!row || !item) return;
+    const snap = store.snapshot(id);
+    animateOut(id, () => {
+      if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
+      store.close(id, `Drop "${item.content}"`);
+      toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your Todoist history.', () => store.restore(snap));
+    });
+  },
+  block(id, day, time, minutes) {
+    const item = store.item(id);
+    if (!item) return;
+    store.update(id, { due: dueFor(item, day, time), duration: { amount: minutes, unit: 'minute' } }, `Block time for "${item.content}"`);
+  },
+  capture(text) {
+    const mode = model.mode;
+    const fallback = ui.captureArea || (mode === 'all' ? autoMode(new Date(), settings) : mode);
+    const parsed = parseCapture(text, model.today, fallback);
+    if (!parsed.content) return;
+    store.add({ content: parsed.content, labels: [parsed.area], day: parsed.day });
+    toast(`Added to ${parsed.area}, ${relativeDay(parsed.day, model.today)}.`);
+  },
+};
+
+// A small local tally so a burst day shows what got done. Resets each day.
+function bump(kind) {
+  const today = dayString(new Date());
+  const t = local.get('keel.tally', { day: today, done: 0 });
+  const tally = t.day === today ? t : { day: today, done: 0 };
+  if (kind === 'done') tally.done += 1;
+  local.set('keel.tally', tally);
+}
+function doneToday() {
+  const t = local.get('keel.tally', null);
+  return t && t.day === dayString(new Date()) ? t.done : 0;
+}
+
+// ---------- pieces of screen ----------
+
+function areaTag(row, mode) {
+  if (row.areaGuessed) {
+    return `<button class="tag tag-guess" data-act="sheet-area" data-id="${esc(row.id)}" title="Sorted by guess. Tap to confirm or change.">${row.area === 'work' ? 'Work' : 'Personal'}?</button>`;
+  }
+  if (mode === 'all') return `<span class="tag">${row.area === 'work' ? 'Work' : 'Personal'}</span>`;
+  return '';
+}
+
+function metaBits(row, { showDay = false } = {}) {
+  const bits = [];
+  if (showDay && row.day) bits.push(`<span>${esc(relativeDay(row.day, model.today))}${row.time ? ` ${row.time}` : ''}</span>`);
+  if (row.minutes) bits.push(`<span>${formatMinutes(row.minutes)}</span>`);
+  if (row.deadline) bits.push(`<span class="deadline">Deadline ${esc(relativeDay(row.deadline, model.today))}</span>`);
+  if (row.recurring) bits.push('<span>Repeats</span>');
+  if (row.children.length) bits.push(`<span>${plural(row.children.length, 'item')} inside</span>`);
+  if (row.pending) bits.push('<span class="saving">Saving</span>');
+  return bits.join('');
+}
+
+function claudeLine(row) {
+  if (!row.claude) return '';
+  const c = row.claude;
+  const say = c.phrase ? `Say “${esc(c.phrase)}”${c.project ? ` in ${esc(c.project)}` : ''}` : 'Has a Claude session';
+  return `<button class="claude" data-act="claude" data-id="${esc(row.id)}"><span class="claude-mark" aria-hidden="true"></span>${say}<span class="claude-go">Open</span></button>`;
+}
+
+function detail(row) {
+  const kids = row.children.map((id) => model.rows.get(id)).filter(Boolean);
+  return `
+    <div class="detail">
+      ${row.description ? `<p class="desc">${block(row.description)}</p>` : ''}
+      ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span></li>`).join('')}</ul>` : ''}
+      <div class="choices">
+        ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
+        <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
+        <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
+        <button data-act="sheet-later" data-id="${esc(row.id)}">Other</button>
+      </div>
+      <div class="choices quiet">
+        ${row.waiting && !row.waitingGuessed ? `<button data-act="not-waiting" data-id="${esc(row.id)}">Stop waiting</button>` : `<button data-act="waiting" data-id="${esc(row.id)}">Waiting on someone</button>`}
+        <button data-act="deep" data-id="${esc(row.id)}" data-on="${row.labels.includes(LABEL.deep) ? '0' : '1'}">${row.labels.includes(LABEL.deep) ? 'Not deep work' : 'Needs a block of time'}</button>
+        <button data-act="sheet-area" data-id="${esc(row.id)}">${row.area === 'work' ? 'Work' : 'Personal'}</button>
+        <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop'}</button>
+        <a href="https://app.todoist.com/app/task/${esc(row.id)}" target="_blank" rel="noopener">Todoist</a>
+      </div>
+    </div>`;
+}
+
+function taskRow(row, { reason = true, showDay = false, number = null, lead = false } = {}) {
+  const open = ui.open.has(row.id);
+  return `
+    <li class="task${lead ? ' lead' : ''}${open ? ' is-open' : ''}" data-row="${esc(row.id)}">
+      <div class="task-line">
+        ${number ? `<span class="rank" aria-hidden="true">${number}</span>` : ''}
+        <button class="check" data-act="done" data-id="${esc(row.id)}" aria-label="Finish ${esc(row.content)}"></button>
+        <div class="task-body">
+          <button class="title" data-act="toggle" data-id="${esc(row.id)}" aria-expanded="${open}">${inline(row.content)}</button>
+          ${reason ? `<p class="reason${row.why ? ' from-claude' : ''}">${esc(row.reason)}</p>` : ''}
+          <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}</p>
+          ${claudeLine(row)}
+          ${lead ? `<div class="lead-actions"><button class="primary" data-act="done" data-id="${esc(row.id)}">Done</button><button data-act="sheet-later" data-id="${esc(row.id)}">Not now</button></div>` : ''}
+        </div>
+      </div>
+      ${open ? detail(row) : ''}
+    </li>`;
+}
+
+// ---------- views ----------
+
+function viewNow() {
+  const { rows, mode, today } = model;
+  const now = selectNow(rows, mode);
+  const waiting = selectWaiting(rows, mode, today);
+  const nudges = waiting.filter((w) => w.nudgeDue);
+  const unclear = selectUnclear(rows);
+  const carried = selectCarried(rows, mode);
+  const burstPool = [...now.top, ...now.rest];
+  const burstMinutes = burstPool.reduce((sum, r) => sum + (r.minutes || settings.burstMinutes), 0);
+  const finished = doneToday();
+
+  let top;
+  if (now.top.length) {
+    top = `<ol class="top">${now.top.map((r, i) => taskRow(r, { number: i + 1, lead: i === 0 })).join('')}</ol>`;
+  } else {
+    const next = selectAhead(rows, mode, today)[0];
+    top = `<div class="clear">
+        <h2>Nothing needs you right now.</h2>
+        <p>${next ? `Next up is ${esc(relativeDay(next.rows[0].day, today))}: ${inline(next.rows[0].content)}` : 'Add something below when it comes to mind.'}</p>
+      </div>`;
+  }
+
+  const deepPart = now.deep.length
+    ? `<section class="strip">
+        <h3>Deep work today</h3>
+        <ul class="plain">${now.deep.map((r) => deepRow(r)).join('')}</ul>
+      </section>`
+    : '';
+
+  const lines = [];
+  if (nudges.length) {
+    lines.push(`<button class="line" data-act="view" data-view="waiting"><strong>${plural(nudges.length, 'reply', 'replies')} to check on</strong><span>${esc(nudges.map((n) => waitingWho(n.content) || n.content).slice(0, 3).join(', '))}</span></button>`);
+  } else if (waiting.length) {
+    lines.push(`<button class="line" data-act="view" data-view="waiting"><strong>Waiting on ${plural(waiting.length, 'reply', 'replies')}</strong><span>Next check ${esc(relativeDay(waiting[0].day, today))}</span></button>`);
+  }
+  if (carried.length >= 3) {
+    lines.push(`<button class="line" data-act="sweep" data-kind="carried"><strong>${plural(carried.length, 'task')} carried over</strong><span>Sort them in about ${Math.max(1, Math.round(carried.length / 4))} min</span></button>`);
+  }
+  if (unclear.length) {
+    lines.push(`<button class="line" data-act="sweep" data-kind="unclear"><strong>${plural(unclear.length, 'note')} with no date</strong><span>Give each a day so it comes back</span></button>`);
+  }
+
+  const restPart = now.rest.length
+    ? `<section class="rest">
+        <button class="disclose" data-act="rest" aria-expanded="${ui.restOpen}">${ui.restOpen ? 'Hide' : 'Show'} ${plural(now.rest.length, 'more task')} for today</button>
+        ${ui.restOpen ? `<ul class="plain">${now.rest.map((r) => taskRow(r)).join('')}</ul>` : ''}
+      </section>`
+    : '';
+
+  const burstPart = burstPool.length >= 2
+    ? `<button class="burst-start" data-act="burst"><strong>Start a burst</strong><span>${plural(burstPool.length, 'task')} one at a time, about ${formatMinutes(burstMinutes)}</span></button>`
+    : '';
+
+  return `
+    <header class="day">
+      <h1>${esc(longDate(today))}</h1>
+      ${finished ? `<p class="tally">${plural(finished, 'thing')} done today</p>` : ''}
+    </header>
+    ${top}
+    ${deepPart}
+    ${lines.length ? `<section class="lines">${lines.join('')}</section>` : ''}
+    ${restPart}
+    ${burstPart}`;
+}
+
+function deepRow(r) {
+  const blocked = r.day === model.today && r.time;
+  return `
+    <li class="task deep-row${ui.open.has(r.id) ? ' is-open' : ''}" data-row="${esc(r.id)}">
+      <div class="task-line">
+        <button class="check" data-act="done" data-id="${esc(r.id)}" aria-label="Finish ${esc(r.content)}"></button>
+        <div class="task-body">
+          <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+          <p class="meta">${areaTag(r, model.mode)}<span>${r.minutes ? formatMinutes(r.minutes) : 'No length set'}</span>${blocked ? `<span>Blocked at ${r.time}</span>` : r.day > model.today ? `<span>${esc(relativeDay(r.day, model.today))}${r.time ? ` ${r.time}` : ''}</span>` : r.rolled ? `<span>Carried from ${esc(relativeDay(r.day, model.today))}</span>` : ''}${r.deadline ? `<span class="deadline">Deadline ${esc(relativeDay(r.deadline, model.today))}</span>` : ''}</p>
+          ${claudeLine(r)}
+        </div>
+        <button class="block-btn" data-act="sheet-block" data-id="${esc(r.id)}">${blocked ? 'Change' : 'Block time'}</button>
+      </div>
+      ${ui.open.has(r.id) ? detail(r) : ''}
+    </li>`;
+}
+
+function viewWaiting() {
+  const list = selectWaiting(model.rows, model.mode, model.today);
+  if (!list.length) {
+    return `<header class="day"><h1>Waiting</h1></header>
+      <div class="clear"><h2>You are not waiting on anyone.</h2><p>When you send something and need an answer, open the task and choose “Waiting on someone”. It will come back on the day you should check.</p></div>`;
+  }
+  const item = (r) => {
+    const who = waitingWho(r.content);
+    const since = waitingSince(r.content, r.addedAt);
+    return `
+      <li class="task wait${ui.open.has(r.id) ? ' is-open' : ''}" data-row="${esc(r.id)}">
+        <div class="task-line">
+          <div class="task-body">
+            ${who ? `<p class="who">${esc(who.charAt(0).toUpperCase() + who.slice(1))}</p>` : ''}
+            <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+            <p class="meta">${areaTag(r, model.mode)}${since ? `<span>Since ${esc(since)}</span>` : ''}<span>${r.nudgeDue ? 'Check today' : `Check ${esc(relativeDay(r.day, model.today))}`}</span></p>
+            <div class="choices">
+              <button data-act="done" data-id="${esc(r.id)}">They replied</button>
+              <button data-act="nudged" data-id="${esc(r.id)}">I nudged them</button>
+              <button data-act="sheet-later" data-id="${esc(r.id)}">Check later</button>
+              ${r.waitingGuessed ? `<button data-act="confirm-waiting" data-id="${esc(r.id)}">Keep in Waiting</button>` : ''}
+            </div>
+          </div>
+        </div>
+        ${ui.open.has(r.id) ? detail(r) : ''}
+      </li>`;
+  };
+  const due = list.filter((r) => r.nudgeDue);
+  const later = list.filter((r) => !r.nudgeDue);
+  return `
+    <header class="day"><h1>Waiting</h1><p class="tally">${plural(list.length, 'reply', 'replies')} you are waiting on</p></header>
+    ${due.length ? `<section><h3>Check today</h3><ul class="plain">${due.map(item).join('')}</ul></section>` : ''}
+    ${later.length ? `<section><h3>Not yet</h3><ul class="plain">${later.map(item).join('')}</ul></section>` : ''}`;
+}
+
+function viewDeep() {
+  const d = selectDeep(model.rows, model.mode, model.today);
+  const total = [...d.needsBlock, ...d.blockedToday, ...d.later].length;
+  if (!total) {
+    return `<header class="day"><h1>Deep work</h1></header>
+      <div class="clear"><h2>No deep work on the list.</h2><p>Work that needs a block of time lives here, apart from quick tasks. Open any task and choose “Needs a block of time”, or give it a length of ${settings.deepMinutes} minutes or more.</p></div>`;
+  }
+  const mins = [...d.needsBlock, ...d.blockedToday].reduce((s, r) => s + r.minutes, 0);
+  return `
+    <header class="day"><h1>Deep work</h1>${mins ? `<p class="tally">${formatMinutes(mins)} wanted today</p>` : ''}</header>
+    ${d.needsBlock.length ? `<section><h3>Needs a block</h3><ul class="plain">${d.needsBlock.map(deepRow).join('')}</ul></section>` : ''}
+    ${d.blockedToday.length ? `<section><h3>Blocked today</h3><ul class="plain">${d.blockedToday.map(deepRow).join('')}</ul></section>` : ''}
+    ${d.later.length ? `<section><h3>Coming up</h3><ul class="plain">${d.later.map(deepRow).join('')}</ul></section>` : ''}`;
+}
+
+function viewAhead() {
+  const groups = selectAhead(model.rows, model.mode, model.today);
+  if (!groups.length) {
+    return `<header class="day"><h1>Ahead</h1></header><div class="clear"><h2>Nothing is scheduled ahead.</h2><p>Tasks with a future date wait here and move to Now on their day.</p></div>`;
+  }
+  return `
+    <header class="day"><h1>Ahead</h1><p class="tally">These come to Now on their day. Nothing to do until then.</p></header>
+    ${groups.map((g) => `<section><h3>${g.label}</h3><ul class="plain ahead">${g.rows.map((r) => aheadRow(r)).join('')}</ul></section>`).join('')}`;
+}
+
+function aheadRow(r) {
+  return `
+    <li class="task${ui.open.has(r.id) ? ' is-open' : ''}" data-row="${esc(r.id)}">
+      <div class="task-line">
+        <span class="when">${esc(diffDays(r.day, model.today) <= 7 ? weekdayName(r.day).slice(0, 3) : shortDate(r.day))}</span>
+        <div class="task-body">
+          <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+          <p class="meta">${areaTag(r, model.mode)}${r.deep ? '<span>Deep work</span>' : ''}${metaBits(r)}</p>
+        </div>
+      </div>
+      ${ui.open.has(r.id) ? detail(r) : ''}
+    </li>`;
+}
+
+function timeAgo(iso) {
+  if (!iso) return 'never';
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 1440) return `${Math.round(mins / 60)} h ago`;
+  return `${Math.round(mins / 1440)} days ago`;
+}
+
+function viewLedger() {
+  const a = model.audit;
+  const unclear = selectUnclear(model.rows);
+  const carried = selectCarried(model.rows);
+  const q = ui.search.trim().toLowerCase();
+  const found = q
+    ? [...model.rows.values()].filter((r) => `${r.content} ${r.description}`.toLowerCase().includes(q)).slice(0, 30)
+    : [];
+  const rc = store.meta.lastRecount;
+
+  const statement = a.ok
+    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} in Todoist. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
+    : `<p class="statement warn"><span class="big">${a.homeless.length}</span> of ${a.total} tasks have no place on a screen. They are listed below so nothing is lost.</p>
+       <ul class="plain">${a.homeless.map((r) => `<li>${inline(r.content)}</li>`).join('')}</ul>`;
+
+  return `
+    <header class="day"><h1>Ledger</h1><p class="tally">Proof that nothing is lost.</p></header>
+    <section class="ledger-top">
+      ${statement}
+      <table class="sums">
+        <tbody>
+          <tr><th scope="row"><button data-act="view" data-view="now">Due now</button></th><td>${a.counts.now}</td></tr>
+          <tr><th scope="row"><button data-act="view" data-view="waiting">Waiting on someone</button></th><td>${a.counts.waiting}</td></tr>
+          <tr><th scope="row"><button data-act="view" data-view="ahead">Scheduled ahead</button></th><td>${a.counts.ahead}</td></tr>
+          <tr><th scope="row">No date yet</th><td>${a.counts.unclear}</td></tr>
+        </tbody>
+        <tfoot><tr><th scope="row">Total</th><td>${a.total}</td></tr></tfoot>
+      </table>
+      <p class="fine">${a.perArea.work} work, ${a.perArea.personal} personal. Items inside a task are counted with it.</p>
+      <p class="fine">${rc ? `Last full recount ${timeAgo(rc.at)}: ${rc.total} in Todoist${rc.missing || rc.extra ? `, ${rc.missing + rc.extra} corrected` : ', matched'}.` : 'No full recount yet.'}
+        <button class="link" data-act="recount">Recount now</button></p>
+    </section>
+
+    ${store.failed.length ? `<section><h3>Changes Todoist refused</h3>
+      <ul class="plain">${store.failed.map((op) => `<li class="failed"><p>${esc(op.label || op.kind)}</p><p class="fine">${esc(op.error || '')}</p><div class="choices"><button data-act="retry" data-id="${esc(op.uuid)}">Try again</button><button data-act="discard" data-id="${esc(op.uuid)}">Discard</button></div></li>`).join('')}</ul></section>` : ''}
+
+    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in Todoist. ${store.status.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+
+    ${carried.length ? `<section><h3>Carried over</h3>
+      <p>${plural(carried.length, 'task')} passed ${carried.length === 1 ? 'its' : 'their'} date and moved forward. The longest has waited ${plural(carried[0].rolled, 'day')}.</p>
+      <div class="choices"><button data-act="sweep" data-kind="carried">Sort them one by one</button></div></section>` : ''}
+
+    ${unclear.length ? `<section><h3>No date yet</h3>
+      <ul class="plain">${unclear.map((r) => taskRow(r, { reason: false })).join('')}</ul>
+      <div class="choices"><button data-act="sweep" data-kind="unclear">Give each a day</button></div></section>` : ''}
+
+    ${a.guessedArea ? `<section><h3>Sorted by guess</h3>
+      <p>${plural(a.guessedArea, 'task')} had no work or personal tag, so the app guessed.</p>
+      <div class="choices"><button data-act="sweep" data-kind="area">Confirm them one by one</button></div></section>` : ''}
+
+    ${a.oldest.length ? `<section><h3>Longest untouched</h3>
+      <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body"><button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button><p class="meta"><span>${!r.day ? 'No date' : r.day < model.today ? `Carried from ${esc(relativeDay(r.day, model.today))}` : `Comes up ${esc(relativeDay(r.day, model.today))}`}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
+
+    <section><h3>Find anything</h3>
+      <input class="field" type="search" id="search" placeholder="Search every open task" value="${esc(ui.search)}" autocomplete="off">
+      ${q ? `<ul class="plain">${found.length ? found.map((r) => taskRow(r, { reason: false, showDay: true })).join('') : '<li class="fine">No open task matches.</li>'}</ul>` : ''}
+    </section>
+
+    <section><h3>Recent activity</h3>
+      <ul class="plain log">${store.log.slice(0, 8).map((l) => `<li><span class="when">${esc(timeAgo(l.at))}</span><span>${esc(l.text)}</span></li>`).join('') || '<li class="fine">Nothing yet.</li>'}</ul>
+    </section>
+
+    <section><h3>Settings</h3>
+      <form id="settings-form" class="settings">
+        <label>Work hours start<input class="field" type="time" name="workStart" value="${esc(settings.workStart)}"></label>
+        <label>Work hours end<input class="field" type="time" name="workEnd" value="${esc(settings.workEnd)}"></label>
+        <label class="wide">Extra words that mean personal, separated by commas<input class="field" type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name"></label>
+        <button class="primary" type="submit">Save settings</button>
+      </form>
+      <div class="choices quiet">
+        <button data-act="welcome-preview">Show the welcome-back screen</button>
+        <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
+      </div>
+    </section>`;
+}
+
+// ---------- overlays: sheets, sweep, burst, welcome back ----------
+
+function sheetHtml() {
+  const s = ui.sheet;
+  if (!s) return '';
+  const row = model.rows.get(s.id);
+  if (!row) return '';
+  let body = '';
+  if (s.type === 'later') {
+    body = `
+      <h2>Not now</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
+        <button data-act="move" data-id="${esc(row.id)}" data-days="3">In 3 days, ${esc(weekdayName(addDays(model.today, 3)))}</button>
+        <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
+        <label class="pick">Pick a day<input type="date" id="pick-day" min="${model.today}" data-id="${esc(row.id)}"></label>
+        <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
+        <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+      </div>`;
+  } else if (s.type === 'area') {
+    body = `
+      <h2>Work or personal</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        <button data-act="area" data-id="${esc(row.id)}" data-area="work">Work</button>
+        <button data-act="area" data-id="${esc(row.id)}" data-area="personal">Personal</button>
+      </div>`;
+  } else if (s.type === 'block') {
+    const now = new Date();
+    const next = new Date(now.getTime() + 30 * 60000);
+    next.setMinutes(next.getMinutes() < 30 ? 30 : 60, 0, 0);
+    const startDefault = row.time || `${String(next.getHours()).padStart(2, '0')}:${String(next.getMinutes()).padStart(2, '0')}`;
+    const len = row.minutes || 60;
+    body = `
+      <h2>Block time</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <form id="block-form" data-id="${esc(row.id)}" class="stack">
+        <label>Day<input class="field" type="date" name="day" value="${row.day && row.day > model.today ? row.day : model.today}" min="${model.today}"></label>
+        <label>Start<input class="field" type="time" name="time" value="${esc(startDefault)}"></label>
+        <fieldset class="lengths"><legend>Length</legend>
+          ${[30, 45, 60, 90, 120, 180].map((m) => `<label><input type="radio" name="minutes" value="${m}" ${m === len || (m === 60 && ![30, 45, 60, 90, 120, 180].includes(len)) ? 'checked' : ''}><span>${formatMinutes(m)}</span></label>`).join('')}
+        </fieldset>
+        <button class="primary" type="submit">Save the block</button>
+      </form>`;
+  } else if (s.type === 'blocked') {
+    body = `
+      <h2>Blocked</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <p>${esc(relativeDay(s.day, model.today))} at ${esc(s.time)} for ${formatMinutes(s.minutes)}. Saved to Todoist.</p>
+      <div class="stack">
+        <a class="button" href="${esc(calendarLink(row, s))}" target="_blank" rel="noopener">Add it to Google Calendar</a>
+        <button data-act="close-sheet">Close</button>
+      </div>`;
+  }
+  return `<div class="scrim" data-act="close-sheet"></div><div class="sheet" role="dialog" aria-modal="true">${body}</div>`;
+}
+
+function calendarLink(row, s) {
+  const start = new Date(`${s.day}T${s.time}:00`);
+  const end = new Date(start.getTime() + s.minutes * 60000);
+  const f = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}00`;
+  const text = row.content.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(text)}&dates=${f(start)}/${f(end)}`;
+}
+
+function sweepHtml() {
+  const s = ui.sweep;
+  if (!s) return '';
+  const id = s.queue[s.i];
+  const row = id ? model.rows.get(id) : null;
+  const titles = { carried: 'Carried over', unclear: 'No date yet', area: 'Work or personal' };
+  if (!row) {
+    return `<div class="overlay"><div class="overlay-inner">
+      <p class="over-kicker">${titles[s.kind]}</p>
+      <h2 class="over-title">All sorted.</h2>
+      <p>${plural(s.handled, 'task')} decided. Each one has a day and a place.</p>
+      <div class="stack"><button class="primary" data-act="sweep-close">Back to ${ui.view === 'ledger' ? 'the Ledger' : 'Now'}</button></div>
+    </div></div>`;
+  }
+  let buttons;
+  if (s.kind === 'area') {
+    buttons = `<button data-act="sweep-do" data-do="work">Work</button><button data-act="sweep-do" data-do="personal">Personal</button>`;
+  } else {
+    buttons = `
+      <button data-act="sweep-do" data-do="today">Today</button>
+      <button data-act="sweep-do" data-do="tomorrow">Tomorrow</button>
+      <button data-act="sweep-do" data-do="week">Next week</button>
+      ${s.kind === 'carried' ? '<button data-act="sweep-do" data-do="waiting">Waiting on someone</button>' : ''}
+      <button class="soft" data-act="sweep-do" data-do="drop">${row.recurring ? 'Skip this time' : 'Drop it'}</button>`;
+  }
+  return `<div class="overlay"><div class="overlay-inner">
+    <p class="over-kicker">${titles[s.kind]}, ${s.i + 1} of ${s.queue.length}</p>
+    <h2 class="over-title">${inline(row.content)}</h2>
+    ${s.kind === 'carried' ? `<p>Was set for ${esc(relativeDay(row.day, model.today))}. ${row.deadline ? `Hard deadline ${esc(relativeDay(row.deadline, model.today))}.` : ''}</p>` : ''}
+    ${s.kind === 'area' ? `<p>The app guessed ${row.area}.</p>` : ''}
+    ${row.description ? `<p class="desc clamp">${block(row.description)}</p>` : ''}
+    <div class="stack">${buttons}</div>
+    <div class="choices quiet"><button data-act="sweep-do" data-do="skip">Decide later</button><button data-act="sweep-close">Stop</button></div>
+  </div></div>`;
+}
+
+function startSweep(kind) {
+  let queue = [];
+  if (kind === 'carried') queue = selectCarried(model.rows, ui.view === 'ledger' ? 'all' : model.mode).map((r) => r.id);
+  if (kind === 'unclear') queue = selectUnclear(model.rows).map((r) => r.id);
+  if (kind === 'area') queue = [...model.rows.values()].filter((r) => r.areaGuessed && !r.ridesWithParent).map((r) => r.id);
+  ui.sweep = { kind, queue, i: 0, handled: 0 };
+  ui.welcome = null;
+  render();
+}
+
+function sweepDo(what) {
+  const s = ui.sweep;
+  const id = s.queue[s.i];
+  const item = store.item(id);
+  const row = model.rows.get(id);
+  if (item && row) {
+    const setDay = (days) => store.update(id, { due: dueFor(item, addDays(model.today, days)) }, `Move "${item.content}"`);
+    if (what === 'today') setDay(0);
+    else if (what === 'tomorrow') setDay(1);
+    else if (what === 'week') setDay(7);
+    else if (what === 'waiting') {
+      store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.waiting])], due: dueFor(item, addDays(model.today, 3)) }, `Waiting: "${item.content}"`);
+    } else if (what === 'drop') {
+      if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
+      store.close(id, `Drop "${item.content}"`);
+    } else if (what === 'work' || what === 'personal') {
+      actions.area(id, what);
+    }
+    if (what !== 'skip') s.handled += 1;
+  }
+  s.i += 1;
+  render();
+}
+
+function burstHtml() {
+  const b = ui.burst;
+  if (!b) return '';
+  const id = b.queue[b.i];
+  const row = id ? model.rows.get(id) : null;
+  if (!row) {
+    const mins = Math.max(1, Math.round((Date.now() - b.startedAt) / 60000));
+    return `<div class="overlay burst"><div class="overlay-inner">
+      <p class="over-kicker">Burst finished</p>
+      <h2 class="over-title">${plural(b.done, 'task')} done in ${formatMinutes(mins)}.</h2>
+      <p>${b.skipped ? `${plural(b.skipped, 'task')} left for later. They are still on your list.` : 'Nothing was skipped.'}</p>
+      <div class="stack"><button class="primary" data-act="burst-close">Back to Now</button></div>
+    </div></div>`;
+  }
+  const left = Math.max(0, Math.round((b.endsAt - Date.now()) / 1000));
+  const mm = Math.floor(left / 60);
+  const ss = String(left % 60).padStart(2, '0');
+  const over = left === 0;
+  return `<div class="overlay burst"><div class="overlay-inner">
+    <p class="over-kicker">Burst, task ${b.i + 1} of ${b.queue.length}${b.done ? `. ${plural(b.done, 'task')} done.` : ''}</p>
+    <h2 class="over-title">${inline(row.content)}</h2>
+    <p class="reason">${esc(row.reason)}</p>
+    ${row.description ? `<p class="desc clamp">${block(row.description)}</p>` : ''}
+    ${claudeLine(row)}
+    <p class="clock${over ? ' is-over' : ''}" id="burst-clock" aria-live="off">${over ? 'Time is up. Done, or a bit longer?' : `${mm}:${ss}`}</p>
+    <div class="stack">
+      <button class="primary" data-act="burst-do" data-do="done">Done, next</button>
+      ${over ? '<button data-act="burst-do" data-do="more">5 more minutes</button>' : ''}
+      <button data-act="burst-do" data-do="skip">Skip for now</button>
+      <button data-act="burst-do" data-do="tomorrow">Not today, move to tomorrow</button>
+    </div>
+    <div class="choices quiet"><button data-act="burst-close">Stop the burst</button></div>
+  </div></div>`;
+}
+
+let burstTimer = null;
+function startBurst() {
+  const now = selectNow(model.rows, model.mode);
+  const queue = [...now.top, ...now.rest].map((r) => r.id);
+  if (!queue.length) return;
+  ui.burst = { queue, i: 0, done: 0, skipped: 0, startedAt: Date.now(), endsAt: 0 };
+  armBurst();
+  clearInterval(burstTimer);
+  burstTimer = setInterval(() => {
+    if (!ui.burst) return clearInterval(burstTimer);
+    const clock = $('#burst-clock');
+    const left = Math.max(0, Math.round((ui.burst.endsAt - Date.now()) / 1000));
+    if (left === 0 && clock && !clock.classList.contains('is-over')) return render();
+    if (clock && left > 0) clock.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+    return null;
+  }, 1000);
+  render();
+}
+function armBurst() {
+  const b = ui.burst;
+  const row = model.rows.get(b.queue[b.i]);
+  const minutes = row && row.minutes ? row.minutes : settings.burstMinutes;
+  b.endsAt = Date.now() + minutes * 60000;
+}
+function burstDo(what) {
+  const b = ui.burst;
+  const id = b.queue[b.i];
+  const item = store.item(id);
+  if (what === 'more') {
+    b.endsAt = Date.now() + 5 * 60000;
+    return render();
+  }
+  if (what === 'done' && item) {
+    store.close(id);
+    bump('done');
+    b.done += 1;
+  } else if (what === 'tomorrow' && item) {
+    store.update(id, { due: dueFor(item, addDays(model.today, 1)) }, `Move "${item.content}"`);
+    b.skipped += 1;
+  } else {
+    b.skipped += 1;
+  }
+  b.i += 1;
+  compute();
+  if (b.i < b.queue.length) armBurst();
+  return render();
+}
+
+function welcomeHtml() {
+  const w = ui.welcome;
+  if (!w) return '';
+  const facts = [];
+  if (w.added.length) facts.push(`<li><strong>${plural(w.added.length, 'new task')}</strong> arrived while you were away.</li>`);
+  if (w.carried.length) facts.push(`<li><strong>${plural(w.carried.length, 'task')}</strong> passed ${w.carried.length === 1 ? 'its' : 'their'} date and moved forward. Nothing was removed.</li>`);
+  if (w.deadlines.length) facts.push(`<li><strong>${plural(w.deadlines.length, 'hard deadline')}</strong> in the next 7 days. The first is ${esc(relativeDay(w.deadlines[0].deadline, model.today))}: ${inline(w.deadlines[0].content)}</li>`);
+  if (w.nudges.length) facts.push(`<li><strong>${plural(w.nudges.length, 'reply', 'replies')}</strong> to check on.</li>`);
+  if (!facts.length) facts.push('<li>Nothing changed while you were away.</li>');
+  return `<div class="overlay"><div class="overlay-inner">
+    <p class="over-kicker">Away ${plural(w.daysAway, 'day')}</p>
+    <h2 class="over-title">Welcome back. Nothing was lost.</h2>
+    <p>All ${model.audit.total} open tasks are accounted for. Here is what moved.</p>
+    <ul class="facts">${facts.join('')}</ul>
+    <div class="stack">
+      ${w.carried.length ? `<button class="primary" data-act="sweep" data-kind="carried">Sort the ${plural(w.carried.length, 'carried task')}, about ${Math.max(1, Math.round(w.carried.length / 4))} min</button>` : ''}
+      <button class="${w.carried.length ? '' : 'primary'}" data-act="welcome-close">Go to today's top 3</button>
+    </div>
+  </div></div>`;
+}
+
+// ---------- frame ----------
+
+function statusPill() {
+  const a = model.audit;
+  const st = store.status.state;
+  if (st === 'auth') return `<button class="pill warn" data-act="view" data-view="ledger">Todoist key stopped working</button>`;
+  if (store.failed.length) return `<button class="pill warn" data-act="view" data-view="ledger">${plural(store.failed.length, 'change')} refused</button>`;
+  if (st === 'offline') return `<button class="pill" data-act="view" data-view="ledger">Offline. ${store.outboxCount ? `${plural(store.outboxCount, 'change')} saved here.` : 'Showing your saved copy.'}</button>`;
+  if (!a.ok) return `<button class="pill warn" data-act="view" data-view="ledger">${a.homeless.length} without a place</button>`;
+  if (st === 'syncing' && !store.meta.lastSyncAt) return `<span class="pill">Counting your tasks</span>`;
+  return `<button class="pill ok" data-act="view" data-view="ledger"><span class="tick" aria-hidden="true"></span>All ${a.total} in place</button>`;
+}
+
+function frame(content) {
+  const { mode, rows, today } = model;
+  const waitingDue = selectWaiting(rows, mode, today).filter((w) => w.nudgeDue).length;
+  const deepNeeds = selectDeep(rows, mode, today).needsBlock.length;
+  const tab = (view, label, count) =>
+    `<button class="tab${ui.view === view ? ' is-on' : ''}" data-act="view" data-view="${view}" ${ui.view === view ? 'aria-current="page"' : ''}>${label}${count ? `<span class="count">${count}</span>` : ''}</button>`;
+  const area = ui.captureArea || (mode === 'all' ? autoMode(new Date(), settings) : mode);
+  return `
+    <div class="shell">
+      <header class="bar">
+        <div class="modes" role="group" aria-label="Show">
+          ${['work', 'personal', 'all'].map((m) => `<button class="mode${mode === m ? ' is-on' : ''}" data-act="mode" data-mode="${m}" aria-pressed="${mode === m}">${m === 'work' ? 'Work' : m === 'personal' ? 'Personal' : 'Both'}</button>`).join('')}
+        </div>
+        ${statusPill()}
+      </header>
+      <nav class="tabs" aria-label="Screens">
+        ${tab('now', 'Now')}${tab('waiting', 'Waiting', waitingDue)}${tab('deep', 'Deep', deepNeeds)}${tab('ahead', 'Ahead')}${tab('ledger', 'Ledger')}
+      </nav>
+      <main id="main" class="view view-${ui.view}">${content}</main>
+      <form class="capture" id="capture-form" autocomplete="off">
+        <button type="button" class="cap-area" data-act="cap-area" aria-label="Add as ${area}. Tap to switch.">${area === 'work' ? 'Work' : 'Personal'}</button>
+        <input id="capture" type="text" placeholder="Add anything. It goes to today." aria-label="Add a task" enterkeyhint="done">
+        <button class="primary" type="submit">Add</button>
+      </form>
+    </div>`;
+}
+
+function signedOut() {
+  return `
+    <div class="gate">
+      <h1 class="gate-name">Keel</h1>
+      <p class="gate-lede">One screen that says what to do now, and proof that nothing on your list is lost.</p>
+      <form id="signin-form" class="stack">
+        <label>Your Todoist API token
+          <input class="field" id="token" type="password" autocomplete="off" placeholder="Paste the token here" required>
+        </label>
+        <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token. It is stored on this device only and sent to Todoist and nowhere else.</p>
+        ${ui.signInError ? `<p class="fine warn-text">${esc(ui.signInError)}</p>` : ''}
+        <button class="primary" type="submit">Connect to Todoist</button>
+        <button type="button" data-act="demo">Look around with sample tasks</button>
+      </form>
+    </div>`;
+}
+
+function renderToast() {
+  const root = $('#toast');
+  if (!root) return;
+  root.innerHTML = ui.toast
+    ? `<div class="toast"><span>${esc(ui.toast.text)}</span>${ui.toast.undo ? '<button data-act="undo">Undo</button>' : ''}</div>`
+    : '';
+}
+
+function render({ background = false } = {}) {
+  const app = $('#app');
+  // A background refresh must not wipe a form the user is filling in.
+  const active = document.activeElement;
+  if (background && active && active.closest && active.closest('.sheet, #settings-form, #signin-form')) return;
+  if (!store.signedIn) {
+    document.body.dataset.mode = 'all';
+    app.innerHTML = signedOut();
+    $('#overlay').innerHTML = '';
+    return;
+  }
+  compute();
+  document.body.dataset.mode = model.mode;
+  const focused = document.activeElement;
+  const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
+  const captureValue = $('#capture') ? $('#capture').value : '';
+  const scrollY = window.scrollY;
+  const views = { now: viewNow, waiting: viewWaiting, deep: viewDeep, ahead: viewAhead, ledger: viewLedger };
+  app.innerHTML = frame(views[ui.view]());
+  if ($('#capture')) $('#capture').value = captureValue;
+  if (keep) {
+    const el = document.getElementById(keep.id);
+    if (el) {
+      el.focus();
+      try {
+        el.setSelectionRange(keep.start, keep.start);
+      } catch {
+        /* search inputs may not support ranges */
+      }
+    }
+  }
+  $('#overlay').innerHTML = burstHtml() || sweepHtml() || welcomeHtml() || sheetHtml();
+  document.body.classList.toggle('has-overlay', Boolean(ui.burst || ui.sweep || ui.welcome || ui.sheet));
+  window.scrollTo(0, scrollY);
+  renderToast();
+}
+
+// ---------- events ----------
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  const id = el.dataset.id;
+  const closeSheet = () => {
+    ui.sheet = null;
+  };
+  switch (act) {
+    case 'view':
+      ui.view = el.dataset.view;
+      ui.open.clear();
+      render();
+      window.scrollTo(0, 0);
+      break;
+    case 'mode':
+      setMode(el.dataset.mode);
+      break;
+    case 'toggle':
+      if (ui.open.has(id)) ui.open.delete(id);
+      else ui.open.add(id);
+      render();
+      break;
+    case 'rest':
+      ui.restOpen = !ui.restOpen;
+      render();
+      break;
+    case 'done':
+      actions.done(id);
+      break;
+    case 'move':
+      closeSheet();
+      render();
+      actions.move(id, addDays(model.today, Number(el.dataset.days)));
+      break;
+    case 'waiting':
+      closeSheet();
+      actions.waiting(id);
+      break;
+    case 'not-waiting':
+      actions.notWaiting(id);
+      break;
+    case 'confirm-waiting':
+      actions.confirmWaiting(id);
+      break;
+    case 'nudged':
+      actions.nudged(id);
+      break;
+    case 'deep':
+      actions.deep(id, el.dataset.on === '1');
+      break;
+    case 'drop':
+      closeSheet();
+      render();
+      actions.drop(id);
+      break;
+    case 'area':
+      closeSheet();
+      actions.area(id, el.dataset.area);
+      break;
+    case 'sheet-later':
+      ui.sheet = { type: 'later', id };
+      render();
+      break;
+    case 'sheet-area':
+      ui.sheet = { type: 'area', id };
+      render();
+      break;
+    case 'sheet-block':
+      ui.sheet = { type: 'block', id };
+      render();
+      break;
+    case 'close-sheet':
+      closeSheet();
+      render();
+      break;
+    case 'claude': {
+      const row = model.rows.get(id);
+      if (!row || !row.claude) break;
+      const c = row.claude;
+      if (c.phrase && navigator.clipboard) navigator.clipboard.writeText(c.phrase).catch(() => {});
+      toast(c.phrase ? `Copied “${c.phrase}”. Paste it${c.project ? ` in ${c.project}` : ''}.` : 'Opening Claude.');
+      window.open(c.url || 'https://claude.ai/', '_blank', 'noopener');
+      break;
+    }
+    case 'sweep':
+      startSweep(el.dataset.kind);
+      break;
+    case 'sweep-do':
+      sweepDo(el.dataset.do);
+      break;
+    case 'sweep-close':
+      ui.sweep = null;
+      render();
+      break;
+    case 'burst':
+      startBurst();
+      break;
+    case 'burst-do':
+      burstDo(el.dataset.do);
+      break;
+    case 'burst-close':
+      ui.burst = null;
+      clearInterval(burstTimer);
+      render();
+      break;
+    case 'welcome-close':
+      ui.welcome = null;
+      ui.view = 'now';
+      render();
+      break;
+    case 'welcome-preview': {
+      const all = [...model.rows.values()].filter((r) => !r.ridesWithParent);
+      ui.welcome = {
+        daysAway: 4,
+        added: all.filter((r) => r.addedAt && Date.now() - new Date(r.addedAt).getTime() < 4 * 86400000),
+        carried: selectCarried(model.rows),
+        deadlines: all.filter((r) => r.deadline && diffDays(r.deadline, model.today) >= 0 && diffDays(r.deadline, model.today) <= 7).sort((a, b) => a.deadline.localeCompare(b.deadline)),
+        nudges: selectWaiting(model.rows, 'all', model.today).filter((w) => w.nudgeDue),
+      };
+      render();
+      break;
+    }
+    case 'cap-area': {
+      const mode = model.mode;
+      const cur = ui.captureArea || (mode === 'all' ? autoMode(new Date(), settings) : mode);
+      ui.captureArea = cur === 'work' ? 'personal' : 'work';
+      render();
+      $('#capture').focus();
+      break;
+    }
+    case 'undo':
+      if (ui.toast && ui.toast.undo) ui.toast.undo();
+      ui.toast = null;
+      renderToast();
+      break;
+    case 'recount':
+      store.refresh({ full: true }).then(() => toast('Recount finished.'));
+      break;
+    case 'retry':
+      store.retryFailed(id);
+      break;
+    case 'discard':
+      store.discardFailed(id);
+      break;
+    case 'signout':
+      if (window.confirm(store.isDemo ? 'Leave the sample tasks?' : 'Disconnect this device? Your tasks stay in Todoist. Changes not yet sent from this device would be lost.')) {
+        store.signOut();
+        ui.view = 'now';
+        render();
+      }
+      break;
+    case 'demo':
+      store.signIn('demo').then(() => render());
+      break;
+    default:
+      break;
+  }
+});
+
+document.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const form = e.target;
+  if (form.id === 'capture-form') {
+    const input = $('#capture');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    actions.capture(text);
+    $('#capture').focus();
+  } else if (form.id === 'signin-form') {
+    const token = $('#token').value.trim();
+    if (!token) return;
+    form.querySelector('button[type="submit"]').textContent = 'Connecting';
+    store.signIn(token).then((res) => {
+      ui.signInError = res.ok ? '' : `${res.message}. Check the token and try again.`;
+      render();
+    });
+  } else if (form.id === 'block-form') {
+    const data = new FormData(form);
+    const id = form.dataset.id;
+    const day = data.get('day');
+    const time = data.get('time');
+    const minutes = Number(data.get('minutes'));
+    if (!day || !time) return;
+    actions.block(id, day, time, minutes);
+    ui.sheet = { type: 'blocked', id, day, time, minutes };
+    render();
+  } else if (form.id === 'settings-form') {
+    const data = new FormData(form);
+    settings.workStart = data.get('workStart') || settings.workStart;
+    settings.workEnd = data.get('workEnd') || settings.workEnd;
+    settings.personalWords = data.get('personalWords') || '';
+    saveSettings();
+    toast('Settings saved.');
+    render();
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'search') {
+    ui.search = e.target.value;
+    render();
+  }
+});
+
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'pick-day' && e.target.value) {
+    const id = e.target.dataset.id;
+    ui.sheet = null;
+    render();
+    actions.move(id, e.target.value);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (ui.sheet) {
+      ui.sheet = null;
+      render();
+    }
+    return;
+  }
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep) return;
+  if (e.key === 'n' || e.key === '/') {
+    e.preventDefault();
+    $('#capture').focus();
+  }
+});
+
+// ---------- start ----------
+
+function checkWelcome() {
+  if (!store.signedIn || ui.welcome || !model) return;
+  const last = localStorage.getItem('keel.lastOpen');
+  const w = reentry(model.rows, last, model.today);
+  localStorage.setItem('keel.lastOpen', new Date().toISOString());
+  if (w && (w.carried.length || w.added.length || w.deadlines.length || w.nudges.length)) {
+    ui.welcome = w;
+    render();
+  }
+}
+
+async function start() {
+  render();
+  if (store.signedIn) {
+    await store.refresh();
+    checkWelcome();
+  }
+  // Text shared to the app from another app, or the "Add a task" shortcut.
+  const params = new URLSearchParams(location.search);
+  const shared = [params.get('title'), params.get('text'), params.get('url')].filter(Boolean).join(' ').trim();
+  if (shared && store.signedIn) {
+    actions.capture(shared);
+    history.replaceState(null, '', location.pathname);
+  } else if (params.has('capture') && $('#capture')) {
+    $('#capture').focus();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && store.signedIn) {
+    store.refresh().then(checkWelcome);
+  } else if (document.visibilityState === 'hidden' && store.signedIn) {
+    localStorage.setItem('keel.lastOpen', new Date().toISOString());
+  }
+});
+window.addEventListener('online', () => store.refresh());
+setInterval(() => {
+  if (document.visibilityState === 'visible' && store.signedIn && !ui.burst) store.refresh();
+}, 5 * 60000);
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+start();
