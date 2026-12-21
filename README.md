@@ -54,6 +54,14 @@ npm run test:all   # 13 rule tests and 15 browser tests against a stand-in Todoi
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app.
 
+## Publishing
+
+The live site is served by GitHub Pages from the `gh-pages` branch. After a change lands on `main`, publish it with:
+
+```
+git push origin main:gh-pages
+```
+
 ## Fonts
 
 Bricolage Grotesque and Atkinson Hyperlegible Next, both under the SIL Open Font License.
