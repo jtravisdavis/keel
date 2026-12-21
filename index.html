@@ -8,6 +8,8 @@
   <meta name="theme-color" content="#E6ECF2">
   <meta name="robots" content="noindex, nofollow">
   <meta name="referrer" content="no-referrer">
+  <!-- The page may load only its own files and talk only to Todoist. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://api.todoist.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
@@ -19,7 +21,7 @@
   <div id="app"></div>
   <div id="overlay"></div>
   <div id="toast" aria-live="polite"></div>
-  <noscript><p style="padding:2rem">Keel needs JavaScript turned on.</p></noscript>
+  <noscript><p>Keel needs JavaScript turned on.</p></noscript>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

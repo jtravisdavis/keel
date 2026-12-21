@@ -99,7 +99,8 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
   padding: calc(0.75rem + env(safe-area-inset-top)) 0 0.75rem;
   background: var(--bg);
   transition: background-color 0.35s ease;
@@ -107,6 +108,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
 
 .modes {
   display: inline-flex;
+  flex: none;
   padding: 3px;
   border-radius: 999px;
   background: var(--line);
@@ -131,6 +133,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
   color: var(--muted);
   text-align: right;
   white-space: nowrap;
+  min-height: 2rem;
 }
 .pill.warn { color: var(--ochre); font-weight: 600; }
 .tick {
@@ -271,6 +274,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
   text-underline-offset: 0.2em;
 }
 .link {
+  padding: 0.25rem 0;
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 0.18em;
@@ -328,6 +332,7 @@ section > p { max-width: 34rem; }
 .title {
   display: block;
   width: 100%;
+  padding: 0.15rem 0;
   font-weight: 500;
   line-height: 1.35;
   overflow-wrap: anywhere;
@@ -357,6 +362,8 @@ section > p { max-width: 34rem; }
 .saving { font-style: italic; }
 .tag { font-weight: 600; }
 .tag-guess {
+  padding: 0.3rem 0;
+  margin: -0.3rem 0;
   font-size: inherit;
   color: var(--accent);
   text-decoration: underline dotted;
