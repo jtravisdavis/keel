@@ -68,7 +68,9 @@ export function createStore({ onChange }) {
   };
   const realId = (id) => idmap[id] || id;
 
-  async function request(path, { body, requestId } = {}) {
+  // Todoist lets a browser send only the Authorization and Content-Type headers,
+  // so nothing else is added here.
+  async function request(path, { body } = {}) {
     if (demo) return demo.request(path, body);
     let res;
     try {
@@ -77,7 +79,6 @@ export function createStore({ onChange }) {
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
-          ...(requestId ? { 'X-Request-Id': requestId } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       });
@@ -227,9 +228,21 @@ export function createStore({ onChange }) {
       const result = data.sync_status ? data.sync_status[op.uuid] : 'ok';
       if (result && result !== 'ok') throw new ApiError(`Todoist refused the change: ${result.error || 'unknown reason'}`);
     } else if (op.kind === 'close') {
-      await request(`/tasks/${encodeURIComponent(realId(op.id))}/close`, { requestId: op.uuid });
+      const id = realId(op.id);
+      if (op.recurring && op.tries > 0) {
+        // An earlier attempt may have reached Todoist before the connection dropped.
+        // Finishing a repeating task twice would skip a date, so look before sending again.
+        await pull(false);
+        const now = cache.items[id];
+        if (now && now.due && now.due.date !== op.dueBefore) return;
+        if (now) {
+          delete cache.items[id];
+          saveCache();
+        }
+      }
+      await request(`/tasks/${encodeURIComponent(id)}/close`);
     } else if (op.kind === 'reopen') {
-      await request(`/tasks/${encodeURIComponent(realId(op.id))}/reopen`, { requestId: op.uuid });
+      await request(`/tasks/${encodeURIComponent(realId(op.id))}/reopen`);
     }
   }
 
@@ -241,7 +254,11 @@ export function createStore({ onChange }) {
         outbox.shift();
         saveOutbox();
       } catch (err) {
-        if (err.retry || err.auth) throw err;
+        if (err.retry || err.auth) {
+          op.tries = (op.tries || 0) + 1;
+          saveOutbox();
+          throw err;
+        }
         // Todoist said no. Keep the change where it can be seen and retried, never drop it silently.
         outbox.shift();
         failed.push({ ...op, error: err.message });
@@ -357,7 +374,8 @@ export function createStore({ onChange }) {
 
     close(id, label) {
       const snap = snapshot(id);
-      enqueue({ kind: 'close', id, label: label || `Finish "${snap ? snap.content : ''}"` });
+      const recurring = Boolean(snap && snap.due && snap.due.is_recurring);
+      enqueue({ kind: 'close', id, recurring, dueBefore: recurring ? snap.due.date : null, label: label || `Finish "${snap ? snap.content : ''}"` });
       return snap;
     },
 

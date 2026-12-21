@@ -46,13 +46,19 @@ const day = (offset = 0) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
 
+const nextMonth = (date) => {
+  const d = new Date(`${date.slice(0, 10)}T00:00:00`);
+  d.setMonth(d.getMonth() + 1);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
 // A small in-memory Todoist. It records every request so tests can inspect them.
 function fakeTodoist() {
   let n = 0;
   let version = 0;
   const items = [];
   const seenUuids = new Set();
-  const api = { items, requests: [], offline: false, refuse: null, hideFromQuick: new Set(), token: 'good-token' };
+  const api = { items, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token' };
   const stamp = (t) => {
     version += 1;
     t._v = version;
@@ -87,11 +93,12 @@ function fakeTodoist() {
     const req = route.request();
     const url = new URL(req.url());
     const headers = req.headers();
-    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS' };
+    // The same rule the real Todoist applies to browsers: only these two headers may be sent.
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'Authorization,Content-Type', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS' };
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (api.offline) return route.abort('internetdisconnected');
     const body = req.postData() ? JSON.parse(req.postData()) : null;
-    api.requests.push({ path: url.pathname, body, auth: headers.authorization, requestId: headers['x-request-id'] });
+    api.requests.push({ path: url.pathname, body, auth: headers.authorization });
     const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (headers.authorization !== `Bearer ${api.token}`) return json(401, { error: 'bad token' });
 
@@ -133,13 +140,15 @@ function fakeTodoist() {
     if (m) {
       const t = items.find((x) => x.id === m[1]);
       if (!t) return json(404, { error: 'not found' });
-      if (!seenUuids.has(headers['x-request-id'])) {
-        seenUuids.add(headers['x-request-id']);
-        if (m[2] === 'close') {
-          if (t.due && t.due.is_recurring) t.due = { ...t.due, date: day(30) };
-          else t.checked = true;
-        } else t.checked = false;
-        stamp(t);
+      if (m[2] === 'close') {
+        if (t.due && t.due.is_recurring) t.due = { ...t.due, date: nextMonth(t.due.date) };
+        else t.checked = true;
+      } else t.checked = false;
+      stamp(t);
+      if (api.loseNextReply) {
+        // Todoist did the work but the answer never arrived.
+        api.loseNextReply = false;
+        return route.abort('connectionreset');
       }
       return route.fulfill({ status: 204, headers: cors });
     }
@@ -208,7 +217,6 @@ test('finishing a task closes it in Todoist once, and Undo brings it back', asyn
   await settle(page);
   const closes = api.requests.filter((r) => r.path.endsWith('/close'));
   assert.equal(closes.length, 1);
-  assert.ok(closes[0].requestId, 'the request carries an id so a retry cannot repeat it');
   assert.equal(t.checked, true);
   assert.match(await pill(page), /All 1 in place/);
   await page.click('[data-act="undo"]');
@@ -300,6 +308,27 @@ test('a full recount finds a task the quick updates missed', async () => {
   await settle(page);
   assert.match(await pill(page), /All 2 in place/);
   assert.match(await page.locator('.log').innerText(), /Corrected 1/);
+  await ctx.close();
+});
+
+test('a repeating task is never finished twice when the answer is lost', async () => {
+  const api = fakeTodoist();
+  const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
+  api.add('Other', { day: day(0), labels: ['personal'] });
+  const { ctx, page } = await open(api);
+  api.loseNextReply = true;
+  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await settle(page);
+  const once = rent.due.date;
+  assert.equal(once, nextMonth(day(0)), 'Todoist moved it to next month');
+  assert.match(await pill(page), /Offline\. 1 change saved here/);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.equal(rent.due.date, once, 'the retry did not move it a second month');
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  await page.click('.tab[data-view="ahead"]');
+  assert.equal(await page.locator('.title', { hasText: 'Pay rent' }).count(), 1, 'it shows again on its next date');
   await ctx.close();
 });
 
