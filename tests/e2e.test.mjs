@@ -375,6 +375,13 @@ test('waiting, deep work and work or personal are saved as Todoist labels', asyn
   await page.click('.sheet [data-act="area"][data-area="personal"]');
   await settle(page);
   assert.ok(t.labels.includes('personal') && !t.labels.includes('work'));
+  assert.equal(await page.locator('.sheet').count(), 0, 'the sheet closes after a choice');
+  await page.click('.wait [data-act="sheet-later"]');
+  await page.click('.sheet [data-act="waiting"]');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0, 'the sheet closes after choosing waiting');
+  await page.click('.tab[data-view="now"]');
+  assert.equal(await page.locator('.tab.is-on').innerText(), 'Now', 'the screen is usable again');
   await ctx.close();
 });
 

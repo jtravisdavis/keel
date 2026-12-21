@@ -1,6 +1,6 @@
 // Keeps the app itself available offline. Task data never passes through here:
 // requests to Todoist always go straight to the network.
-const VERSION = 'keel-v2';
+const VERSION = 'keel-v3';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'js/data.js', 'js/demo.js',
   'fonts/bricolage-latin.woff2', 'fonts/atkinson-latin.woff2', 'fonts/atkinson-latin-ext.woff2',

@@ -835,7 +835,7 @@ function render({ background = false } = {}) {
   const app = $('#app');
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && active.closest('.sheet, #settings-form, #signin-form')) return;
+  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form'))) return;
   if (!store.signedIn) {
     document.body.dataset.mode = 'all';
     app.innerHTML = signedOut();
