@@ -1185,3 +1185,219 @@ test('a failed read of the list is worded as an error from Todoist, not as a ref
   assert.match(store.trouble.message, /^Todoist answered with an error \(400\)/);
   assert.doesNotMatch(store.trouble.message, /refused the change/);
 });
+
+// ---------- pieces of the fixes that nothing else holds in place ----------
+
+// ---------- pieces of the last round that no test held in place ----------
+
+// The copy on this device was saved by the version before this one: it does not say whose account it is.
+async function deviceWithNoAccountOnRecord(t, api) {
+  const first = await device(t, api);
+  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
+  delete saved.userId;
+  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
+  const store = createStore({ onChange: () => {} });
+  t.after(() => store.signOut());
+  return { store, storage: first.storage };
+}
+
+test('a device that never recorded whose it is asks before taking another account\'s key even when no change is waiting', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
+  api.token = 'other-key';
+  await store.refresh();
+  assert.equal(store.trouble.state, 'auth');
+  assert.equal(store.outboxCount, 0, 'nothing is waiting');
+  api.userId = 'u2'; // the pasted key works, but it is for someone else's Todoist
+  api.items.length = 0;
+  api.add('Somebody else task', { day: TODAY });
+  const res = await store.replaceToken('other-key');
+  assert.equal(res.swapped, false, 'the key is not taken on a guess');
+  assert.equal(res.state, 'unsure');
+  assert.equal(storage.getItem('keel.token'), 'good-key');
+  assert.ok(has(store, 'Existing'), 'the saved copy is still on the screen');
+  assert.equal(has(store, 'Somebody else task'), false, 'and the other account is not shown in its place');
+});
+
+test('a device that never recorded whose it is asks before sending a task typed here to an account it cannot recognise', async (t) => {
+  const api = fakeTodoist(); // nothing open in Todoist when the copy was saved
+  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
+  api.token = 'other-key';
+  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
+  await store.refresh();
+  await sleep(220);
+  await store.refresh();
+  assert.equal(store.trouble.state, 'auth');
+  assert.equal(store.outboxCount, 1);
+  api.userId = 'u2';
+  api.add('Somebody else task', { day: TODAY });
+  const res = await store.replaceToken('other-key');
+  assert.equal(res.swapped, false, 'the key is not taken on a guess');
+  assert.equal(res.state, 'unsure');
+  assert.equal(storage.getItem('keel.token'), 'good-key');
+  assert.equal(api.items.some((x) => x.content === 'Private thought'), false, 'the other account did not get the task');
+  assert.equal(store.outboxCount, 1, 'it is still waiting here');
+});
+
+test('a device with nothing saved and nothing waiting takes a new key without asking', async (t) => {
+  const api = fakeTodoist();
+  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
+  api.token = 'new-key';
+  await store.refresh();
+  assert.equal(store.trouble.state, 'auth');
+  const res = await store.replaceToken('new-key');
+  assert.equal(res.state, 'ok', 'there is nothing here that could go to the wrong account, so there is nothing to ask');
+  assert.equal(res.swapped, true);
+  assert.equal(storage.getItem('keel.token'), 'new-key');
+});
+
+test('a new key that was accepted is not asked for again when the page is reopened before its first sync has finished', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const { store } = await device(t, api);
+  api.token = 'new-key';
+  await store.refresh();
+  assert.equal(store.trouble.state, 'auth');
+  const door = api.hold(isFullPull); // the first list asked for with the new key
+  const swap = store.replaceToken('new-key');
+  await door.arrived;
+  // The page is closed here and opened again: the same device, with what it had saved.
+  const reopened = createStore({ onChange: () => {} });
+  t.after(() => reopened.signOut());
+  assert.equal(reopened.signedIn, true);
+  assert.equal(reopened.trouble, null, 'the saved verdict was about the old key, so no key is asked for');
+  door.release();
+  assert.equal((await swap).ok, true);
+});
+
+test('a refused Undo of a task deleted elsewhere is gone at the next visit, even when the page was closed before the full list arrived', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const once = api.add('One-off', { day: TODAY });
+  const { store, done } = await device(t, api);
+  const snap = store.close(once.id);
+  await done(); // the finish has reached Todoist
+  assert.equal(once.checked, true);
+  api.touch(once, { is_deleted: true }); // deleted on another device, and this device has heard of it
+  await store.refresh();
+  api.forbid = once.id;
+  api.refuse = (cmd) => cmd.type === 'item_update' && cmd.args.id === once.id;
+  // The page is closed while the full list that follows the refusal is still on its way.
+  let reached;
+  const arrived = new Promise((r) => { reached = r; });
+  globalThis.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (isFullPull(new URL(url).pathname.replace('/api/v1', ''), body)) {
+      reached();
+      return new Promise(() => {});
+    }
+    return api.fetch(url, init);
+  };
+  store.restore(snap); // Undo: the task is painted back from its picture
+  assert.ok(store.item(once.id));
+  store.refresh();
+  await arrived;
+  assert.equal(store.failed.length, 2, 'both halves of the Undo were refused');
+
+  globalThis.fetch = api.fetch;
+  const reopened = createStore({ onChange: () => {} }); // the same device, opened again
+  t.after(() => reopened.signOut());
+  await reopened.refresh();
+  assert.equal(reopened.item(once.id), null, 'the deleted task is not shown');
+  assert.equal(reopened.items.length, api.open().length);
+});
+
+test('a finish that Todoist answers with "not found" is set aside in the Ledger and does not hold up the next change', async (t) => {
+  const api = fakeTodoist();
+  const gone = api.add('Gone', { day: TODAY });
+  api.add('Existing', { day: TODAY });
+  const { store, done } = await device(t, api);
+  api.items.splice(api.items.indexOf(gone), 1); // removed from Todoist for good; this device has not heard yet
+  store.close(gone.id);
+  store.add({ content: 'After', labels: ['work'], day: TODAY });
+  await done();
+  assert.equal(store.failed.length, 1, 'the finish is kept in the Ledger as refused');
+  assert.equal(store.outboxCount, 0, 'and nothing waits behind it');
+  assert.equal(store.trouble, null);
+  assert.equal(api.items.filter((x) => x.content === 'After').length, 1);
+});
+
+test('an Undo of a task deleted elsewhere is not painted back when the page is closed while the finish is on its way', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
+  const { store } = await device(t, api);
+  api.offline = true;
+  const snap = store.close(rent.id);
+  await store.refresh(); // tried once, no connection
+  store.restore(snap); // Undo, still offline
+  api.touch(rent, { is_deleted: true }); // deleted on another device meanwhile
+  api.offline = false;
+  // The look-before-sending read reports the task deleted. The page is closed while the finish is on its way.
+  let reached;
+  const arrived = new Promise((r) => { reached = r; });
+  globalThis.fetch = async (url, init) => {
+    if (!isClose(new URL(url).pathname)) return api.fetch(url, init);
+    reached();
+    return new Promise(() => {});
+  };
+  store.refresh();
+  await arrived;
+  assert.equal(store.item(rent.id), null);
+  // Opened again. Todoist refuses the finish and takes the Undo without saying more.
+  api.forbid = rent.id;
+  globalThis.fetch = async (url, init) => {
+    const cmd = init.body ? (JSON.parse(init.body).commands || [])[0] : null;
+    if (cmd && cmd.type === 'item_update') return { status: 200, ok: true, json: async () => ({ sync_status: { [cmd.uuid]: 'ok' } }), text: async () => '' };
+    return api.fetch(url, init);
+  };
+  const reopened = createStore({ onChange: () => {} });
+  t.after(() => reopened.signOut());
+  assert.equal(reopened.item(rent.id), null);
+  await reopened.refresh();
+  assert.equal(reopened.outboxCount, 0);
+  assert.equal(reopened.item(rent.id), null, 'the deleted task is not shown');
+  assert.equal(reopened.items.length, api.open().length);
+});
+
+test('a sync verdict is kept again once the page has come back after being put away', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const { store, storage } = await device(t, api);
+  const saved = () => (JSON.parse(storage.getItem('keel.cache.v1')).lastEnd || {}).state;
+  t.after(() => dispatchEvent(new Event('pageshow')));
+  dispatchEvent(new Event('pagehide'));
+  api.offline = true;
+  await store.refresh();
+  assert.equal(saved(), 'ok', 'a failure while the page is going away is not kept');
+  dispatchEvent(new Event('pageshow')); // brought back, as from the back/forward cache
+  await store.refresh();
+  assert.equal(saved(), 'offline', 'a failure after it came back is kept');
+});
+
+test('a repeating finish that is not sent again, because Todoist already shows the task on another date, is noted in the activity list', async (t) => {
+  const api = fakeTodoist();
+  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
+  const { store } = await device(t, api);
+  // The page is closed while the finish is on its way, and the request never reaches Todoist.
+  let reached;
+  const arrived = new Promise((r) => { reached = r; });
+  globalThis.fetch = async (url, init) => {
+    if (!isClose(new URL(url).pathname)) return api.fetch(url, init);
+    reached();
+    return new Promise(() => {});
+  };
+  store.close(rent.id);
+  store.refresh();
+  await arrived;
+  globalThis.fetch = api.fetch;
+  api.touch(rent, { due: { ...rent.due, date: TOMORROW } }); // meanwhile moved by a day on another device
+  const reopened = createStore({ onChange: () => {} });
+  t.after(() => reopened.signOut());
+  await reopened.refresh();
+  assert.equal(api.closes().length, 0, 'the finish is not sent: Todoist may already have moved the task on');
+  assert.equal(reopened.outboxCount, 0);
+  assert.equal(reopened.item(rent.id).due.date, TOMORROW, 'the task is still shown, on the date Todoist has');
+  assert.ok(reopened.log.some((l) => /Pay rent/.test(l.text) && /not sent again/.test(l.text)), 'and the activity list says the finish was not sent again');
+});

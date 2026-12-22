@@ -851,7 +851,7 @@ test('a device with no account on record asks before using a key whose account h
   page.once('dialog', (d) => d.accept());
   await page.fill('#rekey-form input[name="token"]', 'other-token');
   await page.click('#rekey-form button[type="submit"]');
-  await page.waitForTimeout(1500);
+  await page.waitForSelector('.trouble', { state: 'detached' });
   assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'other-token');
   assert.equal(await page.locator('.trouble').count(), 0);
   assert.deepEqual(errors, []);
@@ -1120,5 +1120,146 @@ test('a reload while a sync is on its way is not remembered as being offline', a
   await page.waitForTimeout(1600);
   assert.match(await pill(page), /All 1 in place/);
   assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a double tap on "Start a burst" changes no task at any screen size', async () => {
+  const hits = [];
+  for (const [width, height] of [[360, 640], [820, 900], [1920, 1080]]) {
+    const api = fakeTodoist();
+    api.add('Old A', { day: day(-5), labels: ['work'] });
+    api.add('Today D', { day: day(0), labels: ['work'], every: 'every month' });
+    api.add('Today E', { day: day(0), labels: ['work'] });
+    const { ctx, page } = await open(api);
+    await page.setViewportSize({ width, height });
+    await page.dblclick('[data-act="burst"]');
+    await settle(page);
+    const writes = api.requests.filter((r) => r.path.endsWith('/close') || (r.body && r.body.commands)).length;
+    const kicker = (await page.locator('.over-kicker').count()) ? await page.locator('.over-kicker').innerText() : '(no burst)';
+    if (writes || !/task 1 of/.test(kicker)) hits.push(`${width}x${height}: ${writes} writes, ${kicker}`);
+    await ctx.close();
+  }
+  assert.deepEqual(hits, []);
+});
+
+// ---------- pieces of the last round that no browser test held in place ----------
+
+// Back after four days, with a first sync that cannot work. Returns once the warning is on the screen.
+async function backAfterFourDays(api, breakIt) {
+  api.add('Carried', { day: day(-2), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await ctx.addInitScript(() => {
+    localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString());
+    // Keep hold of the five-minute timers so a test can ring them.
+    const real = window.setInterval;
+    window.fiveMinutes = [];
+    window.setInterval = (fn, ms, ...rest) => {
+      if (ms === 5 * 60000) window.fiveMinutes.push(fn);
+      return real(fn, ms, ...rest);
+    };
+  });
+  breakIt();
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.equal(await page.locator('.over-title').count(), 0, 'no "nothing was lost" over a copy that could not be checked');
+  return { ctx, page };
+}
+const welcomed = async (page) => {
+  await page.waitForSelector('.over-title', { timeout: 6000 });
+  assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
+};
+
+test('the held welcome back is shown as soon as "Try again" has synced', async () => {
+  const api = fakeTodoist();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.failSync = true; });
+  assert.match(await pill(page), /Sync problem/);
+  api.failSync = false;
+  await page.click('.pill');
+  await page.click('[data-act="sync-retry"]');
+  await welcomed(page);
+  await ctx.close();
+});
+
+test('the held welcome back is shown as soon as a new key has synced', async () => {
+  const api = fakeTodoist();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.token = 'new-token'; }); // the key was revoked while away
+  assert.match(await pill(page), /Todoist key stopped working/);
+  await page.click('.pill');
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await welcomed(page);
+  await ctx.close();
+});
+
+test('the held welcome back is shown when the five-minute sync is the first one that works', async () => {
+  const api = fakeTodoist();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.failSync = true; });
+  assert.match(await pill(page), /Sync problem/);
+  api.failSync = false;
+  await page.evaluate(() => window.fiveMinutes.forEach((ring) => ring()));
+  await welcomed(page);
+  await ctx.close();
+});
+
+test('the reason for a refused key is gone when the box comes back after the connection dropped', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.fill(field, 'wrong');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error');
+  await page.click('.trouble h3'); // a tap outside the field: the cursor is no longer in it
+  api.offline = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online'))); // a background sync finds the connection gone
+  await settle(page);
+  assert.equal(await page.locator('#rekey-form').count(), 0, 'offline: the box is not shown');
+  api.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.equal(await page.locator('#rekey-form').count(), 1, 'the key is still the dead one, so the box is back');
+  assert.equal(await page.locator('#rekey-error').count(), 0, 'without the reason from before the connection dropped');
+  await ctx.close();
+});
+
+test('disconnecting while a new key is being checked says nothing about a key', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  page.on('dialog', (d) => d.accept());
+  api.slowPull = 900; // the check takes a moment
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForTimeout(200);
+  await page.click('[data-act="signout"]');
+  await page.waitForSelector('#signin-form');
+  api.slowPull = 0;
+  await page.waitForTimeout(1500); // the answer to the check has come back by now
+  assert.doesNotMatch(await page.locator('#toast').innerText(), /key/i, 'no word about a key on a device that has none');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), null);
+  await ctx.close();
+});
+
+test('a new key that Todoist takes and then turns away on the next request is not reported as accepted', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  // Todoist says yes to the check of the new key, and the key is revoked before the next request.
+  await ctx.unroute('https://api.todoist.com/**');
+  await ctx.route('https://api.todoist.com/**', async (route) => {
+    const body = route.request().method() === 'POST' ? route.request().postDataJSON() : null;
+    const check = Boolean(body && !body.commands && String(body.resource_types) === 'user');
+    await api.handle(route);
+    if (check) api.token = 'revoked-meanwhile';
+  });
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error', { timeout: 6000 });
+  assert.match(await page.locator('#rekey-error').innerText(), /turned it away/);
+  assert.doesNotMatch(await page.locator('#toast').innerText(), /New key accepted/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'the waiting change is still here');
   await ctx.close();
 });

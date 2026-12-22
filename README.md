@@ -51,7 +51,7 @@ Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read an
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 71 rule and data tests and 39 browser tests against stand-ins for Todoist and GitHub
+npm run test:all   # 80 rule and data tests and 46 browser tests against stand-ins for Todoist and GitHub
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app.

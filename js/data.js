@@ -341,6 +341,7 @@ export function createStore({ onChange }) {
           cache.items[id] = now;
           outbox.slice(1).forEach(applyOp);
           saveCache();
+          addLog(`${op.label || 'A finish'} was not sent again: Todoist already has the task on ${now.due.date}.`);
           return;
         }
       }
