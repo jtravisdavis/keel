@@ -168,8 +168,8 @@ export function createStore({ onChange }) {
         description: op.args.description || '',
         labels: op.args.labels || [],
         due: op.args.due || null,
-        deadline: null,
-        duration: null,
+        deadline: op.args.deadline || null,
+        duration: op.args.duration || null,
         priority: 1,
         parent_id: null,
         checked: false,
@@ -322,7 +322,8 @@ export function createStore({ onChange }) {
     get isDemo() {
       return Boolean(demo);
     },
-    item: (id) => cache.items[id] || null,
+    item: (id) => cache.items[id] || cache.items[realId(id)] || null,
+    resolve: realId,
     snapshot,
     refresh,
 
@@ -362,9 +363,12 @@ export function createStore({ onChange }) {
       setStatus('signedout');
     },
 
-    add({ content, description = '', labels = [], day }) {
+    add({ content, description = '', labels = [], day, time = null, minutes = 0, deadline = null }) {
       const tempId = `tmp-${uuid()}`;
-      enqueue({ kind: 'add', tempId, id: tempId, label: `Add "${content}"`, args: { content, description, labels, due: day ? { date: day } : null } });
+      const args = { content, description, labels, due: day ? { date: time ? `${day}T${time}:00` : day } : null };
+      if (minutes) args.duration = { amount: minutes, unit: 'minute' };
+      if (deadline) args.deadline = { date: deadline, lang: 'en' };
+      enqueue({ kind: 'add', tempId, id: tempId, label: `Add "${content}"`, args });
       return tempId;
     },
 

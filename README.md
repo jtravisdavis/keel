@@ -2,7 +2,7 @@
 
 A calm front end for Todoist (formerly Keel). One screen says what to do now, and a ledger proves that nothing on the list is lost.
 
-Làm Gì is a static web app. It has no server of its own. Tasks stay in Todoist; the app reads and writes them from the browser with your Todoist API token, which is stored on your device only. Settings can sync between devices through a private GitHub repository that you own. This repository holds code only: no tasks, no names, no token.
+Làm Gì is a static web app. It has no server of its own. Tasks stay in Todoist; the app reads and writes them from the browser with your Todoist API token, which is stored on your device only. Settings can sync between devices through a private GitHub repository that you own. Tell Claude, which is optional, sends your open tasks to Anthropic with your own API key. This repository holds code only: no tasks, no names, no token.
 
 ## What it does
 
@@ -22,6 +22,7 @@ Other parts:
 - **Welcome back.** After 36 hours away, a short summary of what moved, then the carried tasks one at a time.
 - **Claude sessions.** A task written as `open Planning and say "weekly review"` gets a button that copies the phrase and opens the thread.
 - **Capture.** Type and press Enter. End the line with `tomorrow`, `next week`, `#w` or `#p` to set the day or the side. Works offline.
+- **Tell Claude.** Type or say what to change, in your own words, and approve the result with one tap. See below.
 
 ## How nothing gets lost
 
@@ -49,10 +50,10 @@ Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read an
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 23 rule tests and 19 browser tests against stand-ins for Todoist and GitHub
+npm run test:all   # 38 rule tests and 24 browser tests against stand-ins for Todoist, GitHub and the Claude API
 ```
 
-The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app.
+The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app. One of them is made elsewhere: `js/vendor/anthropic-sdk.js` is the official Anthropic SDK (`@anthropic-ai/sdk`, Apache-2.0) bundled into a single file, and `npm run vendor:claude` rebuilds it.
 
 ## Settings on every device
 
@@ -63,6 +64,22 @@ Work hours, work days, the extra words that mean personal, and the burst and dee
 3. Paste the token and press Connect. Do this once on each device.
 
 The app keeps one file there, `settings.json`, which is plain JSON and can be edited by hand. A device that has not changed its settings takes the file. When two devices both changed, the later change wins, and the repository history keeps every earlier version. A change made offline uploads when the connection returns. Tasks and tokens are never written to the repository.
+
+## Tell Claude
+
+The diamond button next to Add opens a sheet where you type or say a change: "move the dentist call to Friday", "I sent the budget", "add email Sarah the report tomorrow at 10, 30 minutes". Claude turns it into task changes, the app lists each one in plain words, and nothing happens until you press the button. Each change can be left out, and one Undo takes them all back. Words already typed in the Add box go straight to Claude. The `c` key opens the sheet, and so does the Tell Claude shortcut on the installed app's icon.
+
+1. Create an API key in the [Claude Console](https://platform.claude.com/keys/api-keys). This is a separate account from a Claude subscription and is billed by use.
+2. Tap the diamond, paste the key, and press Save. Do this once on each device.
+
+How it works:
+
+- The app calls the Claude API from the browser with the official SDK. The model is Claude Sonnet (`claude-sonnet-5-6`) at low effort. A request costs about a cent or two.
+- Each request sends the open tasks (title, note, dates and marks) and your words to Anthropic. Todoist ids and both tokens stay on the device. The API key is kept on the device only and is never written to the settings repository.
+- Claude can change a title, day, time, side, waiting, deep, length, deadline, note and top rank, and can finish, drop or add a task. It cannot delete anything, change a repeat rule or move a task under another. A change the app cannot check against the real task is left out and says why.
+- Approved changes go through the same outbox as every other change, so they survive a lost connection. Asking Claude needs a connection.
+- Talking uses the browser's speech recognition, where the browser has it. In Chrome the speech is turned into text by Google's service. The keyboard's own microphone works everywhere.
+- If a safety check declines a request, the API may answer from another Claude model (server-side fallback). It is on by default and switches itself off for a key that may not use it.
 
 ## Publishing
 

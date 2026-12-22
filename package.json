@@ -6,8 +6,9 @@
   "description": "A calm front end for Todoist: what to do now, and proof that nothing is lost.",
   "scripts": {
     "start": "python3 -m http.server 8765",
-    "test": "node --test tests/core.test.mjs tests/sync.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/sync.test.mjs tests/assistant.test.mjs",
     "test:e2e": "node --test tests/e2e.test.mjs",
-    "test:all": "node --test tests/*.test.mjs"
+    "test:all": "node --test tests/*.test.mjs",
+    "vendor:claude": "npm install --no-save --no-package-lock @anthropic-ai/sdk@1.25.0 esbuild@0.28.2 && echo \"export { default } from '@anthropic-ai/sdk';\" | esbuild --bundle --format=esm --platform=browser --target=es2022 --minify --legal-comments=none \"--banner:js=/*! @anthropic-ai/sdk 1.25.0, Apache-2.0, https://github.com/anthropics/anthropic-sdk-typescript. Rebuild with: npm run vendor:claude */\" --outfile=js/vendor/anthropic-sdk.js"
   }
 }

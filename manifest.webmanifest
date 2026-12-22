@@ -13,7 +13,8 @@
     { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Add a task", "short_name": "Add", "url": "./?capture=1" }
+    { "name": "Add a task", "short_name": "Add", "url": "./?capture=1" },
+    { "name": "Tell Claude", "short_name": "Claude", "url": "./?claude=1" }
   ],
   "share_target": {
     "action": "./",

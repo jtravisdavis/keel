@@ -157,10 +157,12 @@ function fakeTodoist() {
   return api;
 }
 
-async function open(api, { signIn = true, gh = null } = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390 } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height: 844 } });
   await ctx.route('https://api.todoist.com/**', api.handle);
   if (gh) await ctx.route('https://api.github.com/**', gh.handle);
+  if (claude) await ctx.route('https://api.anthropic.com/**', claude.handle);
+  if (init) await ctx.addInitScript(init);
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -624,5 +626,323 @@ test('a public repository or a wrong token is refused with a reason, and syncing
   await page.waitForSelector('#sync-form');
   assert.equal(await page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
   assert.equal(await page.inputValue('#settings-form [name="workStart"]'), '08:30', 'settings stay on the device');
+  await ctx.close();
+});
+
+// ---------- Tell Claude ----------
+
+// A stand-in for the Claude API. `answer` gets each request and says what Claude replies.
+function fakeClaude() {
+  const claude = { requests: [], key: 'sk-ant-good-key', offline: false, delay: 0, answer: () => ({ text: 'Nothing to change.' }) };
+  // The ref Claude was given for a task, read from the task list in the request.
+  claude.ref = (body, title) => {
+    const line = body.system.map((b) => b.text).join('\n').split('\n').find((l) => l.split(' | ')[1] === title);
+    return line ? line.split(' | ')[0] : 't0';
+  };
+  claude.handle = async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const headers = req.headers();
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': headers['access-control-request-headers'] || '*',
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
+    };
+    if (claude.offline) return route.abort('internetdisconnected');
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const body = req.postData() ? JSON.parse(req.postData()) : null;
+    claude.requests.push({ method: req.method(), path: url.pathname, headers, body, raw: req.postData() || '' });
+    const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (headers.authorization !== `Bearer ${claude.key}` && headers['x-api-key'] !== claude.key) {
+      return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
+    }
+    if (url.pathname.startsWith('/v1/models/')) return json(200, { id: url.pathname.split('/').pop(), type: 'model', display_name: 'Claude Sonnet', created_at: '2026-01-01T00:00:00Z' });
+    if (url.pathname !== '/v1/messages') return json(404, { type: 'error', error: { type: 'not_found_error', message: 'not found' } });
+    if (claude.delay) await new Promise((r) => setTimeout(r, claude.delay));
+    const a = claude.answer(body, claude.requests.filter((r) => r.path === '/v1/messages').length);
+    const content = [];
+    if (a.text) content.push({ type: 'text', text: a.text });
+    (a.calls || []).forEach((c, i) => content.push({ type: 'tool_use', id: `toolu_${claude.requests.length}_${i}`, name: c.name, input: c.input }));
+    return json(200, {
+      id: `msg_${claude.requests.length}`, type: 'message', role: 'assistant', model: body.model, content,
+      stop_reason: a.stop || (a.calls && a.calls.length ? 'tool_use' : 'end_turn'), stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  };
+  return claude;
+}
+
+const KEEP = { title: null, day: null, time: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, top: null };
+const withKey = (key = 'sk-ant-good-key') => `localStorage.setItem('keel.claude.key', ${JSON.stringify(key)});`;
+const todoistWrites = (api) => api.requests.filter((r) => (r.body && r.body.commands) || /\/(close|reopen)$/.test(r.path));
+
+test('Tell Claude: set up the key, type a change, approve it, and Todoist gets exactly that', async () => {
+  const api = fakeTodoist();
+  const dentist = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
+  const budget = api.add('Send the budget to Pete', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = (body) => ({
+    text: 'Moving the dentist call and finishing the budget.',
+    calls: [
+      { name: 'edit_task', input: { task: claude.ref(body, 'Call the dentist'), ...KEEP, day: day(3), time: '09:30' } },
+      { name: 'finish_task', input: { task: claude.ref(body, 'Send the budget to Pete') } },
+    ],
+  });
+  const { ctx, page, errors } = await open(api, { claude });
+
+  // First use: the key is asked for, a wrong one is refused, a good one is kept on the device.
+  await page.click('.cap-claude');
+  await page.waitForSelector('#claude-key-form');
+  await page.fill('#claude-key', 'sk-ant-wrong');
+  await page.click('#claude-key-form button[type="submit"]');
+  await page.waitForSelector('#claude-error');
+  assert.match(await page.locator('#claude-error').innerText(), /did not accept that key/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.claude.key')), null);
+  await page.fill('#claude-key', claude.key);
+  await page.click('#claude-key-form button[type="submit"]');
+  await page.waitForSelector('#claude-text');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.claude.key')), claude.key);
+
+  // Type a change. Enter sends it, and the plan is shown before anything happens.
+  const before = todoistWrites(api).length;
+  await page.fill('#claude-text', 'move the dentist call to friday morning, and I sent the budget');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-steps');
+  const plan = await page.locator('.claude-sheet').innerText();
+  assert.match(plan, /move the dentist call to friday morning/);
+  assert.match(plan, /Call the dentist\s+Day: today → .* at 09:30/);
+  assert.match(plan, /Send the budget to Pete\s+Finish/);
+  assert.equal(await page.locator('#claude-apply').innerText(), 'Make 2 changes');
+  assert.equal(todoistWrites(api).length, before, 'nothing is changed before the person says yes');
+
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(await page.locator('.claude-sheet').count(), 0);
+  assert.match(await page.locator('.toast').innerText(), /2 changes made/);
+  assert.equal(dentist.due.date, `${day(3)}T09:30:00`);
+  assert.deepEqual(dentist.labels, ['personal'], 'what was not asked for is left alone');
+  assert.equal(budget.checked, true);
+
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(dentist.due.date, day(0), 'Undo puts the day back');
+  assert.equal(budget.checked, false, 'and reopens the finished task');
+
+  // What left the device, and where it went.
+  const ask = claude.requests.find((r) => r.path === '/v1/messages');
+  assert.equal(ask.body.model, 'claude-sonnet-5-6');
+  assert.deepEqual(ask.body.output_config, { effort: 'low' });
+  assert.equal(ask.headers.authorization, `Bearer ${claude.key}`);
+  assert.ok(ask.raw.includes('Call the dentist') && ask.raw.includes('Send the budget to Pete'));
+  assert.ok(!ask.raw.includes(api.token) && !Object.values(ask.headers).join(' ').includes(api.token), 'the Todoist token never goes to Anthropic');
+  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}` && !JSON.stringify(r.body || '').includes(claude.key)), 'the Claude key never goes to Todoist');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Tell Claude: a question from Claude continues the conversation, and a change can be left out', async () => {
+  const api = fakeTodoist();
+  const a = api.add('Dentist: book the cleaning', { day: day(0), labels: ['personal'] });
+  const b = api.add('Dentist: pay the invoice', { day: day(0), labels: ['personal'] });
+  const claude = fakeClaude();
+  claude.answer = (body, n) => (n === 1
+    ? { text: 'Two tasks mention the dentist. Which one do you mean?' }
+    : {
+      text: 'Marking the invoice as waiting and adding the reminder.',
+      calls: [
+        { name: 'edit_task', input: { task: claude.ref(body, 'Dentist: pay the invoice'), ...KEEP, waiting: true, day: day(2) } },
+        { name: 'add_task', input: { title: 'Email Sarah the report', day: day(1), time: '10:00', side: 'work', waiting: false, deep: true, minutes: 45, deadline: day(4), note: 'Use the Q4 numbers' } },
+        { name: 'drop_task', input: { task: claude.ref(body, 'Dentist: book the cleaning') } },
+        { name: 'finish_task', input: { task: 't999' } },
+      ],
+    });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey() });
+
+  // Words typed in the Add box go straight to Claude.
+  await page.fill('#capture', 'the dentist one is waiting on them');
+  await page.click('.cap-claude');
+  await page.waitForSelector('.claude-say');
+  assert.match(await page.locator('.claude-say').innerText(), /Which one do you mean/);
+  assert.equal(await page.inputValue('#capture'), '');
+  await page.fill('#claude-text', 'the invoice. also add email Sarah the report tomorrow at 10, and drop the cleaning');
+  await page.click('#claude-form button[type="submit"]');
+  await page.waitForSelector('.claude-steps');
+
+  const text = await page.locator('.claude-steps').innerText();
+  assert.match(text, /New\s+Email Sarah the report\s+tomorrow, .* at 10:00, Work, needs a block of time, 45 min/);
+  assert.match(text, /Left out\. That task is no longer on the list\./);
+  assert.equal(await page.locator('.claude-step input').count(), 3, 'a change that cannot be made has no box to tick');
+  assert.equal(await page.locator('#claude-apply').innerText(), 'Make 3 changes');
+  await page.locator('.claude-step', { hasText: 'book the cleaning' }).locator('input').uncheck();
+  assert.equal(await page.locator('#claude-apply').innerText(), 'Make 2 changes');
+  await page.click('#claude-apply');
+  await settle(page);
+
+  assert.deepEqual(b.labels, ['personal', 'waiting']);
+  assert.equal(b.due.date, day(2));
+  assert.equal(a.checked, false, 'the change left out did not happen');
+  assert.deepEqual(a.labels, ['personal']);
+  const added = api.requests.flatMap((r) => (r.body && r.body.commands) || []).find((c) => c.type === 'item_add');
+  assert.deepEqual(added.args, {
+    content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'],
+    due: { date: `${day(1)}T10:00:00` }, duration: { amount: 45, unit: 'minute' }, deadline: { date: day(4), lang: 'en' },
+  });
+  assert.equal(api.items.filter((t) => t.content === 'Email Sarah the report').length, 1);
+
+  // The second request carried the whole conversation, and its start did not change.
+  const [first, second] = claude.requests.filter((r) => r.path === '/v1/messages').map((r) => r.body);
+  assert.deepEqual(second.system, first.system);
+  assert.deepEqual(second.messages.map((m) => m.role), ['user', 'assistant', 'user']);
+  assert.equal(second.messages[0].content[0].text, 'the dentist one is waiting on them');
+
+  // Undo takes back everything in one tap. The added task is dropped, not deleted.
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual(b.labels, ['personal']);
+  assert.equal(b.due.date, day(0));
+  const gone = api.items.find((t) => t.content === 'Email Sarah the report');
+  assert.equal(gone.checked, true);
+  assert.ok(gone.labels.includes('dropped'));
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Tell Claude: talking sends what was heard, and a blocked microphone is explained', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
+  const claude = fakeClaude();
+  claude.answer = (body) => ({ text: 'Finishing the dentist call.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Call the dentist') } }] });
+  // A stand-in for the browser's speech recognition.
+  const speech = `${withKey()}
+    window.__speech = { blocked: false, text: 'I called the dentist' };
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          if (window.__speech.blocked) this.onerror({ error: 'not-allowed' });
+          else {
+            this.onresult({ results: [[{ transcript: 'I called' }]] });
+            this.onresult({ results: [[{ transcript: window.__speech.text }]] });
+          }
+          this.onend();
+        }, 60);
+      }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { claude, init: speech });
+
+  await page.click('.cap-claude');
+  await page.click('[data-act="claude-talk"]');
+  await page.waitForSelector('.claude-steps');
+  assert.match(await page.locator('.claude-said').innerText(), /I called the dentist/);
+  assert.equal(await page.locator('#claude-apply').innerText(), 'Do it');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'claude-apply', 'one tap or Enter approves');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(t.checked, true);
+  assert.equal(claude.requests.filter((r) => r.path === '/v1/messages')[0].body.messages[0].content[0].text, 'I called the dentist');
+
+  await page.evaluate(() => { window.__speech.blocked = true; });
+  await page.keyboard.press('c');
+  await page.click('[data-act="claude-talk"]');
+  await page.waitForSelector('#claude-error');
+  assert.match(await page.locator('#claude-error').innerText(), /microphone is blocked/);
+  assert.equal(claude.requests.filter((r) => r.path === '/v1/messages').length, 1, 'nothing was sent');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.claude-sheet').count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Tell Claude: when Claude cannot be reached the words are kept and no task changes', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
+  const claude = fakeClaude();
+  claude.answer = (body) => ({ calls: [{ name: 'drop_task', input: { task: claude.ref(body, 'Call the dentist') } }] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey() });
+  const before = todoistWrites(api).length;
+
+  // No connection.
+  claude.offline = true;
+  await page.click('.cap-claude');
+  await page.fill('#claude-text', 'drop the dentist call');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-wait');
+  await page.waitForSelector('#claude-error', { timeout: 20000 });
+  assert.match(await page.locator('#claude-error').innerText(), /No connection to Claude/);
+  assert.equal(await page.inputValue('#claude-text'), 'drop the dentist call');
+
+  // Stopped by the person while Claude is still working.
+  claude.offline = false;
+  claude.delay = 3000;
+  await page.click('#claude-form button[type="submit"]');
+  await page.waitForSelector('.claude-wait');
+  await page.click('[data-act="claude-stop"]');
+  await page.waitForSelector('#claude-text');
+  assert.equal(await page.inputValue('#claude-text'), 'drop the dentist call');
+  assert.equal(await page.locator('#claude-error').count(), 0);
+
+  // A key that Anthropic no longer accepts.
+  claude.delay = 0;
+  claude.key = 'sk-ant-rotated';
+  await page.click('#claude-form button[type="submit"]');
+  await page.waitForSelector('#claude-key-form');
+  assert.match(await page.locator('#claude-error').innerText(), /did not accept the API key/);
+  await page.fill('#claude-key', 'sk-ant-rotated');
+  await page.click('#claude-key-form button[type="submit"]');
+  await page.waitForSelector('.claude-steps');
+  assert.match(await page.locator('.claude-steps').innerText(), /Call the dentist\s+Drop\. It stays in your Todoist history\./);
+
+  // Closing without approving changes nothing.
+  await page.click('.sheet-x');
+  await settle(page);
+  assert.equal(todoistWrites(api).length, before);
+  assert.equal(t.checked, false);
+
+  // The shortcut on the app icon opens the sheet.
+  await page.goto(`${base}?claude=1`);
+  await page.waitForSelector('#claude-text');
+  assert.equal(new URL(page.url()).search, '');
+  await page.keyboard.press('Escape');
+
+  // The key can be removed from the device in Settings.
+  await page.click('.tab[data-view="ledger"]');
+  assert.match(await page.locator('#claude-box').innerText(), /On for this device/);
+  page.once('dialog', (d) => d.accept());
+  await page.click('[data-act="claude-forget"]');
+  assert.match(await page.locator('#claude-box').innerText(), /Set it up/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.claude.key')), null);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Tell Claude fits a small phone: nothing scrolls sideways and every button can be tapped', async () => {
+  const api = fakeTodoist();
+  api.add('A task with a very long title that keeps going so the plan has to wrap it across several lines on a narrow screen', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = (body) => ({
+    text: 'Moving it.',
+    calls: [{ name: 'edit_task', input: { task: 't1', ...KEEP, day: day(5), note: 'https://example.com/a/very/long/link/that/does/not/break/anywhere/at/all/and/keeps/going' } }],
+  });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), width: 320 });
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+  const size = (sel) => page.locator(sel).first().evaluate((el) => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; });
+
+  assert.ok(await fits(), 'the bar with the Claude button fits');
+  const [w, h] = await size('.cap-claude');
+  assert.ok(w >= 44 && h >= 40, `the Claude button is big enough to tap (${w} by ${h})`);
+  assert.ok((await size('#capture'))[0] >= 80, 'the Add box is still usable');
+
+  await page.click('.cap-claude');
+  await page.waitForSelector('#claude-text');
+  assert.ok(await fits());
+  assert.ok((await size('#claude-form .primary'))[1] >= 44);
+  await page.fill('#claude-text', 'move it to next week');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-steps');
+  assert.ok(await fits(), 'a long title and a long link wrap inside the sheet');
+  const sheet = await page.locator('.claude-sheet').evaluate((el) => el.scrollWidth <= el.clientWidth);
+  assert.ok(sheet);
+  assert.ok((await size('#claude-apply'))[1] >= 44);
+  assert.deepEqual(errors, []);
   await ctx.close();
 });

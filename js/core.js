@@ -57,6 +57,15 @@ export function parseDue(due) {
   return { day: raw.slice(0, 10), time: raw.slice(11, 16) };
 }
 
+// The due value to send to Todoist for a day and an optional time. A repeating task keeps its rule.
+export function dueFor(item, day, time = null) {
+  const date = time ? `${day}T${time}:00` : day;
+  if (item && item.due && item.due.is_recurring) {
+    return { date, string: item.due.string, is_recurring: true, lang: item.due.lang || 'en' };
+  }
+  return { date };
+}
+
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 

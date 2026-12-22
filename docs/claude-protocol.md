@@ -24,3 +24,7 @@ Once a day, review the open tasks and:
 6. Never delete a task. To retire one, add the label `dropped` and complete it.
 
 Ranking order when choosing p1: hard deadlines in the next 2 days, people waiting on a reply, money and renewals with a real date, then work that moves the year's goals.
+
+## Tell Claude, inside the app
+
+The app has its own small Claude: the person types or says a change and approves it. It follows the same marks as above (a side label, `waiting` with a check date, `deep`, the deadline field, `dropped` plus complete instead of delete). It sets p1 when asked to put a task first, and the nightly review may reset that. A new task with no day goes to today, the same as the Add box. Its instructions and tools are in `js/assistant.js`.

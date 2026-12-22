@@ -1,10 +1,11 @@
 import {
   LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
-  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, parseCapture, waitingWho, waitingSince,
+  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, parseCapture, waitingWho, waitingSince, dueFor,
   selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried,
 } from './core.js';
 import { createStore } from './data.js';
 import { createSync, cleanSettings, DEFAULT_REPO, TOKEN_URL } from './sync.js';
+import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 
 // ---------- small helpers ----------
 
@@ -74,12 +75,16 @@ const ui = {
   search: '',
   toast: null,
   captureArea: null,
+  claude: null,
   signInError: '',
   syncError: '',
   leaving: new Set(),
 };
 
 const store = createStore({ onChange: () => render({ background: true }) });
+
+// Tell Claude: the official SDK is large, so it is fetched the first time it is needed.
+const assistant = createAssistant({ loadSdk: () => import('./vendor/anthropic-sdk.js').then((m) => m.default) });
 
 function currentMode() {
   const o = local.get('keel.mode', null);
@@ -103,14 +108,6 @@ function compute() {
 }
 
 // ---------- actions on tasks ----------
-
-function dueFor(item, day, time = null) {
-  const date = time ? `${day}T${time}:00` : day;
-  if (item && item.due && item.due.is_recurring) {
-    return { date, string: item.due.string, is_recurring: true, lang: item.due.lang || 'en' };
-  }
-  return { date };
-}
 
 function toast(text, undo = null) {
   clearTimeout(toast.timer);
@@ -535,6 +532,7 @@ function viewLedger() {
         <button class="primary" type="submit">Save settings</button>
       </form>
       ${syncHtml()}
+      ${claudeBoxHtml()}
       <div class="choices quiet">
         <button data-act="welcome-preview">Show the welcome-back screen</button>
         <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
@@ -571,6 +569,263 @@ function syncHtml() {
         <button data-act="sync-off">Stop syncing on this device</button>
       </div>
     </div>`;
+}
+
+// ---------- Tell Claude: type or say a change, approve it, done ----------
+
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+let hearing = null; // the speech recogniser while it listens
+const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
+
+function timeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {
+    return '';
+  }
+}
+
+function openClaude(text = '') {
+  if (!store.signedIn || ui.burst || ui.sweep || ui.welcome || ui.claude) return;
+  ui.sheet = null;
+  ui.claude = { phase: assistant.hasKey ? 'ask' : 'setup', draft: String(text || '').trim(), said: '', say: '', steps: [], off: new Set(), error: '', listening: false, chat: null, stop: null };
+  render();
+  if (ui.claude.draft && assistant.hasKey) askClaude(ui.claude.draft);
+  else focusClaude();
+}
+
+function closeClaude() {
+  const c = ui.claude;
+  if (!c) return;
+  ui.claude = null;
+  if (c.stop) c.stop.abort();
+  stopHearing();
+  render();
+}
+
+// Put the cursor where the next step is. On a touch screen the text box is left alone, so the
+// keyboard does not cover the Talk button.
+function focusClaude() {
+  const c = ui.claude;
+  if (!c) return;
+  const touch = window.matchMedia('(pointer: coarse)').matches;
+  const el = c.phase === 'setup' ? $('#claude-key') : c.phase === 'plan' ? $('#claude-apply') : c.phase === 'ask' && !touch ? $('#claude-text') : null;
+  if (el && !(touch && c.phase === 'setup')) el.focus();
+}
+
+function askClaude(words) {
+  const c = ui.claude;
+  const said = String(words || '').trim();
+  if (!c || !said || c.phase === 'busy') return;
+  stopHearing();
+  if (!c.chat) {
+    compute();
+    c.chat = assistant.start({ rows: model.rows, item: store.item, today: model.today, now: new Date(), settings, zone: timeZone() });
+  }
+  Object.assign(c, { phase: 'busy', said, draft: '', error: '', steps: [], off: new Set(), stop: new AbortController() });
+  render();
+  c.chat.send(said, { signal: c.stop.signal })
+    .then((res) => {
+      if (ui.claude !== c) return;
+      c.say = res.say;
+      c.steps = res.kind === 'plan' ? res.steps : [];
+      c.phase = res.kind === 'plan' ? 'plan' : 'ask';
+    })
+    .catch((err) => {
+      if (ui.claude !== c) return;
+      // The words go back in the box, so one tap sends them again.
+      c.draft = said;
+      c.phase = err.code === 'auth' || err.code === 'nokey' ? 'setup' : 'ask';
+      c.error = err.code === 'stopped' ? '' : err.message;
+    })
+    .finally(() => {
+      if (ui.claude !== c) return;
+      c.stop = null;
+      render();
+      focusClaude();
+    });
+}
+
+// Make the approved changes. Each goes through the same outbox as a change made by hand.
+function applyClaude() {
+  const c = ui.claude;
+  if (!c || c.phase !== 'plan') return;
+  const undo = [];
+  c.steps.forEach((s, i) => {
+    if (!s.ok || c.off.has(i)) return;
+    if (s.kind === 'add') {
+      const tempId = store.add(s.add);
+      undo.push(() => {
+        // Nothing is ever deleted: an added task that is undone is dropped, and stays in the history.
+        const added = store.item(tempId);
+        if (!added) return;
+        store.update(added.id, { labels: [...new Set([...(added.labels || []), LABEL.dropped])] }, `Undo adding "${added.content}"`);
+        store.close(added.id, `Undo adding "${added.content}"`);
+      });
+      return;
+    }
+    const item = store.item(s.id);
+    if (!item) return;
+    if (s.kind === 'edit') {
+      const { args, before } = resolveEdit(item, s);
+      store.update(s.id, args, `Change "${item.content}" with Claude`);
+      undo.push(() => store.update(s.id, before, `Undo the change to "${item.content}"`));
+    } else if (s.kind === 'finish') {
+      const snap = store.close(s.id);
+      bump('done');
+      undo.push(() => store.restore(snap));
+    } else if (s.kind === 'drop') {
+      const snap = store.snapshot(s.id);
+      if (!(item.due && item.due.is_recurring)) store.update(s.id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
+      store.close(s.id, `Drop "${item.content}"`);
+      undo.push(() => store.restore(snap));
+    }
+  });
+  ui.claude = null;
+  render();
+  if (undo.length) toast(`${plural(undo.length, 'change')} made.`, () => undo.reverse().forEach((fn) => fn()));
+  else toast('Nothing was changed.');
+}
+
+function stopHearing() {
+  const rec = hearing;
+  hearing = null;
+  if (ui.claude) ui.claude.listening = false;
+  if (!rec) return;
+  try {
+    rec.abort();
+  } catch {
+    /* already stopped */
+  }
+}
+
+const MIC_PROBLEMS = {
+  'not-allowed': 'The microphone is blocked for this site. Allow it in the browser’s site settings, or use the microphone on your keyboard.',
+  'service-not-allowed': 'Voice is not available in this browser. Use the microphone on your keyboard.',
+  'audio-capture': 'No microphone was found. You can still type.',
+  network: 'Voice needs a connection. You can still type.',
+  'no-speech': 'Nothing was heard. Tap Talk and try again.',
+};
+
+// Listen once. What was heard goes into the box and is sent as soon as the person stops talking.
+function hear() {
+  const c = ui.claude;
+  if (!c || !Speech || c.phase !== 'ask') return;
+  if (hearing) {
+    hearing.stop(); // a second tap ends the listening and sends what was heard
+    return;
+  }
+  const rec = new Speech();
+  const base = c.draft.trim();
+  let heard = '';
+  let problem = '';
+  rec.lang = navigator.language || 'en-US';
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.onresult = (e) => {
+    let text = '';
+    for (let i = 0; i < e.results.length; i += 1) text += e.results[i][0].transcript;
+    heard = text.trim();
+    c.draft = [base, heard].filter(Boolean).join(' ');
+    const box = $('#claude-text');
+    if (box) box.value = c.draft;
+  };
+  rec.onerror = (e) => {
+    if (e.error !== 'aborted') problem = MIC_PROBLEMS[e.error] || 'Voice did not work this time. You can still type.';
+  };
+  rec.onend = () => {
+    if (hearing !== rec) return; // stopped by closing the sheet or by sending
+    hearing = null;
+    if (ui.claude !== c) return;
+    c.listening = false;
+    if (heard && !problem) {
+      askClaude(c.draft);
+      return;
+    }
+    c.error = problem || MIC_PROBLEMS['no-speech'];
+    render();
+  };
+  hearing = rec;
+  c.listening = true;
+  c.error = '';
+  try {
+    rec.start();
+  } catch {
+    hearing = null;
+    c.listening = false;
+    c.error = MIC_PROBLEMS['service-not-allowed'];
+  }
+  render();
+}
+
+const applyLabel = (n) => (n === 0 ? 'Nothing to do' : n === 1 ? 'Do it' : `Make ${n} changes`);
+
+function claudeHtml() {
+  const c = ui.claude;
+  if (!c) return '';
+  const error = c.error ? `<p class="fine warn-text" id="claude-error" role="alert">${esc(c.error)}</p>` : '';
+  const said = c.said ? `<p class="claude-said">${esc(c.said)}</p>` : '';
+  let body = '';
+  if (c.phase === 'setup') {
+    body = `
+      <p class="sheet-title">Type or say what to change. Claude turns it into task edits, and nothing changes until you say yes.</p>
+      <form id="claude-key-form" class="stack">
+        <label>Claude API key<input class="field" id="claude-key" type="password" name="key" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" required></label>
+        ${error}
+        <button class="primary" type="submit">Save the key</button>
+      </form>
+      <p class="fine"><a class="link" href="${esc(KEY_URL)}" target="_blank" rel="noopener">Create an API key in the Claude Console</a>. It runs on Claude Sonnet and is billed to your Anthropic account, about a cent or two for each request.</p>
+      <p class="fine">The key is stored on this device only. Each request sends your open tasks and what you typed or said to Anthropic, and nowhere else.</p>`;
+  } else if (c.phase === 'busy') {
+    body = `
+      ${said}
+      <p class="claude-wait" role="status"><span class="claude-mark"></span>Claude is reading your tasks…</p>
+      <div class="claude-row"><button data-act="claude-stop">Stop</button></div>`;
+  } else if (c.phase === 'plan') {
+    const n = c.steps.filter((s, i) => s.ok && !c.off.has(i)).length;
+    body = `
+      ${said}
+      ${c.say ? `<p class="claude-say">${block(c.say)}</p>` : ''}
+      <ul class="plain claude-steps">
+        ${c.steps.map((s, i) => (s.ok
+          ? `<li><label class="claude-step"><input type="checkbox" data-step="${i}" ${c.off.has(i) ? '' : 'checked'}><span class="step-body"><span class="step-title">${s.kind === 'add' ? '<span class="step-new">New</span> ' : ''}${inline(s.title)}</span>${s.lines.map((l) => `<span class="step-line">${esc(l)}</span>`).join('')}</span></label></li>`
+          : `<li class="claude-step is-skipped"><span class="step-body"><span class="step-title">${s.title ? inline(s.title) : 'One change'}</span><span class="step-line">Left out. ${esc(s.problem)}</span></span></li>`)).join('')}
+      </ul>
+      <div class="claude-row">
+        <button data-act="claude-again">Rephrase</button>
+        <button class="primary" id="claude-apply" data-act="claude-apply" ${n ? '' : 'disabled'}>${applyLabel(n)}</button>
+      </div>`;
+  } else {
+    body = `
+      ${c.say ? `${said}<p class="claude-say">${block(c.say)}</p>` : '<p class="sheet-title">Say what to change. You approve it before anything happens.</p>'}
+      <form id="claude-form">
+        <textarea class="field" id="claude-text" name="text" rows="3" placeholder="${c.say ? 'Type your answer' : 'For example: move the dentist call to Friday. I finished the budget.'}" aria-label="${c.say ? 'Your answer' : 'What should change'}" enterkeyhint="send" autocapitalize="sentences">${esc(c.draft)}</textarea>
+        ${error}
+        <div class="claude-row">
+          ${Speech ? `<button type="button" class="talk${c.listening ? ' is-on' : ''}" data-act="claude-talk" aria-pressed="${c.listening}">${MIC}<span>${c.listening ? 'Listening. Tap to send.' : 'Talk'}</span></button>` : ''}
+          <button class="primary" type="submit">Send</button>
+        </div>
+      </form>`;
+  }
+  return `<div class="scrim" data-act="claude-close"></div>
+    <div class="sheet claude-sheet" role="dialog" aria-modal="true" aria-labelledby="claude-h">
+      <div class="sheet-head"><h2 id="claude-h"><span class="claude-mark"></span>Tell Claude</h2><button class="sheet-x" data-act="claude-close">Close</button></div>
+      ${body}
+    </div>`;
+}
+
+function claudeBoxHtml() {
+  return assistant.hasKey
+    ? `<div class="syncbox" id="claude-box">
+        <h4>Tell Claude</h4>
+        <p class="fine">On for this device. Tap the diamond next to Add, then type or talk. It runs on Claude Sonnet through your Anthropic API key.</p>
+        <div class="choices quiet"><button data-act="claude-open">Open it</button><button data-act="claude-forget">Remove the key from this device</button></div>
+      </div>`
+    : `<div class="syncbox" id="claude-box">
+        <h4>Tell Claude</h4>
+        <p class="fine">Type or say what to change, then approve it with one tap. It needs an Anthropic API key, which stays on this device.</p>
+        <div class="choices"><button data-act="claude-open">Set it up</button></div>
+      </div>`;
 }
 
 // ---------- overlays: sheets, sweep, burst, welcome back ----------
@@ -847,8 +1102,9 @@ function frame(content) {
       <main id="main" class="view view-${ui.view}">${content}</main>
       <form class="capture" id="capture-form" autocomplete="off">
         <button type="button" class="cap-area" data-act="cap-area" aria-label="Add as ${area}. Tap to switch.">${area === 'work' ? 'Work' : 'Personal'}</button>
-        <input id="capture" type="text" placeholder="Add anything. It goes to today." aria-label="Add a task" enterkeyhint="done">
+        <input id="capture" type="text" placeholder="${window.matchMedia('(min-width: 30rem)').matches ? 'Add anything. It goes to today.' : 'Add anything'}" aria-label="Add a task. It goes to today." enterkeyhint="done">
         <button class="primary" type="submit">Add</button>
+        <button type="button" class="cap-claude" data-act="claude-open" aria-label="Tell Claude what to change" title="Tell Claude what to change"><span class="claude-mark"></span><span class="cap-claude-word">Claude</span></button>
       </form>
     </div>`;
 }
@@ -883,6 +1139,8 @@ function render({ background = false } = {}) {
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
   if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form'))) return;
+  // While Tell Claude is open the list behind it can wait. It is drawn again when the sheet closes.
+  if (background && ui.claude) return;
   if (!store.signedIn) {
     document.body.dataset.mode = 'all';
     app.innerHTML = signedOut();
@@ -909,8 +1167,8 @@ function render({ background = false } = {}) {
       }
     }
   }
-  $('#overlay').innerHTML = burstHtml() || sweepHtml() || welcomeHtml() || sheetHtml();
-  document.body.classList.toggle('has-overlay', Boolean(ui.burst || ui.sweep || ui.welcome || ui.sheet));
+  $('#overlay').innerHTML = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || sheetHtml();
+  document.body.classList.toggle('has-overlay', Boolean(ui.burst || ui.sweep || ui.welcome || ui.claude || ui.sheet));
   window.scrollTo(0, scrollY);
   renderToast();
 }
@@ -1084,6 +1342,39 @@ document.addEventListener('click', (e) => {
         render();
       }
       break;
+    case 'claude-open': {
+      // Words already typed in the Add box go straight to Claude.
+      const box = $('#capture');
+      const typed = box ? box.value.trim() : '';
+      if (box) box.value = '';
+      openClaude(typed);
+      break;
+    }
+    case 'claude-close':
+      closeClaude();
+      break;
+    case 'claude-stop':
+      if (ui.claude && ui.claude.stop) ui.claude.stop.abort();
+      break;
+    case 'claude-talk':
+      hear();
+      break;
+    case 'claude-apply':
+      applyClaude();
+      break;
+    case 'claude-again':
+      if (ui.claude) {
+        ui.claude.phase = 'ask';
+        render();
+        if ($('#claude-text')) $('#claude-text').focus();
+      }
+      break;
+    case 'claude-forget':
+      if (window.confirm('Remove the Claude API key from this device?')) {
+        assistant.forgetKey();
+        render();
+      }
+      break;
     default:
       break;
   }
@@ -1138,6 +1429,29 @@ document.addEventListener('submit', (e) => {
         ui.syncError = err.message;
       })
       .finally(() => render());
+  } else if (form.id === 'claude-form') {
+    askClaude($('#claude-text').value);
+  } else if (form.id === 'claude-key-form') {
+    const c = ui.claude;
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Checking the key…';
+    assistant.saveKey($('#claude-key').value)
+      .then((res) => {
+        toast(res.checked ? 'Claude is ready on this device.' : 'Key saved. It will be checked on the first request.');
+        if (ui.claude !== c) return;
+        c.phase = 'ask';
+        c.error = '';
+        render();
+        if (c.draft) askClaude(c.draft);
+        else focusClaude();
+      })
+      .catch((err) => {
+        if (ui.claude !== c) return;
+        c.error = err.message;
+        render();
+        focusClaude();
+      });
   }
 });
 
@@ -1145,6 +1459,8 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'search') {
     ui.search = e.target.value;
     render();
+  } else if (e.target.id === 'claude-text' && ui.claude) {
+    ui.claude.draft = e.target.value;
   }
 });
 
@@ -1154,22 +1470,43 @@ document.addEventListener('change', (e) => {
     ui.sheet = null;
     render();
     actions.move(id, e.target.value);
+  } else if (e.target.dataset.step && ui.claude) {
+    // Leave a proposed change out, or put it back in.
+    const c = ui.claude;
+    const i = Number(e.target.dataset.step);
+    if (e.target.checked) c.off.delete(i);
+    else c.off.add(i);
+    const n = c.steps.filter((s, j) => s.ok && !c.off.has(j)).length;
+    const go = $('#claude-apply');
+    go.textContent = applyLabel(n);
+    go.disabled = n === 0;
   }
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (ui.sheet) {
+    if (ui.claude) {
+      closeClaude();
+    } else if (ui.sheet) {
       ui.sheet = null;
       render();
     }
     return;
   }
+  // Enter sends what was typed to Claude. Shift and Enter starts a new line.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.id === 'claude-text') {
+    e.preventDefault();
+    askClaude(e.target.value);
+    return;
+  }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep) return;
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude) return;
   if (e.key === 'n' || e.key === '/') {
     e.preventDefault();
     $('#capture').focus();
+  } else if (e.key === 'c') {
+    e.preventDefault();
+    openClaude();
   }
 });
 
@@ -1202,6 +1539,10 @@ async function start() {
     history.replaceState(null, '', location.pathname);
   } else if (params.has('capture') && $('#capture')) {
     $('#capture').focus();
+  } else if (params.has('claude') && store.signedIn) {
+    // The "Tell Claude" shortcut on the app icon.
+    history.replaceState(null, '', location.pathname);
+    openClaude();
   }
 }
 
