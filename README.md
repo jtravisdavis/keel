@@ -28,6 +28,8 @@ Other parts:
 
 1. Every change waits in an outbox on the device until Todoist confirms it. It survives reloads and being offline, and it is sent once.
 2. A change Todoist refuses is kept in the Ledger with Try again and Discard. It is never dropped silently.
+   If the key stops working, the Ledger asks for a new one and sends what was waiting with it.
+   If a sync fails for any other reason, the status line says so and keeps saying so, across reloads, until a sync works.
 3. Every open task is placed in exactly one of four places: due now, waiting, ahead, or no date yet. The Ledger shows the four counts and the total, and lists by name any task without a place.
 4. A full recount runs at least every 12 hours and on request. It compares Todoist's complete list with the local copy and corrects any difference.
 5. Nothing is deleted. Dropping a task labels it `dropped` and completes it, so it stays in Todoist's history.
@@ -50,7 +52,7 @@ Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read an
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 38 rule tests and 24 browser tests against stand-ins for Todoist, GitHub and the Claude API
+npm run test:all   # 95 rule and data tests and 51 browser tests against stand-ins for Todoist, GitHub and the Claude API
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app. One of them is made elsewhere: `js/vendor/anthropic-sdk.js` is the official Anthropic SDK (`@anthropic-ai/sdk`, Apache-2.0) bundled into a single file, and `npm run vendor:claude` rebuilds it.

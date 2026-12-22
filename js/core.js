@@ -457,6 +457,23 @@ export function audit(rows, today) {
   return { total, placed, counts, perArea, homeless, guessedArea, oldest, ok: homeless.length === 0 };
 }
 
+// ---------- the status line at the top ----------
+
+// Trouble comes first, so "all in place" is only ever said after a sync with Todoist that worked.
+// state: 'auth', 'offline' or 'error' when the last sync ended that way, otherwise anything else.
+export function pillFor({ state = 'ok', failed = 0, outbox = 0, homeless = 0, total = 0, counting = false, loaded = true } = {}) {
+  const n = (count) => `${count} ${count === 1 ? 'change' : 'changes'}`;
+  // Before the first list has ever arrived there is no saved copy to speak of.
+  const copy = loaded ? 'Showing your saved copy.' : 'Nothing loaded yet.';
+  if (state === 'auth') return { tone: 'warn', text: 'Todoist key stopped working' };
+  if (state === 'error') return { tone: 'warn', text: outbox ? `Sync problem. ${n(outbox)} saved here.` : `Sync problem. ${copy}` };
+  if (failed) return { tone: 'warn', text: `${n(failed)} refused` };
+  if (state === 'offline') return { tone: 'plain', text: `Offline. ${outbox ? `${n(outbox)} saved here.` : copy}` };
+  if (homeless) return { tone: 'warn', text: `${homeless} without a place` };
+  if (counting) return { tone: 'plain', text: 'Counting your tasks', still: true };
+  return { tone: 'ok', text: `All ${total} in place` };
+}
+
 // ---------- re-entry after time away ----------
 
 export function reentry(rows, lastOpenIso, today, now = new Date()) {

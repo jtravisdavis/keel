@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseDue, addDays, diffDays, relativeDay, guessArea, autoMode, nextBoundary, DEFAULT_SETTINGS,
   derive, audit, rank, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
-  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, BUCKETS,
+  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, BUCKETS, pillFor,
 } from '../js/core.js';
 
 const TODAY = '2026-12-22';
@@ -208,4 +208,22 @@ test('welcome back appears only after a real gap and reports what moved', () => 
   assert.deepEqual(w.carried.map((r) => r.content), ['Carried']);
   assert.deepEqual(w.deadlines.map((r) => r.content), ['Deadline soon']);
   assert.deepEqual(w.nudges.map((r) => r.content), ['Waiting']);
+});
+
+test('on the status line, trouble with the sync outranks every count', () => {
+  assert.deepEqual(pillFor({ state: 'ok', total: 12 }), { tone: 'ok', text: 'All 12 in place' });
+  assert.equal(pillFor({ state: 'error', total: 12 }).text, 'Sync problem. Showing your saved copy.');
+  assert.equal(pillFor({ state: 'error', total: 12 }).tone, 'warn');
+  assert.equal(pillFor({ state: 'error', outbox: 1 }).text, 'Sync problem. 1 change saved here.');
+  assert.equal(pillFor({ state: 'auth', total: 12, outbox: 3 }).text, 'Todoist key stopped working');
+  assert.equal(pillFor({ state: 'offline', outbox: 2 }).text, 'Offline. 2 changes saved here.');
+  assert.equal(pillFor({ state: 'offline' }).text, 'Offline. Showing your saved copy.');
+  assert.equal(pillFor({ state: 'offline', loaded: false }).text, 'Offline. Nothing loaded yet.', 'no saved copy is claimed before the first list arrived');
+  assert.equal(pillFor({ state: 'error', loaded: false }).text, 'Sync problem. Nothing loaded yet.');
+  assert.equal(pillFor({ state: 'ok', failed: 1, total: 5 }).text, '1 change refused');
+  assert.equal(pillFor({ state: 'ok', homeless: 2, total: 5 }).text, '2 without a place');
+  assert.equal(pillFor({ state: 'ok', counting: true }).text, 'Counting your tasks');
+  // A broken link to Todoist outranks everything else: the counts below it cannot be trusted.
+  assert.equal(pillFor({ state: 'error', failed: 2, homeless: 1 }).tone, 'warn');
+  assert.match(pillFor({ state: 'error', failed: 2, homeless: 1 }).text, /^Sync problem/);
 });
