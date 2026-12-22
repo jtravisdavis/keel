@@ -1,8 +1,8 @@
-# Keel
+# Làm Gì
 
-A calm front end for Todoist. One screen says what to do now, and a ledger proves that nothing on the list is lost.
+A calm front end for Todoist (formerly Keel). One screen says what to do now, and a ledger proves that nothing on the list is lost.
 
-Keel is a static web app. It has no server of its own. Tasks stay in Todoist; the app reads and writes them from the browser with your Todoist API token, which is stored on your device only. This repository holds code only: no tasks, no names, no token.
+Làm Gì is a static web app. It has no server of its own. Tasks stay in Todoist; the app reads and writes them from the browser with your Todoist API token, which is stored on your device only. Settings can sync between devices through a private GitHub repository that you own. This repository holds code only: no tasks, no names, no token.
 
 ## What it does
 
@@ -33,7 +33,7 @@ Other parts:
 
 ## How tasks are marked
 
-Keel uses plain Todoist features, so Claude and the Todoist apps can read and write the same marks. See [docs/claude-protocol.md](docs/claude-protocol.md).
+Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read and write the same marks. See [docs/claude-protocol.md](docs/claude-protocol.md).
 
 | Mark | Meaning |
 |---|---|
@@ -49,10 +49,20 @@ Keel uses plain Todoist features, so Claude and the Todoist apps can read and wr
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 13 rule tests and 15 browser tests against a stand-in Todoist
+npm run test:all   # 23 rule tests and 19 browser tests against stand-ins for Todoist and GitHub
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app.
+
+## Settings on every device
+
+Work hours, work days, the extra words that mean personal, and the burst and deep-work lengths sync through a second, private repository (`lam-gi-data`), using a fine-grained access token that can reach only that repository.
+
+1. Create a private repository named `lam-gi-data`. It can be empty.
+2. In the app open Ledger, then Settings, and follow "Create the access token on GitHub". Give the token access to `lam-gi-data` only, with Contents set to read and write.
+3. Paste the token and press Connect. Do this once on each device.
+
+The app keeps one file there, `settings.json`, which is plain JSON and can be edited by hand. A device that has not changed its settings takes the file. When two devices both changed, the later change wins, and the repository history keeps every earlier version. A change made offline uploads when the connection returns. Tasks and tokens are never written to the repository.
 
 ## Publishing
 

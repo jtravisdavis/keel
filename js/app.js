@@ -4,6 +4,7 @@ import {
   selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried,
 } from './core.js';
 import { createStore } from './data.js';
+import { createSync, cleanSettings, DEFAULT_REPO, TOKEN_URL } from './sync.js';
 
 // ---------- small helpers ----------
 
@@ -49,6 +50,19 @@ const local = {
 const settings = { ...DEFAULT_SETTINGS, ...local.get('keel.settings.v1', {}) };
 const saveSettings = () => local.set('keel.settings.v1', settings);
 
+// Settings travel between devices through a private GitHub repository (see sync.js).
+let started = false;
+const sync = createSync({
+  read: () => cleanSettings(settings),
+  apply: (remote) => {
+    Object.assign(settings, cleanSettings(remote));
+    saveSettings();
+  },
+  onStatus: () => {
+    if (typeof render === 'function' && started) render({ background: true });
+  },
+});
+
 const ui = {
   view: 'now',
   restOpen: false,
@@ -61,6 +75,7 @@ const ui = {
   toast: null,
   captureArea: null,
   signInError: '',
+  syncError: '',
   leaving: new Set(),
 };
 
@@ -519,11 +534,43 @@ function viewLedger() {
         <label class="wide">Extra words that mean personal, separated by commas<input class="field" type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name"></label>
         <button class="primary" type="submit">Save settings</button>
       </form>
+      ${syncHtml()}
       <div class="choices quiet">
         <button data-act="welcome-preview">Show the welcome-back screen</button>
         <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
       </div>
     </section>`;
+}
+
+function syncHtml() {
+  const st = sync.status;
+  if (!sync.connected) {
+    return `
+      <div class="syncbox">
+        <h4>Settings on every device</h4>
+        <p class="fine">Settings are saved on this device only. Connect a private GitHub repository that you own and they follow you to every device. Tasks stay in Todoist.</p>
+        <form id="sync-form" class="settings">
+          <label class="wide">GitHub access token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></label>
+          <label class="wide">Private data repository<input class="field" type="text" name="repo" value="${esc(DEFAULT_REPO)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <button class="primary" type="submit">Connect</button>
+        </form>
+        ${ui.syncError ? `<p class="fine warn-text" id="sync-error">${esc(ui.syncError)}</p>` : ''}
+        <p class="fine"><a class="link" href="${esc(TOKEN_URL)}" target="_blank" rel="noopener">Create the access token on GitHub</a>. Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>. If the repository already holds settings, this device takes them.</p>
+      </div>`;
+  }
+  const line =
+    st.state === 'syncing' ? `Syncing with ${st.repo}…`
+    : st.message ? st.message
+    : `Synced through ${st.repo}${st.last ? `, checked ${timeAgo(new Date(st.last).toISOString())}` : ''}.`;
+  return `
+    <div class="syncbox">
+      <h4>Settings on every device</h4>
+      <p class="fine${st.state === 'error' || st.state === 'auth' ? ' warn-text' : ''}" id="sync-line">${esc(line)}${st.pending && st.state !== 'syncing' ? ' One change is waiting to upload.' : ''}</p>
+      <div class="choices quiet">
+        <button data-act="sync-now">Sync now</button>
+        <button data-act="sync-off">Stop syncing on this device</button>
+      </div>
+    </div>`;
 }
 
 // ---------- overlays: sheets, sweep, burst, welcome back ----------
@@ -809,7 +856,7 @@ function frame(content) {
 function signedOut() {
   return `
     <div class="gate">
-      <h1 class="gate-name">Keel</h1>
+      <h1 class="gate-name">Làm Gì</h1>
       <p class="gate-lede">One screen that says what to do now, and proof that nothing on your list is lost.</p>
       <form id="signin-form" class="stack">
         <label>Your Todoist API token
@@ -835,7 +882,7 @@ function render({ background = false } = {}) {
   const app = $('#app');
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form'))) return;
+  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form'))) return;
   if (!store.signedIn) {
     document.body.dataset.mode = 'all';
     app.innerHTML = signedOut();
@@ -1025,6 +1072,18 @@ document.addEventListener('click', (e) => {
     case 'demo':
       store.signIn('demo').then(() => render());
       break;
+    case 'sync-now':
+      sync.sync().then((st) => {
+        if (st.state === 'idle') toast('Settings are in sync.');
+        render();
+      });
+      break;
+    case 'sync-off':
+      if (window.confirm('Stop syncing settings on this device? The settings stay here and in the repository.')) {
+        sync.disconnect();
+        render();
+      }
+      break;
     default:
       break;
   }
@@ -1064,8 +1123,21 @@ document.addEventListener('submit', (e) => {
     settings.workEnd = data.get('workEnd') || settings.workEnd;
     settings.personalWords = data.get('personalWords') || '';
     saveSettings();
-    toast('Settings saved.');
+    sync.changed();
+    toast(sync.connected ? 'Settings saved. They sync to your other devices.' : 'Settings saved.');
     render();
+  } else if (form.id === 'sync-form') {
+    const data = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    ui.syncError = '';
+    sync.connect(data.get('token'), String(data.get('repo') || ''))
+      .then(() => toast('Connected. Settings now sync between devices.'))
+      .catch((err) => {
+        ui.syncError = err.message;
+      })
+      .finally(() => render());
   }
 });
 
@@ -1115,7 +1187,9 @@ function checkWelcome() {
 }
 
 async function start() {
+  started = true;
   render();
+  sync.sync();
   if (store.signedIn) {
     await store.refresh();
     checkWelcome();
@@ -1132,15 +1206,22 @@ async function start() {
 }
 
 document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') sync.sync();
   if (document.visibilityState === 'visible' && store.signedIn) {
     store.refresh().then(checkWelcome);
   } else if (document.visibilityState === 'hidden' && store.signedIn) {
     localStorage.setItem('keel.lastOpen', new Date().toISOString());
   }
 });
-window.addEventListener('online', () => store.refresh());
+window.addEventListener('online', () => {
+  store.refresh();
+  sync.sync();
+});
 setInterval(() => {
-  if (document.visibilityState === 'visible' && store.signedIn && !ui.burst) store.refresh();
+  if (document.visibilityState === 'visible' && store.signedIn && !ui.burst) {
+    store.refresh();
+    sync.sync();
+  }
 }, 5 * 60000);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

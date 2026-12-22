@@ -157,9 +157,10 @@ function fakeTodoist() {
   return api;
 }
 
-async function open(api, { signIn = true } = {}) {
+async function open(api, { signIn = true, gh = null } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   await ctx.route('https://api.todoist.com/**', api.handle);
+  if (gh) await ctx.route('https://api.github.com/**', gh.handle);
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -484,5 +485,144 @@ test('the sample tasks run without any network and all have a place', async () =
   await page.waitForSelector('.tabs');
   assert.match(await pill(page), /All \d+ in place/);
   assert.equal(calls, 0);
+  await ctx.close();
+});
+
+// ---------- settings sync through a private GitHub repository ----------
+
+// A small in-memory GitHub with one data repository. It applies the header rule GitHub applies to browsers.
+function fakeGitHub({ isPrivate = true } = {}) {
+  const gh = { file: null, version: 0, requests: [], offline: false, token: 'github_pat_good' };
+  const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
+  gh.settings = () => JSON.parse(gh.file.text);
+  gh.handle = async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'Authorization, Content-Type, If-Match, If-None-Match, X-Requested-With, X-GitHub-Api-Version',
+      'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE',
+    };
+    if (gh.offline) return route.abort('internetdisconnected');
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const headers = req.headers();
+    gh.requests.push({ method: req.method(), path: url.pathname, auth: headers.authorization, body: req.postData() || '' });
+    const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (headers.authorization !== `Bearer ${gh.token}`) return json(401, { message: 'Bad credentials' });
+    if (url.pathname === '/user') return json(200, { login: 'someone' });
+    if (url.pathname === '/repos/someone/lam-gi-data') return json(200, { private: isPrivate, default_branch: 'main' });
+    if (url.pathname === '/repos/someone/lam-gi-data/contents/settings.json') {
+      if (req.method() === 'GET') return gh.file ? json(200, { content: b64(gh.file.text), sha: gh.file.sha }) : json(404, { message: 'Not Found' });
+      const body = JSON.parse(req.postData());
+      if ((gh.file ? gh.file.sha : undefined) !== body.sha) return json(409, { message: 'sha does not match' });
+      gh.version += 1;
+      gh.file = { text: Buffer.from(body.content, 'base64').toString('utf8'), sha: `sha${gh.version}` };
+      return json(200, { content: { sha: gh.file.sha } });
+    }
+    return json(404, { message: 'Not Found' });
+  };
+  return gh;
+}
+
+async function connectSync(page, gh, token = gh.token) {
+  await page.click('.tab[data-view="ledger"]');
+  await page.fill('#sync-form [name="token"]', token);
+  await page.click('#sync-form button[type="submit"]');
+}
+
+test('settings changed on one device arrive on another through the data repository', async () => {
+  const api = fakeTodoist();
+  api.add('Something to do', { day: day(0), labels: ['work'] });
+  const gh = fakeGitHub();
+  const a = await open(api, { gh });
+  await connectSync(a.page, gh);
+  await a.page.waitForSelector('#sync-line');
+  assert.match(await a.page.locator('#sync-line').innerText(), /Synced through someone\/lam-gi-data/);
+  assert.equal(gh.settings().workStart, '08:30', 'the first device creates the file');
+
+  await a.page.fill('#settings-form [name="workStart"]', '07:15');
+  await a.page.fill('#settings-form [name="personalWords"]', 'bà ngoại, gym');
+  await a.page.click('#settings-form button[type="submit"]');
+  await a.page.waitForTimeout(2600);
+  assert.equal(gh.settings().workStart, '07:15');
+
+  const b = await open(api, { gh });
+  await b.page.click('.tab[data-view="ledger"]');
+  assert.equal(await b.page.inputValue('#settings-form [name="workStart"]'), '08:30', 'a new device starts with the defaults');
+  await connectSync(b.page, gh);
+  await b.page.waitForSelector('#sync-line');
+  assert.equal(await b.page.inputValue('#settings-form [name="workStart"]'), '07:15');
+  assert.equal(await b.page.inputValue('#settings-form [name="personalWords"]'), 'bà ngoại, gym');
+
+  await b.page.fill('#settings-form [name="workEnd"]', '16:45');
+  await b.page.click('#settings-form button[type="submit"]');
+  await b.page.waitForTimeout(2600);
+  await a.page.click('[data-act="sync-now"]');
+  await settle(a.page);
+  assert.equal(await a.page.inputValue('#settings-form [name="workEnd"]'), '16:45');
+  assert.equal(await a.page.inputValue('#settings-form [name="workStart"]'), '07:15');
+
+  // Still connected after a reload, and each key goes only to its own service.
+  await a.page.reload();
+  await a.page.waitForSelector('.tabs');
+  await a.page.click('.tab[data-view="ledger"]');
+  assert.equal(await a.page.locator('#sync-line').count(), 1);
+  assert.equal(await a.page.inputValue('#settings-form [name="workEnd"]'), '16:45');
+  assert.ok(gh.requests.every((r) => r.auth === `Bearer ${gh.token}` && !r.body.includes(api.token)), 'the Todoist key never goes to GitHub');
+  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}` && !JSON.stringify(r.body || '').includes(gh.token)), 'the GitHub token never goes to Todoist');
+  assert.ok(!gh.file.text.includes(gh.token) && !gh.file.text.includes(api.token), 'no key is stored in the repository');
+  assert.deepEqual([...a.errors, ...b.errors], []);
+  await a.ctx.close();
+  await b.ctx.close();
+});
+
+test('a settings change made offline uploads when the connection returns', async () => {
+  const api = fakeTodoist();
+  const gh = fakeGitHub();
+  const { ctx, page, errors } = await open(api, { gh });
+  await connectSync(page, gh);
+  await page.waitForSelector('#sync-line');
+  await ctx.setOffline(true);
+  api.offline = true;
+  gh.offline = true;
+  await page.fill('#settings-form [name="workStart"]', '06:40');
+  await page.click('#settings-form button[type="submit"]');
+  await page.waitForTimeout(2600);
+  assert.equal(gh.settings().workStart, '08:30');
+  assert.match(await page.locator('#sync-line').innerText(), /waiting to upload/);
+  await page.reload().catch(() => {});
+  api.offline = false;
+  gh.offline = false;
+  await ctx.setOffline(false);
+  await page.goto(base);
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.equal(gh.settings().workStart, '06:40');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a public repository or a wrong token is refused with a reason, and syncing can be stopped', async () => {
+  const api = fakeTodoist();
+  const open1 = await open(api, { gh: fakeGitHub({ isPrivate: false }) });
+  await connectSync(open1.page, { token: 'github_pat_good' });
+  await open1.page.waitForSelector('#sync-error');
+  assert.match(await open1.page.locator('#sync-error').innerText(), /public repository/);
+  assert.equal(await open1.page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
+  await open1.ctx.close();
+
+  const gh = fakeGitHub();
+  const { ctx, page } = await open(api, { gh });
+  await connectSync(page, gh, 'github_pat_wrong');
+  await page.waitForSelector('#sync-error');
+  assert.match(await page.locator('#sync-error').innerText(), /did not accept that token/);
+  await page.fill('#sync-form [name="token"]', gh.token);
+  await page.click('#sync-form button[type="submit"]');
+  await page.waitForSelector('#sync-line');
+  page.once('dialog', (d) => d.accept());
+  await page.click('[data-act="sync-off"]');
+  await page.waitForSelector('#sync-form');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
+  assert.equal(await page.inputValue('#settings-form [name="workStart"]'), '08:30', 'settings stay on the device');
   await ctx.close();
 });

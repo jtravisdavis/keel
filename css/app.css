@@ -1,4 +1,4 @@
-/* Keel. Calm by design: one thing in focus, no red, the side you are on colours the whole page. */
+/* Làm Gì. Calm by design: one thing in focus, no red, the side you are on colours the whole page. */
 
 @font-face {
   font-family: 'Bricolage Grotesque';
@@ -527,6 +527,16 @@ section > p { max-width: 34rem; }
 .settings label, .stack label { font-size: 0.9rem; color: var(--muted); }
 .settings .wide { grid-column: 1 / -1; }
 .settings .primary { justify-self: start; }
+
+.syncbox {
+  max-width: 28rem;
+  margin-top: 1.5rem;
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--line);
+}
+.syncbox h4 { font-size: 0.95rem; font-weight: 600; }
+.syncbox .fine { overflow-wrap: anywhere; }
+.nb { white-space: nowrap; }
 
 /* ---------- overlays ---------- */
 
