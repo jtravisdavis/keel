@@ -58,7 +58,7 @@ function fakeTodoist() {
   let version = 0;
   const items = [];
   const seenUuids = new Set();
-  const api = { items, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token' };
+  const api = { items, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token', userId: 'u1', slowPull: 0, failSync: false };
   const stamp = (t) => {
     version += 1;
     t._v = version;
@@ -131,10 +131,13 @@ function fakeTodoist() {
         }
         return json(200, out);
       }
+      // A slow connection, or a Todoist that answers with an error.
+      if (api.slowPull) await new Promise((r) => setTimeout(r, api.slowPull));
+      if (api.failSync) return json(400, { error: 'Sync is broken' });
       const full = body.sync_token === '*';
       const since = full ? 0 : Number(body.sync_token);
       const changed = full ? api.open() : items.filter((t) => t._v > since && !api.hideFromQuick.has(t.id));
-      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [] });
+      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [], ...(full ? { user: { id: api.userId } } : {}) });
     }
     const m = url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/(close|reopen)$/);
     if (m) {
@@ -157,6 +160,8 @@ function fakeTodoist() {
   return api;
 }
 
+const traffic = new WeakMap();
+
 async function open(api, { signIn = true, gh = null } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   await ctx.route('https://api.todoist.com/**', api.handle);
@@ -164,6 +169,22 @@ async function open(api, { signIn = true, gh = null } = {}) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  // Count the requests to Todoist and GitHub that are on their way, so settle() can wait for them.
+  const t = { open: 0, last: Date.now() };
+  traffic.set(page, t);
+  const counts = (r) => r.url().startsWith('https://api.');
+  const ended = (r) => {
+    if (!counts(r)) return;
+    t.open -= 1;
+    t.last = Date.now();
+  };
+  page.on('request', (r) => {
+    if (!counts(r)) return;
+    t.open += 1;
+    t.last = Date.now();
+  });
+  page.on('requestfinished', ended);
+  page.on('requestfailed', ended);
   await page.goto(base);
   if (signIn) {
     await page.fill('#token', api.token);
@@ -174,7 +195,16 @@ async function open(api, { signIn = true, gh = null } = {}) {
   return { ctx, page, errors };
 }
 
-const settle = (page) => page.waitForTimeout(700);
+// Wait for what a tap started: the 260 ms leaving animation, the 150 ms send timer, then every request
+// after them, until none is on its way and none has ended in the last 150 ms (5 s at most).
+const settle = async (page) => {
+  await page.waitForTimeout(700);
+  const t = traffic.get(page);
+  const until = Date.now() + 5000;
+  while (t && Date.now() < until && (t.open > 0 || Date.now() - t.last < 150 || (await page.locator('.is-leaving').count()))) {
+    await page.waitForTimeout(50);
+  }
+};
 const pill = (page) => page.locator('.pill').innerText();
 
 test('connects with the token and accounts for every open task', async () => {
@@ -333,6 +363,130 @@ test('a repeating task is never finished twice when the answer is lost', async (
   await ctx.close();
 });
 
+test('a double tap on Done finishes a repeating task once, and Undo still works', async () => {
+  const api = fakeTodoist();
+  const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
+  api.add('Other', { day: day(0), labels: ['personal'] });
+  const { ctx, page } = await open(api);
+  await page.dblclick(`[data-row="${rent.id}"] [data-act="done"]`);
+  await settle(page);
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one tap counted');
+  assert.equal(rent.due.date, nextMonth(day(0)), 'it moved one month, not two');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(rent.due.date, day(0), 'Undo puts it back on today');
+  await ctx.close();
+});
+
+test('a double tap on Drop sends one label change and one close, and Undo still works', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Maybe someday', { day: day(0), labels: ['work'] });
+  api.add('Other', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click(`[data-row="${t.id}"] [data-act="toggle"]`);
+  await page.dblclick(`[data-row="${t.id}"] .detail [data-act="drop"]`);
+  await settle(page);
+  const updates = api.requests.filter((r) => r.path.endsWith('/sync') && r.body && r.body.commands && r.body.commands[0].type === 'item_update');
+  assert.equal(updates.length, 1, 'one label change');
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one close');
+  assert.equal(t.checked, true);
+  assert.equal(t.labels.includes('dropped'), true);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(t.checked, false);
+  assert.equal(t.labels.includes('dropped'), false);
+  await ctx.close();
+});
+
+test('a task typed while a recount is running stays on the screen and reaches Todoist', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('.pill');
+  api.slowPull = 1200;
+  await page.click('[data-act="recount"]');
+  await page.click('.tab[data-view="now"]');
+  await page.fill('#capture', 'Typed during the recount');
+  await page.press('#capture', 'Enter');
+  assert.equal(await page.locator('.title', { hasText: 'Typed during the recount' }).count(), 1, 'shown at once');
+  assert.equal(api.items.some((t) => t.content === 'Typed during the recount'), false, 'the recount is still running');
+  api.slowPull = 0;
+  await page.waitForTimeout(2200);
+  assert.equal(await page.locator('.title', { hasText: 'Typed during the recount' }).count(), 1, 'still shown after the recount');
+  assert.equal(api.items.filter((t) => t.content === 'Typed during the recount').length, 1, 'sent without waiting for another visit');
+  assert.match(await pill(page), /All 2 in place/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  await ctx.close();
+});
+
+test('a sync that fails shows a warning, never "all in place"', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  assert.match(await pill(page), /All 1 in place/);
+  api.failSync = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.match(await pill(page), /Sync problem\. Showing your saved copy/);
+  assert.equal(await page.locator('.title', { hasText: 'Known' }).count(), 1, 'the saved copy is still there');
+  // Opened again while the first sync is still on its way: the warning is there from the start.
+  api.slowPull = 1500;
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  assert.match(await pill(page), /Sync problem/, 'no "all in place" after a reload');
+  api.slowPull = 0;
+  await page.waitForTimeout(1900);
+  assert.match(await pill(page), /Sync problem/);
+
+  await page.click('.pill');
+  assert.match(await page.locator('.trouble').innerText(), /Sync problem/);
+  assert.match(await page.locator('#trouble-detail').innerText(), /400/);
+  assert.doesNotMatch(await page.locator('#trouble-detail').innerText(), /refused the change/, 'a failed read is not called a refused change');
+  await page.click('[data-act="sync-retry"]');
+  await settle(page);
+  assert.match(await page.locator('#toast').innerText(), /Still not syncing/, 'a retry that fails says so');
+  api.failSync = false;
+  await page.click('[data-act="sync-retry"]');
+  await settle(page);
+  assert.match(await pill(page), /All 1 in place/);
+  assert.equal(await page.locator('.trouble').count(), 0);
+  await ctx.close();
+});
+
+test('a key that stops working is replaced without losing what was waiting', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  api.token = 'new-token'; // the old key was revoked
+  await page.fill('#capture', 'Typed with a dead key');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  assert.match(await pill(page), /Todoist key stopped working/);
+  await page.click('.pill');
+  assert.match(await page.locator('.trouble').innerText(), /1 change made here is saved/);
+
+  await page.fill('#rekey-form input[name="token"]', 'wrong');
+  await page.click('#rekey-form button[type="submit"]');
+  await page.waitForSelector('#rekey-error');
+  assert.match(await page.locator('#rekey-error').innerText(), /did not accept the key/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'a wrong key costs nothing');
+
+  await page.fill('#rekey-form input[name="token"]', 'new-token');
+  api.slowPull = 600; // a slow connection, so the check takes a moment
+  await page.click('#rekey-form button[type="submit"]');
+  await page.waitForTimeout(250);
+  assert.match(await page.locator('#rekey-form button[type="submit"]').innerText(), /Checking/, 'the form shows that a check is running');
+  assert.equal(await page.locator('#rekey-form button[type="submit"]').isDisabled(), true);
+  api.slowPull = 0;
+  await page.waitForTimeout(1500);
+  assert.match(await pill(page), /All 2 in place/);
+  assert.equal(await page.locator('.trouble').count(), 0);
+  assert.equal(api.items.filter((t) => t.content === 'Typed with a dead key').length, 1, 'sent with the new key');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'new-token');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  await ctx.close();
+});
+
 test('moving a repeating task keeps it repeating', async () => {
   const api = fakeTodoist();
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every 22nd' });
@@ -411,8 +565,11 @@ test('carried tasks are sorted one at a time and nothing is shown in red', async
   const c = api.add('Old C', { day: day(-3), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="sweep"][data-kind="carried"]');
+  await page.waitForTimeout(400);
   await page.click('[data-do="tomorrow"]');
+  await page.waitForTimeout(400);
   await page.click('[data-do="week"]');
+  await page.waitForTimeout(400);
   await page.click('[data-do="today"]');
   await settle(page);
   assert.equal(a.due.date, day(1));
@@ -435,9 +592,12 @@ test('a burst walks through tasks one at a time and records what was done', asyn
   const three = api.add('Three', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="burst"]');
+  await page.waitForTimeout(400);
   assert.match(await page.locator('.over-title').innerText(), /One/);
   await page.click('[data-do="done"]');
+  await page.waitForTimeout(400);
   await page.click('[data-do="tomorrow"]');
+  await page.waitForTimeout(400);
   await page.click('[data-do="skip"]');
   await settle(page);
   assert.match(await page.locator('.over-title').innerText(), /1 task done/);
@@ -624,5 +784,341 @@ test('a public repository or a wrong token is refused with a reason, and syncing
   await page.waitForSelector('#sync-form');
   assert.equal(await page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
   assert.equal(await page.inputValue('#settings-form [name="workStart"]'), '08:30', 'settings stay on the device');
+  await ctx.close();
+});
+
+test('a key for another Todoist account is refused on the form, and the waiting change stays on the device', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api);
+  api.token = 'other-token'; // a working key, but for someone else's account
+  api.userId = 'u2';
+  await page.fill('#capture', 'Private thought');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  assert.match(await pill(page), /Todoist key stopped working/);
+  await page.click('.pill');
+  await page.fill('#rekey-form input[name="token"]', 'other-token');
+  await page.click('#rekey-form button[type="submit"]');
+  await page.waitForSelector('#rekey-error');
+  assert.match(await page.locator('#rekey-error').innerText(), /different Todoist account/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token', 'the key on the device is unchanged');
+  assert.equal(api.items.some((t) => t.content === 'Private thought'), false, 'the other account did not get the task');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'it is still waiting here');
+  assert.match(await pill(page), /Todoist key stopped working/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a device with no account on record asks before using a key whose account has none of its tasks', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api);
+  // The copy on this device was saved by the version before this one: it does not say whose account it is.
+  await page.evaluate(() => {
+    const c = JSON.parse(localStorage.getItem('keel.cache.v1'));
+    delete c.userId;
+    localStorage.setItem('keel.cache.v1', JSON.stringify(c));
+  });
+  api.token = 'other-token'; // the key on the device is dead; the one about to be pasted is for another account
+  api.userId = 'u2';
+  api.items.length = 0;
+  api.add('Somebody else task', { day: day(0), labels: ['work'] });
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  await page.fill('#capture', 'Private thought');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  assert.match(await pill(page), /Todoist key stopped working/);
+  await page.click('.pill');
+
+  const asked = [];
+  page.once('dialog', (d) => {
+    asked.push(d.message());
+    d.dismiss();
+  });
+  await page.fill('#rekey-form input[name="token"]', 'other-token');
+  await page.click('#rekey-form button[type="submit"]');
+  await page.waitForSelector('#rekey-error');
+  assert.equal(asked.length, 1, 'the device asks first');
+  assert.match(asked[0], /None of the tasks saved on this device/);
+  assert.match(await page.locator('#rekey-error').innerText(), /The key was not changed/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  assert.equal(api.items.some((t) => t.content === 'Private thought'), false, 'nothing was sent to the other account');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1);
+
+  // Saying yes is still possible, so nobody is locked out when every saved task has gone from Todoist.
+  page.once('dialog', (d) => d.accept());
+  await page.fill('#rekey-form input[name="token"]', 'other-token');
+  await page.click('#rekey-form button[type="submit"]');
+  await page.waitForTimeout(1500);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'other-token');
+  assert.equal(await page.locator('.trouble').count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a double tap on "Done, next" in a burst finishes one task, not two', async () => {
+  const api = fakeTodoist();
+  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
+  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3, every: 'every month' });
+  api.add('Three', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('[data-act="burst"]');
+  await page.waitForTimeout(400);
+  await page.dblclick('[data-act="burst-do"][data-do="done"]');
+  await settle(page);
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one tap counted');
+  assert.equal(one.checked, true);
+  assert.equal(two.due.date, day(0), 'the next task was not finished by the second tap');
+  assert.match(await page.locator('.over-title').innerText(), /Two/);
+  await ctx.close();
+});
+
+test('a double tap on "Drop it" in a sweep drops one task, not two', async () => {
+  const api = fakeTodoist();
+  const a = api.add('Old A', { day: day(-5), labels: ['work'] });
+  const b = api.add('Old B', { day: day(-4), labels: ['work'] });
+  api.add('Old C', { day: day(-3), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('[data-act="sweep"][data-kind="carried"]');
+  await page.waitForTimeout(400);
+  const first = await page.locator('.over-title').innerText();
+  await page.dblclick('[data-act="sweep-do"][data-do="drop"]');
+  await settle(page);
+  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one task dropped');
+  assert.equal([a, b].filter((t) => t.checked).length, 1);
+  assert.notEqual(await page.locator('.over-title').innerText(), first, 'and the sweep moved on by one');
+  await ctx.close();
+});
+
+test('welcome back waits for a sync that worked before it says nothing was lost', async () => {
+  const api = fakeTodoist();
+  api.add('Carried', { day: day(-2), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
+  // While away two tasks were added on the phone. Then the first sync back fails.
+  api.add('New while away', { day: day(-1), labels: ['work'] });
+  api.add('Also new', { day: day(0), labels: ['work'] });
+  api.failSync = true;
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.match(await pill(page), /Sync problem/);
+  assert.equal(await page.locator('.over-title').count(), 0, 'no "nothing was lost" over a copy that could not be checked');
+  // Leaving the app now must not use up the welcome.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  });
+  api.failSync = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForSelector('.over-title');
+  assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
+  assert.match(await page.locator('.overlay-inner').innerText(), /All 3 open tasks are accounted for/);
+  await ctx.close();
+});
+
+test('a double tap on the button that opens a sweep or a burst changes no task', async () => {
+  for (const width of [390, 820, 1280]) {
+    const api = fakeTodoist();
+    api.add('Old A', { day: day(-5), labels: ['work'] });
+    api.add('Old B', { day: day(-4), labels: ['work'] });
+    api.add('Old C', { day: day(-3), labels: ['work'] });
+    api.add('Today D', { day: day(0), labels: ['work'], every: 'every month' });
+    const { ctx, page } = await open(api);
+    await page.setViewportSize({ width, height: 900 });
+    const writes = () => api.requests.filter((r) => r.path.endsWith('/close') || (r.body && r.body.commands)).length;
+    await page.dblclick('[data-act="burst"]');
+    await settle(page);
+    assert.match(await page.locator('.over-kicker').innerText(), /Burst, task 1 of 4/, `the burst is on its first task (${width} wide)`);
+    await page.click('[data-act="burst-close"]');
+    await page.dblclick('[data-act="sweep"][data-kind="carried"]');
+    await settle(page);
+    assert.match(await page.locator('.over-kicker').innerText(), /Carried over, 1 of 3/, `the sweep is on its first task (${width} wide)`);
+    assert.equal(writes(), 0, `nothing was sent to Todoist (${width} wide)`);
+    await ctx.close();
+  }
+});
+
+// ---------- the new-key form and the wording while the sync is in trouble ----------
+
+async function deadKey(api, page) {
+  api.token = 'new-token'; // the old key was revoked
+  await page.fill('#capture', 'Typed with a dead key');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  await page.click('.pill');
+}
+
+const field = '#rekey-form input[name="token"]';
+
+test('a sync in the background does not wipe a key that is being typed', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.click(field);
+  await page.keyboard.type('half-typed');
+  await page.evaluate(() => window.dispatchEvent(new Event('online'))); // starts a sync, which redraws the screen
+  await settle(page);
+  assert.equal(await page.inputValue(field), 'half-typed');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.name), 'token', 'the cursor is still in the field');
+  await ctx.close();
+});
+
+test('a new key entered with no connection, or when Todoist answers with an error, says the key was not changed', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.fill(field, 'new-token');
+  api.offline = true;
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error');
+  assert.match(await page.locator('#rekey-error').innerText(), /No connection to Todoist, so the key was not changed/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  api.offline = false;
+  api.failSync = true;
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForFunction(() => /400/.test((document.getElementById('rekey-error') || {}).innerText || ''));
+  assert.match(await page.locator('#rekey-error').innerText(), /Todoist answered with an error \(400\).*The key was not changed\./);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  api.failSync = false;
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('.trouble', { state: 'detached' });
+  assert.match(await page.locator('#toast').innerText(), /New key accepted\./);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'new-token');
+  await ctx.close();
+});
+
+test('while the sync is failing the Ledger speaks of the saved copy, and a recount that fails says so', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await page.click('.pill');
+  assert.match(await page.locator('.statement').innerText(), /open task in Todoist/);
+  api.failSync = true;
+  await page.click('[data-act="recount"]');
+  await settle(page);
+  assert.match(await page.locator('#toast').innerText(), /The recount could not finish/);
+  assert.match(await page.locator('.statement').innerText(), /open task in the copy saved on this device/);
+  assert.doesNotMatch(await page.locator('.statement').innerText(), /in Todoist/);
+  await ctx.close();
+});
+
+test('a first connection that cannot load the list says nothing has been loaded yet', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  api.failSync = true;
+  const { ctx, page } = await open(api, { signIn: false });
+  await page.fill('#token', api.token);
+  await page.click('#signin-form button[type="submit"]');
+  await page.waitForSelector('.tabs');
+  await page.click('.pill');
+  assert.match(await page.locator('.trouble').innerText(), /nothing has been loaded on this device yet/);
+  assert.doesNotMatch(await page.locator('.trouble').innerText(), /never/);
+  assert.match(await pill(page), /Sync problem\. Nothing loaded yet\./, 'no saved copy is claimed');
+  assert.match(await page.locator('.statement').innerText(), /have not been loaded from Todoist yet/);
+  assert.doesNotMatch(await page.locator('.statement').innerText(), /have a place here/);
+  await ctx.close();
+});
+
+test('the reason for a refused key is taken down while the next key is checked', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.fill(field, 'wrong');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error');
+  api.slowPull = 600; // a slow connection, so the check takes a moment
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForTimeout(250);
+  assert.match(await page.locator('#rekey-form button[type="submit"]').innerText(), /Checking/);
+  assert.equal(await page.locator('#rekey-error').count(), 0, 'the old reason is not shown beside "Checking…"');
+  api.slowPull = 0;
+  await page.waitForSelector('.trouble', { state: 'detached' });
+  await ctx.close();
+});
+
+test('a new key entered after the connection dropped says the key was not changed, and the reason does not come back later', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.click(field);
+  await page.keyboard.type('new-token');
+  api.offline = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online'))); // a background sync finds the connection gone
+  await settle(page);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => /the key was not changed/.test(document.getElementById('toast').innerText));
+  assert.equal(await page.locator('#rekey-form').count(), 0, 'offline: the box is not shown');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  api.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.equal(await page.locator('#rekey-form').count(), 1, 'the key is still the dead one, so the box is back');
+  assert.equal(await page.locator('#rekey-error').count(), 0, 'without a reason left over from the earlier try');
+  await ctx.close();
+});
+
+test('a busy Todoist while the new key is checked is not called a lost connection', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await ctx.unroute('https://api.todoist.com/**');
+  await ctx.route('https://api.todoist.com/**', (route) => {
+    if (route.request().method() === 'POST') return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'busy' });
+    return api.handle(route);
+  });
+  await page.fill(field, 'new-token');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error');
+  const text = await page.locator('#rekey-error').innerText();
+  assert.match(text, /Todoist is busy \(503\), so the key was not changed/);
+  assert.doesNotMatch(text, /No connection|online/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  await ctx.close();
+});
+
+test('a refused key puts the cursor back in the field and ties the reason to it', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  await deadKey(api, page);
+  await page.fill(field, 'wrong');
+  await page.press(field, 'Enter');
+  await page.waitForSelector('#rekey-error');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.name), 'token', 'the cursor is back in the field');
+  assert.equal(await page.getAttribute(field, 'aria-describedby'), 'rekey-error', 'a screen reader reads the reason with the field');
+  assert.equal(await page.getAttribute(field, 'aria-invalid'), 'true');
+  await ctx.close();
+});
+
+test('a reload while a sync is on its way is not remembered as being offline', async () => {
+  const api = fakeTodoist();
+  api.add('Known', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api);
+  assert.match(await pill(page), /All 1 in place/);
+  api.slowPull = 1200; // a sync that is still on its way when the page is reloaded
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(200);
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  await page.waitForTimeout(200); // the first sync after the reload is still running
+  assert.equal(await page.evaluate(() => navigator.onLine), true);
+  assert.doesNotMatch(await pill(page), /Offline/, 'the page going away is not a lost connection');
+  assert.notEqual(await page.evaluate(() => (JSON.parse(localStorage.getItem('keel.cache.v1')).lastEnd || {}).state), 'offline');
+  api.slowPull = 0;
+  await page.waitForTimeout(1600);
+  assert.match(await pill(page), /All 1 in place/);
+  assert.deepEqual(errors, []);
   await ctx.close();
 });

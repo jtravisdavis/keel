@@ -511,6 +511,17 @@ section > p { max-width: 34rem; }
 .fine { font-size: 0.88rem; color: var(--muted); margin-top: 0.6rem; }
 .warn-text { color: var(--ochre); font-weight: 600; }
 .failed { padding: 0.75rem 0; }
+.trouble {
+  max-width: 30rem;
+  margin-bottom: 1.5rem;
+  padding: 0.9rem 1rem 1rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ochre);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.trouble h3 { margin-top: 0; color: var(--ochre); }
+.trouble .fine { overflow-wrap: anywhere; }
 .log li { display: flex; gap: 0.75rem; padding: 0.35rem 0; font-size: 0.9rem; }
 .log .when { width: 5rem; }
 

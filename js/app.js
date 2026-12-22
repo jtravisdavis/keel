@@ -1,7 +1,7 @@
 import {
   LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
   formatMinutes, autoMode, nextBoundary, derive, audit, reentry, parseCapture, waitingWho, waitingSince,
-  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried,
+  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
 import { createSync, cleanSettings, DEFAULT_REPO, TOKEN_URL } from './sync.js';
@@ -76,10 +76,17 @@ const ui = {
   captureArea: null,
   signInError: '',
   syncError: '',
+  rekeyError: '',
+  rekeyBusy: false,
   leaving: new Set(),
 };
 
-const store = createStore({ onChange: () => render({ background: true }) });
+const store = createStore({
+  onChange: () => {
+    if (!ui.rekeyBusy && !(store.trouble && store.trouble.state === 'auth')) ui.rekeyError = '';
+    render({ background: true });
+  },
+});
 
 function currentMode() {
   const o = local.get('keel.mode', null);
@@ -129,12 +136,24 @@ function animateOut(id, then) {
   setTimeout(then, 260);
 }
 
+// One tap, one change. A second tap on a row that is already on its way out is ignored,
+// so a repeating task is not finished twice and Undo keeps working.
+function leave(id, then) {
+  if (ui.leaving.has(id)) return;
+  ui.leaving.add(id);
+  animateOut(id, () => {
+    ui.leaving.delete(id);
+    then();
+  });
+}
+
 const actions = {
   done(id) {
     const row = model.rows.get(id);
     if (!row) return;
-    animateOut(id, () => {
+    leave(id, () => {
       const snap = store.close(id);
+      if (!snap) return;
       bump('done');
       toast(row.recurring ? 'Done. It will come back on its next date.' : 'Done.', () => store.restore(snap));
     });
@@ -143,7 +162,7 @@ const actions = {
     const item = store.item(id);
     if (!item) return;
     const before = store.snapshot(id);
-    animateOut(id, () => {
+    leave(id, () => {
       store.update(id, { due: dueFor(item, day) }, `Move "${item.content}"`);
       toast(`Moved to ${label || relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due }, 'Undo move'));
     });
@@ -195,7 +214,7 @@ const actions = {
     const item = store.item(id);
     if (!row || !item) return;
     const snap = store.snapshot(id);
-    animateOut(id, () => {
+    leave(id, () => {
       if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
       store.close(id, `Drop "${item.content}"`);
       toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your Todoist history.', () => store.restore(snap));
@@ -475,13 +494,16 @@ function viewLedger() {
     : [];
   const rc = store.meta.lastRecount;
 
-  const statement = a.ok
-    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} in Todoist. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
+  const statement = store.trouble && !store.meta.lastSyncAt
+    ? '<p class="statement">Your tasks have not been loaded from Todoist yet.</p>'
+    : a.ok
+    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} ${store.trouble ? 'in the copy saved on this device' : 'in Todoist'}. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
     : `<p class="statement warn"><span class="big">${a.homeless.length}</span> of ${a.total} tasks have no place on a screen. They are listed below so nothing is lost.</p>
        <ul class="plain">${a.homeless.map((r) => `<li>${inline(r.content)}</li>`).join('')}</ul>`;
 
   return `
     <header class="day"><h1>Ledger</h1><p class="tally">Proof that nothing is lost.</p></header>
+    ${troubleHtml()}
     <section class="ledger-top">
       ${statement}
       <table class="sums">
@@ -501,7 +523,7 @@ function viewLedger() {
     ${store.failed.length ? `<section><h3>Changes Todoist refused</h3>
       <ul class="plain">${store.failed.map((op) => `<li class="failed"><p>${esc(op.label || op.kind)}</p><p class="fine">${esc(op.error || '')}</p><div class="choices"><button data-act="retry" data-id="${esc(op.uuid)}">Try again</button><button data-act="discard" data-id="${esc(op.uuid)}">Discard</button></div></li>`).join('')}</ul></section>` : ''}
 
-    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in Todoist. ${store.status.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in Todoist. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
 
     ${carried.length ? `<section><h3>Carried over</h3>
       <p>${plural(carried.length, 'task')} passed ${carried.length === 1 ? 'its' : 'their'} date and moved forward. The longest has waited ${plural(carried[0].rolled, 'day')}.</p>
@@ -539,6 +561,37 @@ function viewLedger() {
         <button data-act="welcome-preview">Show the welcome-back screen</button>
         <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
       </div>
+    </section>`;
+}
+
+// Shown at the top of the Ledger when the link to Todoist is broken: what happened, what is safe,
+// and the one thing to do about it.
+function troubleHtml() {
+  const t = store.trouble;
+  if (!t || t.state === 'offline') return '';
+  const n = store.outboxCount;
+  const kept = n ? `${plural(n, 'change')} made here ${n === 1 ? 'is' : 'are'} saved on this device and will be sent.` : 'Nothing on this device is removed.';
+  const since = store.meta.lastSyncAt ? `so this screen shows the copy saved ${esc(timeAgo(store.meta.lastSyncAt))}` : 'so nothing has been loaded on this device yet';
+  const off = ui.rekeyBusy ? ' disabled' : '';
+  if (t.state === 'auth') {
+    return `
+    <section class="trouble">
+      <h3>Todoist key stopped working</h3>
+      <p>Todoist no longer accepts the key on this device, ${since}. Paste a new key to carry on. ${kept}</p>
+      <form id="rekey-form" class="settings">
+        <label class="wide">New Todoist API token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="Paste the token here" required${ui.rekeyError ? ' aria-invalid="true" aria-describedby="rekey-error"' : ''}${off}></label>
+        <button class="primary" type="submit"${off}>${ui.rekeyBusy ? 'Checking…' : 'Use this key'}</button>
+      </form>
+      ${ui.rekeyError ? `<p class="fine warn-text" id="rekey-error">${esc(ui.rekeyError)}</p>` : ''}
+      <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token.</p>
+    </section>`;
+  }
+  return `
+    <section class="trouble">
+      <h3>Sync problem</h3>
+      <p>The last sync with Todoist did not finish, ${since}. ${kept}</p>
+      ${t.message ? `<p class="fine" id="trouble-detail">${esc(t.message)}</p>` : ''}
+      <div class="choices"><button data-act="sync-retry">Try again</button></div>
     </section>`;
 }
 
@@ -680,13 +733,23 @@ function startSweep(kind) {
   if (kind === 'carried') queue = selectCarried(model.rows, ui.view === 'ledger' ? 'all' : model.mode).map((r) => r.id);
   if (kind === 'unclear') queue = selectUnclear(model.rows).map((r) => r.id);
   if (kind === 'area') queue = [...model.rows.values()].filter((r) => r.areaGuessed && !r.ridesWithParent).map((r) => r.id);
-  ui.sweep = { kind, queue, i: 0, handled: 0 };
+  ui.sweep = { kind, queue, i: 0, handled: 0, at: Date.now() };
   ui.welcome = null;
   render();
 }
 
+// One tap, one task. A second tap that lands on the next task's buttons before they can be read is ignored.
+// The clock starts when the sweep or burst opens, so a double tap on the button that opens it does nothing more.
+function tooSoon(step) {
+  const now = Date.now();
+  if (now - (step.at || 0) < 350) return true;
+  step.at = now;
+  return false;
+}
+
 function sweepDo(what) {
   const s = ui.sweep;
+  if (tooSoon(s)) return;
   const id = s.queue[s.i];
   const item = store.item(id);
   const row = model.rows.get(id);
@@ -749,7 +812,7 @@ function startBurst() {
   const now = selectNow(model.rows, model.mode);
   const queue = [...now.top, ...now.rest].map((r) => r.id);
   if (!queue.length) return;
-  ui.burst = { queue, i: 0, done: 0, skipped: 0, startedAt: Date.now(), endsAt: 0 };
+  ui.burst = { queue, i: 0, done: 0, skipped: 0, startedAt: Date.now(), endsAt: 0, at: Date.now() };
   armBurst();
   clearInterval(burstTimer);
   burstTimer = setInterval(() => {
@@ -770,6 +833,7 @@ function armBurst() {
 }
 function burstDo(what) {
   const b = ui.burst;
+  if (tooSoon(b)) return;
   const id = b.queue[b.i];
   const item = store.item(id);
   if (what === 'more') {
@@ -817,13 +881,18 @@ function welcomeHtml() {
 
 function statusPill() {
   const a = model.audit;
-  const st = store.status.state;
-  if (st === 'auth') return `<button class="pill warn" data-act="view" data-view="ledger">Todoist key stopped working</button>`;
-  if (store.failed.length) return `<button class="pill warn" data-act="view" data-view="ledger">${plural(store.failed.length, 'change')} refused</button>`;
-  if (st === 'offline') return `<button class="pill" data-act="view" data-view="ledger">Offline. ${store.outboxCount ? `${plural(store.outboxCount, 'change')} saved here.` : 'Showing your saved copy.'}</button>`;
-  if (!a.ok) return `<button class="pill warn" data-act="view" data-view="ledger">${a.homeless.length} without a place</button>`;
-  if (st === 'syncing' && !store.meta.lastSyncAt) return `<span class="pill">Counting your tasks</span>`;
-  return `<button class="pill ok" data-act="view" data-view="ledger"><span class="tick" aria-hidden="true"></span>All ${a.total} in place</button>`;
+  const p = pillFor({
+    state: store.trouble ? store.trouble.state : 'ok',
+    failed: store.failed.length,
+    outbox: store.outboxCount,
+    homeless: a.homeless.length,
+    total: a.total,
+    counting: store.status.state === 'syncing' && !store.meta.lastSyncAt,
+    loaded: Boolean(store.meta.lastSyncAt),
+  });
+  if (p.still) return `<span class="pill">${esc(p.text)}</span>`;
+  const tone = p.tone === 'plain' ? '' : ` ${p.tone}`;
+  return `<button class="pill${tone}" data-act="view" data-view="ledger">${p.tone === 'ok' ? '<span class="tick" aria-hidden="true"></span>' : ''}${esc(p.text)}</button>`;
 }
 
 function frame(content) {
@@ -882,7 +951,7 @@ function render({ background = false } = {}) {
   const app = $('#app');
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form'))) return;
+  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form, #rekey-form'))) return;
   if (!store.signedIn) {
     document.body.dataset.mode = 'all';
     app.innerHTML = signedOut();
@@ -1054,7 +1123,13 @@ document.addEventListener('click', (e) => {
       renderToast();
       break;
     case 'recount':
-      store.refresh({ full: true }).then(() => toast('Recount finished.'));
+      store.refresh({ full: true }).then(() => toast(store.trouble ? 'The recount could not finish.' : 'Recount finished.'));
+      break;
+    case 'sync-retry':
+      store.refresh().then(() => {
+        toast(store.trouble ? 'Still not syncing. Nothing here is lost.' : 'Back in sync.');
+        if (welcomeHeld) checkWelcome();
+      });
       break;
     case 'retry':
       store.retryFailed(id);
@@ -1107,6 +1182,43 @@ document.addEventListener('submit', (e) => {
       ui.signInError = res.ok ? '' : `${res.message}. Check the token and try again.`;
       render();
     });
+  } else if (form.id === 'rekey-form') {
+    if (ui.rekeyBusy) return;
+    const value = String(new FormData(form).get('token') || '');
+    // Kept in ui, not only on the button, so a redraw in the middle still shows that a check is running.
+    ui.rekeyBusy = true;
+    ui.rekeyError = '';
+    render();
+    const shown = (res) => {
+      // Disconnected while the check was running: this device has no key now, so say nothing about one.
+      if (res.state === 'signedout') return null;
+      if (res.ok) toast('New key accepted.');
+      else if (res.swapped && res.state === 'auth') ui.rekeyError = 'Todoist took the new key, then turned it away on the next request. Nothing here is lost. Paste the key again, or try later.';
+      else if (res.swapped) toast('New key accepted. The sync has not finished yet.');
+      else if (res.state === 'unsure') {
+        if (window.confirm(`${res.message}. Use this key anyway? Changes waiting here would be sent to that account.`)) return store.replaceToken(value, { sure: true }).then(shown);
+        ui.rekeyError = 'The key was not changed.';
+      } else if (res.state === 'auth') ui.rekeyError = `${res.message}. Check the token and try again.`;
+      else if (res.state === 'offline') ui.rekeyError = `${res.message || 'No connection to Todoist'}, so the key was not changed. Try again in a moment.`;
+      else ui.rekeyError = `${String(res.message || 'That did not work').replace(/\.$/, '')}. The key was not changed.`;
+      return null;
+    };
+    store.replaceToken(value)
+      .then(shown)
+      .finally(() => {
+        ui.rekeyBusy = false;
+        render();
+        if (welcomeHeld) checkWelcome();
+        // Put the cursor back in the field, so the reason is read out and another key can be pasted at once.
+        const again = $('#rekey-form input[name="token"]');
+        if (again && ui.rekeyError) again.focus();
+        else if (ui.rekeyError) {
+          // The box is not on screen any more (the connection dropped, or another tab is open):
+          // say it once here, and do not keep the reason for the next time the box shows.
+          toast(ui.rekeyError);
+          ui.rekeyError = '';
+        }
+      });
   } else if (form.id === 'block-form') {
     const data = new FormData(form);
     const id = form.dataset.id;
@@ -1175,8 +1287,14 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- start ----------
 
+// Set while a welcome is owed but the sync with Todoist has not worked yet.
+let welcomeHeld = false;
 function checkWelcome() {
   if (!store.signedIn || ui.welcome || !model) return;
+  // "Nothing was lost" is only said after a sync with Todoist that worked. Until then the time
+  // of the last visit is left alone, so the welcome comes after the next sync that does work.
+  welcomeHeld = Boolean(store.trouble);
+  if (welcomeHeld) return;
   const last = localStorage.getItem('keel.lastOpen');
   const w = reentry(model.rows, last, model.today);
   localStorage.setItem('keel.lastOpen', new Date().toISOString());
@@ -1209,17 +1327,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') sync.sync();
   if (document.visibilityState === 'visible' && store.signedIn) {
     store.refresh().then(checkWelcome);
-  } else if (document.visibilityState === 'hidden' && store.signedIn) {
+  } else if (document.visibilityState === 'hidden' && store.signedIn && !welcomeHeld) {
     localStorage.setItem('keel.lastOpen', new Date().toISOString());
   }
 });
 window.addEventListener('online', () => {
-  store.refresh();
+  store.refresh().then(checkWelcome);
   sync.sync();
 });
 setInterval(() => {
   if (document.visibilityState === 'visible' && store.signedIn && !ui.burst) {
-    store.refresh();
+    store.refresh().then(() => welcomeHeld && checkWelcome());
     sync.sync();
   }
 }, 5 * 60000);
