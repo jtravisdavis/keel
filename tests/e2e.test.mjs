@@ -1152,11 +1152,11 @@ async function backAfterFourDays(api, breakIt) {
   const { ctx, page } = await open(api);
   await ctx.addInitScript(() => {
     localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString());
-    // Keep hold of the five-minute timers so a test can ring them.
+    // Keep hold of the once-a-minute timers so a test can ring them.
     const real = window.setInterval;
-    window.fiveMinutes = [];
+    window.everyMinute = [];
     window.setInterval = (fn, ms, ...rest) => {
-      if (ms === 5 * 60000) window.fiveMinutes.push(fn);
+      if (ms === 60000) window.everyMinute.push(fn);
       return real(fn, ms, ...rest);
     };
   });
@@ -1194,12 +1194,12 @@ test('the held welcome back is shown as soon as a new key has synced', async () 
   await ctx.close();
 });
 
-test('the held welcome back is shown when the five-minute sync is the first one that works', async () => {
+test('the held welcome back is shown when the once-a-minute check is the first sync that works', async () => {
   const api = fakeTodoist();
   const { ctx, page } = await backAfterFourDays(api, () => { api.failSync = true; });
   assert.match(await pill(page), /Sync problem/);
   api.failSync = false;
-  await page.evaluate(() => window.fiveMinutes.forEach((ring) => ring()));
+  await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
   await welcomed(page);
   await ctx.close();
 });
@@ -1581,5 +1581,161 @@ test('Tell Claude fits a small phone: nothing scrolls sideways and every button 
   assert.ok(sheet);
   assert.ok((await size('#claude-apply'))[1] >= 44);
   assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+// ---- Keeping in step with Todoist without being asked ----
+
+// Record every request the page makes to Todoist: when, whether it can outlive the page, and its path.
+const watchSends = () => {
+  const real = window.fetch;
+  window.sent = [];
+  window.fetch = (url, init = {}) => {
+    if (String(url).startsWith('https://api.todoist.com/')) {
+      window.sent.push({ path: new URL(url).pathname, keepalive: init.keepalive === true, at: performance.now(), writes: /"commands"|\/close|\/reopen/.test(String(url) + (init.body || '')) });
+    }
+    return real(url, init);
+  };
+  // Keep hold of the once-a-minute timers so a test can ring them.
+  const every = window.setInterval;
+  window.everyMinute = [];
+  window.setInterval = (fn, ms, ...rest) => {
+    if (ms === 60000) window.everyMinute.push(fn);
+    return every(fn, ms, ...rest);
+  };
+};
+const putAway = () => {
+  Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+  document.dispatchEvent(new Event('visibilitychange'));
+};
+const bringBack = () => {
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  document.dispatchEvent(new Event('visibilitychange'));
+};
+
+test('a change that could not be sent goes out by itself a few seconds later, with nothing tapped', async () => {
+  const api = fakeTodoist();
+  api.add('Stay', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api);
+  api.offline = true;
+  await page.fill('#capture', 'Typed with no signal');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  assert.match(await pill(page), /Offline\. 1 change saved here/);
+
+  api.offline = false; // the signal is back, but the phone never says so and nothing is tapped
+  const until = Date.now() + 9000;
+  while (Date.now() < until && !api.items.some((t) => t.content === 'Typed with no signal')) await page.waitForTimeout(100);
+  assert.equal(api.items.filter((t) => t.content === 'Typed with no signal').length, 1, 'sent by itself, once');
+  await settle(page);
+  assert.match(await pill(page), /All 2 in place/);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  await ctx.close();
+});
+
+test('putting the app away right after a tap sends the change at once, in a way that outlives the page', async () => {
+  const api = fakeTodoist();
+  const first = api.add('Finish then pocket the phone', { day: day(0), labels: ['work'] });
+  const second = api.add('Finish then close the app', { day: day(0), labels: ['work'] });
+  api.add('Stay', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api, { init: watchSends });
+
+  // Tap done and put the phone away in the same breath: no time for the slide or the short pause.
+  const hid = await page.evaluate(
+    ([id, away]) => {
+      const before = window.sent.length;
+      const tapped = performance.now();
+      document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+      new Function(`(${away})()`)();
+      return { before, tapped };
+    },
+    [first.id, putAway.toString()],
+  );
+  await settle(page);
+  let sent = (await page.evaluate(() => window.sent)).slice(hid.before).filter((r) => r.writes);
+  assert.equal(sent.length, 1, 'one request carried the change');
+  assert.ok(sent[0].at - hid.tapped < 150, `sent at once (${Math.round(sent[0].at - hid.tapped)} ms after the tap), not after the 410 ms a tap normally waits`);
+  assert.equal(sent[0].keepalive, true, 'and marked to outlive the page');
+  assert.equal(first.checked, true, 'Todoist has it');
+
+  // Back in sight: the list is checked again and ordinary sending is as before.
+  await page.evaluate((back) => new Function(`(${back})()`)(), bringBack.toString());
+  await settle(page);
+  assert.equal(await page.locator('.title', { hasText: 'Finish then pocket the phone' }).count(), 0);
+  assert.match(await pill(page), /All 2 in place/);
+
+  // Some phones close an app with a pagehide and nothing else.
+  const closed = await page.evaluate((id) => {
+    const before = window.sent.length;
+    const tapped = performance.now();
+    document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+    window.dispatchEvent(new Event('pagehide'));
+    return { before, tapped };
+  }, second.id);
+  await settle(page);
+  sent = (await page.evaluate(() => window.sent)).slice(closed.before).filter((r) => r.writes);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].at - closed.tapped < 150, 'sent at once on a pagehide too');
+  assert.equal(sent[0].keepalive, true);
+  assert.equal(second.checked, true);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('in plain sight a change is sent the ordinary way', async () => {
+  const api = fakeTodoist();
+  const t = api.add('Finish in plain sight', { day: day(0), labels: ['work'] });
+  api.add('Stay', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api, { init: watchSends });
+  await page.click(`[data-row="${t.id}"] [data-act="done"]`);
+  await settle(page);
+  const sent = await page.evaluate(() => window.sent);
+  assert.ok(sent.some((r) => r.writes), 'the change was sent');
+  assert.ok(sent.every((r) => r.keepalive === false), 'nothing is marked to outlive the page while it is open');
+  assert.equal(t.checked, true);
+  await ctx.close();
+});
+
+test('the once-a-minute check shows a task added elsewhere, and leaves the page alone when nothing changed', async () => {
+  const api = fakeTodoist();
+  api.add('Already here', { day: day(0), labels: ['work'] });
+  const { ctx, page } = await open(api, { init: watchSends });
+  await settle(page);
+  assert.equal(await page.evaluate(() => window.everyMinute.length > 0), true, 'a once-a-minute timer is running');
+
+  // Nothing changed in Todoist: the check runs, and what is on the page is not rebuilt.
+  await page.evaluate(() => {
+    window.kept = document.querySelector('[data-row]');
+  });
+  const asked = api.requests.length;
+  await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
+  await settle(page);
+  assert.ok(api.requests.length > asked, 'Todoist was asked');
+  assert.equal(await page.evaluate(() => window.kept.isConnected), true, 'the row on the page is the same one: nothing was redrawn');
+
+  // A task added on another device shows up at the next check, with nothing tapped.
+  api.add('Added on the laptop', { day: day(0), labels: ['work'] });
+  await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
+  await settle(page);
+  assert.equal(await page.locator('.title', { hasText: 'Added on the laptop' }).count(), 1);
+  assert.match(await pill(page), /All 2 in place/);
+
+  // Out of sight the timer does nothing: a hidden page does not keep asking.
+  await page.evaluate((away) => new Function(`(${away})()`)(), putAway.toString());
+  await settle(page);
+  const quiet = api.requests.length;
+  await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
+  await settle(page);
+  assert.equal(api.requests.length, quiet, 'no request while hidden');
+  await ctx.close();
+});
+
+test('the held welcome back is shown when a try the app makes by itself is the first sync that works', async () => {
+  const api = fakeTodoist();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.offline = true; });
+  assert.match(await pill(page), /Offline/);
+  api.offline = false; // nothing is tapped and the phone never says the signal is back
+  await page.waitForSelector('.over-title', { timeout: 9000 });
+  assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
   await ctx.close();
 });

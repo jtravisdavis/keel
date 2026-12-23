@@ -34,6 +34,15 @@ Other parts:
 4. A full recount runs at least every 12 hours and on request. It compares Todoist's complete list with the local copy and corrects any difference.
 5. Nothing is deleted. Dropping a task labels it `dropped` and completes it, so it stays in Todoist's history.
 
+## Keeping in step with Todoist
+
+The app syncs by itself. There is nothing to tap.
+
+- **Sending.** A change is sent a moment after it is made. If that fails for a passing reason (no signal, Todoist busy, no answer within 25 seconds), the app tries again by itself after 5, 15 and 30 seconds and then once a minute until it works. A key Todoist rejects is not retried: the Ledger asks for a new one.
+- **Putting the app away.** When the app is hidden or closed, anything still waiting is sent at that moment, without the usual short pause, and in a way the browser lets finish after the page is gone (`keepalive`).
+- **Fetching.** While the app is open and in sight it asks Todoist for changes once a minute, and again whenever it comes back into sight, regains focus or the connection returns. A check that finds nothing new does not redraw the page.
+- **The limit.** A web app cannot run while it is closed. A change made with no connection, with the app closed before the connection returns, waits in the outbox on that device and is sent the next time the app is opened there. Until then it is on that device only; the Ledger shows what is waiting.
+
 ## How tasks are marked
 
 Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read and write the same marks. See [docs/claude-protocol.md](docs/claude-protocol.md).
@@ -52,7 +61,7 @@ Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read an
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 95 rule and data tests and 51 browser tests against stand-ins for Todoist, GitHub and the Claude API
+npm run test:all   # 103 rule and data tests and 56 browser tests against stand-ins for Todoist, GitHub and the Claude API
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app. One of them is made elsewhere: `js/vendor/anthropic-sdk.js` is the official Anthropic SDK (`@anthropic-ai/sdk`, Apache-2.0) bundled into a single file, and `npm run vendor:claude` rebuilds it.

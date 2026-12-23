@@ -171,7 +171,7 @@ function fakeTodoist() {
 // One signed-in device. `views` records what the screen would have shown at every redraw.
 // The store is signed out when the test ends, pass or fail, so its 150 ms send timer cannot
 // reach into the next test's Todoist.
-async function device(t, api, { watch = () => null } = {}) {
+async function device(t, api, { watch = () => null, options = {} } = {}) {
   const storage = fakeStorage();
   globalThis.localStorage = storage;
   globalThis.fetch = api.fetch;
@@ -181,6 +181,7 @@ async function device(t, api, { watch = () => null } = {}) {
     onChange: () => {
       if (store) views.push(watch(store));
     },
+    ...options,
   });
   t.after(() => store.signOut());
   const res = await store.signIn(api.token);
@@ -1400,4 +1401,171 @@ test('a repeating finish that is not sent again, because Todoist already shows t
   assert.equal(reopened.outboxCount, 0);
   assert.equal(reopened.item(rent.id).due.date, TOMORROW, 'the task is still shown, on the date Todoist has');
   assert.ok(reopened.log.some((l) => /Pay rent/.test(l.text) && /not sent again/.test(l.text)), 'and the activity list says the finish was not sent again');
+});
+
+// ----- keeping in step without being asked -----
+
+test('a change made with no connection is sent by itself once the connection is back', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store } = await device(t, api, { options: { retryDelays: [40, 80] } });
+  api.offline = true;
+  store.update(call.id, { due: { date: TOMORROW } });
+  await sleep(200); // the 150 ms send pause, and the first try
+  assert.equal(store.trouble.state, 'offline');
+  assert.equal(store.outboxCount, 1, 'the change waits on the device');
+  api.offline = false;
+  // Nothing is tapped and nothing is opened from here on.
+  await sleep(200);
+  assert.equal(store.outboxCount, 0, 'it went out on a later try');
+  assert.equal(store.trouble, null);
+  assert.equal(call.due.date, TOMORROW, 'and Todoist has it');
+});
+
+test('the tries keep coming while the connection stays away, and stop once one works', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store } = await device(t, api, { options: { retryDelays: [20, 40] } });
+  let tries = 0;
+  globalThis.fetch = async (url, init) => {
+    tries += 1;
+    return api.fetch(url, init);
+  };
+  api.offline = true;
+  store.update(call.id, { due: { date: TOMORROW } });
+  await sleep(420);
+  assert.ok(tries >= 4, `tried again and again (${tries} tries)`);
+  api.offline = false;
+  await sleep(150);
+  assert.equal(store.outboxCount, 0);
+  const after = tries;
+  await sleep(200);
+  assert.equal(tries, after, 'no more tries once everything is in place');
+});
+
+test('a key that stopped working is not tried again and again', async (t) => {
+  const api = fakeTodoist();
+  api.add('Existing', { day: TODAY });
+  const { store } = await device(t, api, { options: { retryDelays: [20, 40] } });
+  api.token = 'new-key';
+  await store.refresh();
+  assert.equal(store.trouble.state, 'auth');
+  const asked = api.requests.length;
+  await sleep(200);
+  assert.equal(api.requests.length, asked, 'only a new key can fix this, so nothing is sent until there is one');
+});
+
+test('without a list of waits the store never tries by itself', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store } = await device(t, api);
+  api.offline = true;
+  store.update(call.id, { due: { date: TOMORROW } });
+  await sleep(200);
+  api.offline = false;
+  await sleep(200);
+  assert.equal(store.outboxCount, 1, 'still waiting');
+  await store.refresh();
+  assert.equal(store.outboxCount, 0);
+});
+
+test('a request that gets no answer is given up on, and the change goes out on the next try', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store } = await device(t, api, { options: { retryDelays: [40], timeoutMs: 60 } });
+  // The first send reaches nobody: no answer, no error, nothing.
+  let hung = 0;
+  globalThis.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (!hung && isSend(new URL(url).pathname.replace('/api/v1', ''), body)) {
+      hung += 1;
+      return new Promise(() => {});
+    }
+    return api.fetch(url, init);
+  };
+  store.update(call.id, { due: { date: TOMORROW } });
+  await sleep(150 + 60 + 30);
+  assert.equal(hung, 1);
+  assert.equal(store.trouble.state, 'offline', 'a request with no answer counts as no connection');
+  assert.match(store.trouble.message, /too long/);
+  assert.equal(store.outboxCount, 1, 'the change is still on the device');
+  await sleep(150);
+  assert.equal(store.outboxCount, 0, 'and it went out on the next try');
+  assert.equal(call.due.date, TOMORROW);
+  assert.equal(api.sends().length, 1, 'once');
+});
+
+test('an answer that stops arriving halfway is not read as an empty answer', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store } = await device(t, api, { options: { timeoutMs: 50 } });
+  // Todoist says 200 and then the body never finishes. The request is cut off by the time limit.
+  let cut = 0;
+  globalThis.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (!cut && isSend(new URL(url).pathname.replace('/api/v1', ''), body)) {
+      cut += 1;
+      return {
+        status: 200,
+        ok: true,
+        text: async () => '',
+        json: () => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')))),
+      };
+    }
+    return api.fetch(url, init);
+  };
+  store.update(call.id, { due: { date: TOMORROW } });
+  await sleep(150 + 50 + 40);
+  assert.equal(store.outboxCount, 1, 'the change is not counted as sent');
+  assert.equal(store.trouble.state, 'offline');
+  await store.refresh();
+  assert.equal(store.outboxCount, 0);
+  assert.equal(call.due.date, TOMORROW);
+});
+
+test('a change sent while the app is put away outlives the page; in plain sight nothing is different', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const rent = api.add('Pay rent', { day: TODAY });
+  let outOfSight = false;
+  const { store, done } = await device(t, api, { options: { away: () => outOfSight } });
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname.replace('/api/v1', '');
+    seen.push({ path, body: init.body ? JSON.parse(init.body) : null, keepalive: init.keepalive });
+    return api.fetch(url, init);
+  };
+  const writes = () => seen.filter((r) => isSend(r.path, r.body) || isClose(r.path));
+  const reads = () => seen.filter((r) => isPull(r.path, r.body));
+
+  store.update(call.id, { due: { date: TOMORROW } });
+  await done();
+  assert.equal(writes().length, 1);
+  assert.ok(seen.every((r) => r.keepalive === false), 'in plain sight every request is an ordinary one');
+
+  seen.length = 0;
+  outOfSight = true;
+  store.close(rent.id);
+  store.add({ content: 'Buy stamps', day: TODAY });
+  store.sendNow();
+  await done();
+  assert.equal(writes().length, 2);
+  assert.ok(writes().every((r) => r.keepalive === true), 'out of sight, every change is sent with keepalive');
+  assert.ok(reads().length > 0 && reads().every((r) => r.keepalive === false), 'a read is not: its answer is of no use to a closed page');
+  assert.equal(rent.checked, true);
+});
+
+test('putting the app away sends what is waiting at once, without the short pause', async (t) => {
+  const api = fakeTodoist();
+  const call = api.add('Call the bank', { day: TODAY });
+  const { store, done } = await device(t, api);
+  store.update(call.id, { due: { date: TOMORROW } });
+  assert.equal(api.sends().length, 0);
+  store.sendNow(); // what the app calls when the page is hidden
+  await sleep(40); // far less than the 150 ms pause
+  assert.equal(api.sends().length, 1, 'already sent');
+  assert.equal(call.due.date, TOMORROW);
+  await done();
+  assert.equal(api.sends().length, 1, 'and not sent a second time when the pause would have ended');
+  assert.equal(store.sendNow(), null, 'with nothing waiting there is nothing to do');
 });

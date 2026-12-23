@@ -47,7 +47,12 @@ class ApiError extends Error {
 // (a stray space inside, a curly quote, an invisible character from a paste) can never be sent.
 const sendable = (key) => /^[!-~]+$/.test(key);
 
-export function createStore({ onChange }) {
+// retryDelays: how long to wait before each try after a sync that failed for a passing reason
+// (no signal, Todoist busy, no answer). The last one repeats. Empty means never try unasked.
+// timeoutMs: how long one request may take before it is given up on and counted as no connection.
+// away: says whether the app is out of sight right now (put away, or behind another app).
+const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, away = hidden }) {
   let token = localStorage.getItem(K.token) || '';
   let demo = token === 'demo' ? createDemoBackend() : null;
   let cache = read(K.cache, { items: {}, notes: {}, syncToken: '*', lastSyncAt: null, lastFullAt: null, lastRecount: null });
@@ -80,6 +85,12 @@ export function createStore({ onChange }) {
     // A phone can hide a page and bring it back without a pageshow.
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && stay());
   }
+
+  // A timer that must not keep a finished run alive. Only Node has such a thing; a browser does not.
+  const forget = (timer) => {
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  };
 
   const saveCache = () => write(K.cache, cache);
   const saveOutbox = () => {
@@ -117,60 +128,98 @@ export function createStore({ onChange }) {
       stale();
       return answer;
     }
-    let res;
-    try {
-      res = await fetch(`${API}${path}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key || token}`,
-          'Content-Type': 'application/json',
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-    } catch (err) {
-      stale();
-      throw new ApiError('No connection to Todoist', { retry: true });
-    }
-    stale();
-    if (res.status === 401 || res.status === 403) {
-      let detail = '';
+    const payload = body ? JSON.stringify(body) : undefined;
+    // A change sent while the app is being put away goes with keepalive, so it still arrives after
+    // the page is frozen or closed. Browsers only allow that for small requests, and a change is
+    // small. In plain sight nothing is different: a browser that cannot do this loses nothing.
+    const writing = path !== '/sync' || Boolean(body && body.commands);
+    const outlive = writing && (leaving || away()) && (!payload || payload.length < 16000);
+    const slow = () => new ApiError('Todoist took too long to answer', { retry: true });
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    let late = false;
+
+    const send = async () => {
+      let res;
       try {
-        detail = (await res.text()).slice(0, 200);
-      } catch {
-        detail = '';
+        res = await fetch(`${API}${path}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${key || token}`,
+            'Content-Type': 'application/json',
+          },
+          body: payload,
+          keepalive: outlive,
+          signal: ctl ? ctl.signal : undefined,
+        });
+      } catch (err) {
+        stale();
+        if (late) throw slow();
+        throw new ApiError('No connection to Todoist', { retry: true });
       }
       stale();
-      // 401 always means the key. 403 means the key when it comes from /sync or says so. On a single
-      // task it can also mean "not allowed": that refuses one change and must not hold up the rest.
-      if (res.status === 401 || path === '/sync' || /auth|token|unauthori[sz]ed/i.test(detail)) {
-        throw new ApiError('Todoist did not accept the key', { status: res.status, auth: true });
+      if (res.status === 401 || res.status === 403) {
+        let detail = '';
+        try {
+          detail = (await res.text()).slice(0, 200);
+        } catch {
+          detail = '';
+        }
+        stale();
+        // 401 always means the key. 403 means the key when it comes from /sync or says so. On a single
+        // task it can also mean "not allowed": that refuses one change and must not hold up the rest.
+        if (res.status === 401 || path === '/sync' || /auth|token|unauthori[sz]ed/i.test(detail)) {
+          throw new ApiError('Todoist did not accept the key', { status: res.status, auth: true });
+        }
+        throw new ApiError(`Todoist refused the change (403) ${detail}`.trim(), { status: 403 });
       }
-      throw new ApiError(`Todoist refused the change (403) ${detail}`.trim(), { status: 403 });
-    }
-    if (res.status === 429 || res.status >= 500) {
-      throw new ApiError(`Todoist is busy (${res.status})`, { status: res.status, retry: true });
-    }
-    if (!res.ok) {
-      let detail = '';
+      if (res.status === 429 || res.status >= 500) {
+        throw new ApiError(`Todoist is busy (${res.status})`, { status: res.status, retry: true });
+      }
+      if (!res.ok) {
+        let detail = '';
+        try {
+          detail = (await res.text()).slice(0, 200);
+        } catch {
+          detail = '';
+        }
+        stale();
+        const reading = path === '/sync' && body && !body.commands;
+        throw new ApiError(`${reading ? 'Todoist answered with an error' : 'Todoist refused the change'} (${res.status}) ${detail}`.trim(), { status: res.status, read: Boolean(reading) });
+      }
+      if (res.status === 204) return {};
+      let data = {};
       try {
-        detail = (await res.text()).slice(0, 200);
+        data = await res.json();
       } catch {
-        detail = '';
+        // Cut off by the time limit while the answer was arriving: that is not an empty answer.
+        if (late) throw slow();
+        data = {};
       }
+      // A long list can still be arriving when the device is disconnected. Check once more.
       stale();
-      const reading = path === '/sync' && body && !body.commands;
-      throw new ApiError(`${reading ? 'Todoist answered with an error' : 'Todoist refused the change'} (${res.status}) ${detail}`.trim(), { status: res.status, read: Boolean(reading) });
-    }
-    if (res.status === 204) return {};
-    let data = {};
+      return data;
+    };
+
+    // A request on a bad connection can hang for minutes and hold up every change behind it.
+    // Give up after a while: the change stays in the outbox and is tried again.
+    let clock = null;
+    const tooLate = new Promise((resolve, reject) => {
+      clock = forget(setTimeout(() => {
+        late = true;
+        if (ctl) ctl.abort();
+        try {
+          stale();
+          reject(slow());
+        } catch (err) {
+          reject(err);
+        }
+      }, timeoutMs));
+    });
     try {
-      data = await res.json();
-    } catch {
-      data = {};
+      return await Promise.race([send(), tooLate]);
+    } finally {
+      clearTimeout(clock);
     }
-    // A long list can still be arriving when the device is disconnected. Check once more.
-    stale();
-    return data;
   }
 
   // ----- reading -----
@@ -302,7 +351,32 @@ export function createStore({ onChange }) {
   let flushTimer = null;
   function flushSoon(delay = 150) {
     clearTimeout(flushTimer);
-    flushTimer = setTimeout(() => refresh(), delay);
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      refresh();
+    }, delay);
+  }
+
+  // After a sync that failed for a passing reason, try again without being asked: soon at first,
+  // then less often. A change never has to wait for the next tap or the next visit to be sent.
+  let retryTimer = null;
+  let retryStep = 0;
+  function retryLater(err) {
+    if (!retryDelays.length || retryTimer || !token) return;
+    // Todoist asked for fewer requests: go straight to the longest wait.
+    const step = err && err.status === 429 ? retryDelays.length - 1 : Math.min(retryStep, retryDelays.length - 1);
+    retryStep += 1;
+    retryTimer = forget(
+      setTimeout(() => {
+        retryTimer = null;
+        refresh();
+      }, retryDelays[step]),
+    );
+  }
+  function retryOff({ reset = true } = {}) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (reset) retryStep = 0;
   }
 
   async function sendOne(op) {
@@ -397,6 +471,8 @@ export function createStore({ onChange }) {
       return busy;
     }
     wantFull = full;
+    // This is a try, whoever asked for it. The wait for the next one starts again if it fails.
+    retryOff({ reset: false });
     busy = (async () => {
       setStatus('syncing');
       try {
@@ -409,13 +485,17 @@ export function createStore({ onChange }) {
           if (fullPass || old || cache.syncToken === '*') await recount();
           else await pull(false);
         } while (again || outbox.length);
+        retryOff();
         setStatus('ok');
       } catch (err) {
         // Signed out while a request was on its way: its answer is not for this session. Say nothing.
         if (err.stale || !token) return;
         if (err.auth) setStatus('auth', err.message);
-        else if (err.retry) setStatus('offline', err.message);
-        else setStatus('error', err.message || 'Something went wrong while syncing');
+        else if (err.retry) {
+          setStatus('offline', err.message);
+          // The page is going away: there is nobody left to try again for.
+          if (!leaving) retryLater(err);
+        } else setStatus('error', err.message || 'Something went wrong while syncing');
       } finally {
         busy = null;
         again = false;
@@ -469,6 +549,16 @@ export function createStore({ onChange }) {
     snapshot,
     refresh,
 
+    // The app is being put away. Send what is waiting right now, not after the short pause that
+    // groups quick taps: a hidden page may not get that pause.
+    sendNow() {
+      if (!token || !outbox.length) return null;
+      if (busy && !flushTimer) return busy;
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      return refresh();
+    },
+
     async signIn(newToken) {
       const next = String(newToken || '').trim();
       if (!sendable(next)) return { ok: false, message: 'That does not look like a Todoist API token' };
@@ -501,6 +591,7 @@ export function createStore({ onChange }) {
 
     signOut() {
       epoch += 1;
+      retryOff();
       token = '';
       demo = null;
       Object.values(K).forEach((key) => localStorage.removeItem(key));

@@ -83,11 +83,19 @@ const ui = {
   leaving: new Set(),
 };
 
+// What the last draw put on the page, to tell whether a background draw would change anything.
+let drawn = null;
+
 const store = createStore({
   onChange: () => {
     if (!ui.rekeyBusy && !(store.trouble && store.trouble.state === 'auth')) ui.rekeyError = '';
     render({ background: true });
+    // A try the store made by itself has just worked: the welcome that was waiting for a good sync can show.
+    if (started && welcomeHeld && store.status.state === 'ok' && !store.trouble) checkWelcome();
   },
+  // A sync that fails for a passing reason is tried again by itself after 5, 15 and 30 seconds,
+  // then once a minute until it works.
+  retryDelays: [5000, 15000, 30000, 60000],
 });
 
 // Tell Claude: the official SDK is large, so it is fetched the first time it is needed.
@@ -126,11 +134,30 @@ function toast(text, undo = null) {
   renderToast();
 }
 
+// Rows that are sliding away. What each one stands for (a finish, a move, a drop) happens when
+// the slide ends, or at once if the app is put away first: see finishLeaving.
+const sliding = new Set();
 function animateOut(id, then) {
   const el = document.querySelector(`[data-row="${CSS.escape(id)}"]`);
-  if (!el || reducedMotion()) return then();
+  if (!el || reducedMotion() || document.visibilityState === 'hidden') return then();
   el.classList.add('is-leaving');
-  setTimeout(then, 260);
+  // The page no longer matches what was drawn, so the next draw must not be skipped.
+  drawn = null;
+  let over = false;
+  const finish = () => {
+    if (over) return;
+    over = true;
+    sliding.delete(finish);
+    then();
+  };
+  sliding.add(finish);
+  setTimeout(finish, 260);
+  return null;
+}
+// A hidden page may be frozen before a 260 ms slide ends, and the change behind it would wait
+// until the app is opened again. So when the app is put away, every slide ends now.
+function finishLeaving() {
+  [...sliding].forEach((finish) => finish());
 }
 
 // One tap, one change. A second tap on a row that is already on its way out is ignored,
@@ -1216,6 +1243,7 @@ function render({ background = false } = {}) {
   // While Tell Claude is open the list behind it can wait. It is drawn again when the sheet closes.
   if (background && ui.claude) return;
   if (!store.signedIn) {
+    drawn = null;
     document.body.dataset.mode = 'all';
     app.innerHTML = signedOut();
     $('#overlay').innerHTML = '';
@@ -1228,7 +1256,13 @@ function render({ background = false } = {}) {
   const captureValue = $('#capture') ? $('#capture').value : '';
   const scrollY = window.scrollY;
   const views = { now: viewNow, waiting: viewWaiting, deep: viewDeep, ahead: viewAhead, ledger: viewLedger };
-  app.innerHTML = frame(views[ui.view]());
+  const html = frame(views[ui.view]());
+  const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || sheetHtml();
+  // A check with Todoist that changed nothing on screen leaves the page alone, so it cannot
+  // swallow a tap, move the scroll or close something that was open.
+  if (background && drawn && drawn.html === html && drawn.over === over) return;
+  drawn = { html, over };
+  app.innerHTML = html;
   if ($('#capture')) $('#capture').value = captureValue;
   if (keep) {
     const el = document.getElementById(keep.id);
@@ -1241,7 +1275,7 @@ function render({ background = false } = {}) {
       }
     }
   }
-  $('#overlay').innerHTML = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || sheetHtml();
+  $('#overlay').innerHTML = over;
   document.body.classList.toggle('has-overlay', Boolean(ui.burst || ui.sweep || ui.welcome || ui.claude || ui.sheet));
   window.scrollTo(0, scrollY);
   renderToast();
@@ -1539,6 +1573,7 @@ document.addEventListener('submit', (e) => {
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     button.textContent = 'Connecting…';
+    drawn = null;
     ui.syncError = '';
     sync.connect(data.get('token'), String(data.get('repo') || ''))
       .then(() => toast('Connected. Settings now sync between devices.'))
@@ -1553,6 +1588,7 @@ document.addEventListener('submit', (e) => {
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     button.textContent = 'Checking the key…';
+    drawn = null;
     assistant.saveKey($('#claude-key').value)
       .then((res) => {
         toast(res.checked ? 'Claude is ready on this device.' : 'Key saved. It will be checked on the first request.');
@@ -1669,24 +1705,54 @@ async function start() {
   }
 }
 
+// Keeping in step with Todoist needs nothing from the person:
+//   a change is sent the moment it is made, and again by itself if that fails (see retryDelays);
+//   a change still waiting when the app is put away is sent at once, in a way that outlives the page;
+//   Todoist is checked whenever the app comes back, when the connection returns, and once a minute
+//   while the app is on screen.
+let lastLook = 0;
+function look() {
+  if (!store.signedIn) return;
+  lastLook = Date.now();
+  store.refresh().then(checkWelcome);
+}
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') sync.sync();
   if (document.visibilityState === 'visible' && store.signedIn) {
-    store.refresh().then(checkWelcome);
-  } else if (document.visibilityState === 'hidden' && store.signedIn && !welcomeHeld) {
-    localStorage.setItem('keel.lastOpen', new Date().toISOString());
+    look();
+  } else if (document.visibilityState === 'hidden' && store.signedIn) {
+    finishLeaving();
+    store.sendNow();
+    if (!welcomeHeld) localStorage.setItem('keel.lastOpen', new Date().toISOString());
   }
 });
+// Some phones close or freeze an app with a pagehide and no visibility change.
+window.addEventListener('pagehide', () => {
+  if (!store.signedIn) return;
+  finishLeaving();
+  store.sendNow();
+});
+// And some bring it back with a pageshow or a focus and no visibility change. Seconds after a look, another adds nothing.
+const lookAgain = () => {
+  if (document.visibilityState === 'visible' && Date.now() - lastLook > 10000) look();
+};
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) lookAgain();
+});
+window.addEventListener('focus', lookAgain);
 window.addEventListener('online', () => {
-  store.refresh().then(checkWelcome);
+  look();
   sync.sync();
 });
+let minutes = 0;
 setInterval(() => {
-  if (document.visibilityState === 'visible' && store.signedIn && !ui.burst) {
-    store.refresh().then(() => welcomeHeld && checkWelcome());
-    sync.sync();
-  }
-}, 5 * 60000);
+  minutes += 1;
+  if (document.visibilityState !== 'visible' || !store.signedIn || ui.burst) return;
+  lastLook = Date.now();
+  store.refresh().then(() => welcomeHeld && checkWelcome());
+  // Settings change rarely: every five minutes is plenty.
+  if (minutes % 5 === 0) sync.sync();
+}, 60000);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
