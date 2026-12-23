@@ -73,6 +73,8 @@ const ui = {
   since: Date.now(), // when this visit began: Home speaks only of what happened since
   ask: null, // the question on screen
   asked: new Set(), // questions that already popped up once
+  told: new Set(), // thoughts whose place was already said in a short message
+  addDraft: '', // the words in the Add box on the lists
   fix: null, // the filed thing being put right
   allLessons: false,
   restOpen: false,
@@ -298,9 +300,9 @@ const actions = {
 // Away from Home there is no receipt to read, so a short message says where the thought went.
 function sayFiled() {
   if (ui.view === 'home') return;
-  const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && e.at >= ui.since);
+  const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && e.at >= ui.since && !ui.told.has(e.id));
   if (!entry) return;
-  sorter.seen();
+  ui.told.add(entry.id);
   const line = entry.lines[0];
   const item = line && sorter.taskNow(line.id);
   const row = item && model.rows.get(item.id);
@@ -774,7 +776,7 @@ function askClaude(words) {
   stopHearing();
   if (!c.chat) {
     compute();
-    const leftover = c.from && sorter.leftover(c.from);
+    const leftover = c.from && sorter.leftover(c.from.entry);
     const rows = leftover ? new Map([...model.rows].filter(([id]) => id !== leftover.id)) : model.rows;
     c.chat = assistant.start({ rows, item: taskNow, today: model.today, now: new Date(), settings, zone: timeZone() });
   }
@@ -842,7 +844,7 @@ function applyClaude() {
   ui.claude = null;
   const made = undo.length;
   if (made && c.from) {
-    const back = sorter.handOver(c.from);
+    const back = sorter.settle(c.from.entry, c.from.line);
     if (back) undo.push(back);
   }
   render();
@@ -973,7 +975,7 @@ function claudeHtml() {
   }
   return `<div class="scrim" data-act="claude-close"></div>
     <div class="sheet claude-sheet" role="dialog" aria-modal="true" aria-labelledby="claude-h">
-      <div class="sheet-head"><h2 id="claude-h"><span class="claude-mark"></span>Tell Claude</h2><button class="sheet-x" data-act="claude-close">Close</button></div>
+      <div class="sheet-head"><h2 id="claude-h"><span class="claude-mark"></span>${c.forSorting ? 'Connect Claude' : 'Tell Claude'}</h2><button class="sheet-x" data-act="claude-close">Close</button></div>
       ${body}
     </div>`;
 }
@@ -987,7 +989,7 @@ function claudeBoxHtml() {
       </div>`
     : `<div class="syncbox" id="claude-box">
         <h4>Tell Claude</h4>
-        <p class="fine">Type or say what to change, then approve it with one tap. It needs an Anthropic API key, which stays on this device.</p>
+        <p class="fine">It sorts what you put down on Home, and changes tasks when you tell it to. It needs an Anthropic API key, which stays on this device.</p>
         <div class="choices"><button data-act="claude-open">Set it up</button></div>
       </div>`;
 }
@@ -1029,10 +1031,7 @@ function filedPlace(row) {
 
 function receiptHtml(entry) {
   const lines = entry.lines.map((l) => {
-    if (l.type === 'change') {
-      return `<li class="filed"><p class="filed-title">${esc(l.title)}</p><p class="filed-place">That changes something already on your list.</p>
-        <div class="choices"><button data-act="sort-change" data-entry="${esc(entry.id)}" data-text="${esc(l.title)}">Show me the change</button></div></li>`;
-    }
+    if (l.type === 'change') return ''; // these have their own place, see changesHtml()
     const item = sorter.taskNow(l.id);
     const row = item && model.rows.get(item.id);
     if (!row) return '';
@@ -1051,6 +1050,14 @@ function receiptHtml(entry) {
   const sorted = entry.lines.some((l) => l.type !== 'change');
   return `<ul class="plain receipt">${lines.join('')}</ul>${lowered}
     ${sorted ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
+}
+
+// Changes Claude heard in the words. They wait here until they are looked at, one button each.
+function changesHtml() {
+  const list = sorter.changes;
+  if (!list.length) return '';
+  return `<ul class="plain receipt">${list.map(({ entry, line, index }) => `<li class="filed"><p class="filed-title">${esc(line.title)}</p><p class="filed-place">That changes something already on your list.</p>
+    <div class="choices"><button data-act="sort-change" data-entry="${esc(entry.id)}" data-line="${index}">Show me the change</button><button data-act="sort-ignore" data-entry="${esc(entry.id)}" data-line="${index}">Never mind</button></div></li>`).join('')}</ul>`;
 }
 
 // What Home says under the box: what is being sorted, what needs an answer, and where the last one went.
@@ -1075,13 +1082,14 @@ function homeAfter() {
     parts.push(`<button class="line" data-act="ask" data-entry="${esc(asks[0].id)}"><strong>${plural(asks.length, 'quick question')}</strong><span>${esc(clipped(asks[0].said))}</span></button>`);
   }
   const last = [...sorter.entries].reverse().find((e) => (e.state === 'filed' && !e.seen) || (e.problem && e.at >= ui.since));
+  parts.push(changesHtml());
   if (last && last.state === 'filed') parts.push(receiptHtml(last));
-  else if (last) parts.push(`<p class="home-note">Saved as you typed it. ${esc(last.problem)}</p>`);
+  else if (last) parts.push(`<p class="home-note">Saved as you typed it. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
   if (ui.dumpError) parts.unshift(`<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.dumpError)}</p>`);
   return parts.join('');
 }
 
-const talkInner = () => `${MIC}<span>${ui.talking ? 'Listening. Tap when done.' : 'Talk'}</span>`;
+const talkInner = () => `${MIC}<span>${ui.talking ? 'Listening… tap when done' : 'Talk'}</span>`;
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
   const pill = store.trouble || store.failed.length || model.audit.homeless.length ? statusPill() : '';
@@ -1187,6 +1195,7 @@ function dumpTalk() {
     rec.interimResults = true;
     rec.continuous = false; // one stretch of talking at a time: phones repeat words in the other mode
     rec.onresult = (e) => {
+      if (hearing !== rec) return; // the person took over by typing
       let words = '';
       for (let i = 0; i < e.results.length; i += 1) words += e.results[i][0].transcript;
       heard = words.trim();
@@ -1670,7 +1679,8 @@ function render({ background = false } = {}) {
   document.body.dataset.view = ui.view;
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
-  const captureValue = $('#capture') ? $('#capture').value : '';
+  if ($('#capture')) ui.addDraft = $('#capture').value;
+  const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
   const scrollY = window.scrollY;
   const views = { now: viewNow, waiting: viewWaiting, deep: viewDeep, ahead: viewAhead, ledger: viewLedger };
   const html = ui.view === 'home' ? 'home' : frame(views[ui.view]());
@@ -1687,7 +1697,7 @@ function render({ background = false } = {}) {
   if (background && drawn && drawn.html === html && drawn.over === over) return;
   drawn = { html, over };
   if (ui.view !== 'home') app.innerHTML = html;
-  if ($('#capture')) $('#capture').value = captureValue;
+  if ($('#capture')) $('#capture').value = ui.addDraft;
   if (keep) {
     const el = document.getElementById(keep.id);
     if (el) {
@@ -1700,6 +1710,7 @@ function render({ background = false } = {}) {
     }
   }
   $('#overlay').innerHTML = over;
+  if (meant && $('#fix-words')) $('#fix-words [name="text"]').value = meant;
   document.body.classList.toggle('has-overlay', Boolean(over));
   window.scrollTo(0, scrollY);
   renderToast();
@@ -1733,7 +1744,21 @@ document.addEventListener('click', (e) => {
       sorter.resume();
       break;
     case 'sort-change':
-      openClaude(el.dataset.text, { from: el.dataset.entry });
+      {
+        const line = Number(el.dataset.line);
+        const entry = sorter.find(el.dataset.entry);
+        if (entry && entry.lines[line]) openClaude(entry.lines[line].title, { from: { entry: entry.id, line } });
+      }
+      break;
+    case 'sort-ignore': {
+      const back = sorter.settle(el.dataset.entry, Number(el.dataset.line));
+      render();
+      if (back) toast('Left as it was.', back);
+      break;
+    }
+    case 'sort-again':
+      sorter.again(el.dataset.entry);
+      render();
       break;
     case 'claude-connect':
       openClaude('', { setup: true });
@@ -1925,6 +1950,7 @@ document.addEventListener('click', (e) => {
         store.signOut();
         sorter.clear();
         setDump('');
+        ui.addDraft = '';
         ui.ask = null;
         ui.fix = null;
         go('home');
@@ -2128,6 +2154,11 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'dump') {
     keepDraft(e.target.value);
     fitDump();
+    // Typing takes over from talking. Otherwise the next word heard would write over what was typed.
+    if (ui.talking) {
+      stopHearing();
+      render();
+    }
   } else if (e.target.id === 'search') {
     ui.search = e.target.value;
     render();

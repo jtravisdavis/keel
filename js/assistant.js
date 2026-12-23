@@ -398,8 +398,8 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
     }
   }
 
-  async function create(sdk, base, signal) {
-    const options = signal ? { signal } : undefined;
+  async function create(sdk, base, signal, limits) {
+    const options = { ...limits, ...(signal ? { signal } : {}) };
     if (plain) return sdk.client.messages.create(base, options);
     try {
       return await sdk.client.beta.messages.create({ ...base, betas: [FALLBACK_BETA], fallbacks: 'default' }, options);
@@ -413,12 +413,12 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
   }
 
   /** Send one request and return a reply that ended the way it should. Anything else is an AssistantError. */
-  async function request(sdk, base, signal) {
+  async function request(sdk, base, signal, limits = {}) {
     let res;
     try {
-      res = await create(sdk, base, signal);
+      res = await create(sdk, base, signal, limits);
       // The reply did not fit the agreed shape. Nothing in it may be used; asking again usually works.
-      if (res.stop_reason === 'schema_enforcement_failed') res = await create(sdk, base, signal);
+      if (res.stop_reason === 'schema_enforcement_failed') res = await create(sdk, base, signal, limits);
     } catch (err) {
       throw explain(err, sdk.Anthropic);
     }
@@ -438,7 +438,7 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
       output_config: { effort, format: { type: 'json_schema', schema } },
       system,
       messages: [{ role: 'user', content: words }],
-    }, signal);
+    }, signal, { timeout: 150000, maxRetries: 0 }); // a long brain dump takes a while; the sorter does its own retrying
     const last = res.content.filter((b) => b.type === 'text').pop();
     try {
       return JSON.parse(last.text);

@@ -53,7 +53,7 @@ function fakeStore(seed = []) {
 const item = (o) => ({ type: 'task', title: 'Something', side: 'work', shape: 'step', steps: [], urgency: 'low', impact: 'low', day: day(5), time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', outranks: null, already: null, ...o });
 const reply = (items, more = {}) => ({ items: [].concat(items), question: null, lesson: null, ...more });
 
-function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage(), store = fakeStore(seed) } = {}) {
+function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage(), store = fakeStore(seed), locks = null } = {}) {
   const asked = [];
   const assistant = {
     hasKey,
@@ -66,7 +66,7 @@ function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage()
     },
   };
   const view = () => ({ rows: derive(store.items, store.notes, TODAY), notes: store.notes, today: TODAY, settings: null, zone: '' });
-  const sorter = createSorter({ assistant, store, view, side: () => 'personal', storage, retryDelays: [20] });
+  const sorter = createSorter({ assistant, store, view, side: () => 'personal', storage, retryDelays: [20], locks });
   const done = async () => {
     for (let i = 0; i < 40 && (sorter.working || (sorter.waiting.length && !sorter.trouble)); i += 1) await tick();
   };
@@ -166,13 +166,15 @@ test('a request to change the list waits for the person, and the words stay unti
   const { sorter, store, done } = setup([reply(item({ type: 'change', title: 'Mark the survey as done' }))], [{ content: 'Fill in the survey', labels: ['work'], day: TODAY }]);
   const entry = sorter.capture('finished the survey');
   await done();
-  assert.equal(entry.lines[0].type, 'change');
+  assert.deepEqual(sorter.changes.map((c) => c.line.title), ['Mark the survey as done']);
   assert.equal(store.items.length, 2, 'nothing was changed or dropped');
   assert.equal(sorter.leftover(entry.id).content, 'finished the survey');
-  const back = sorter.handOver(entry.id);
+  const back = sorter.settle(entry.id, 0);
+  assert.equal(sorter.changes.length, 0);
   assert.deepEqual(store.items.map((t) => t.content), ['Fill in the survey']);
   back();
   assert.equal(store.items.length, 2, 'and the words come back when the change is undone');
+  assert.equal(sorter.changes.length, 1);
 });
 
 test('a question holds the filing back, and the answer files it and teaches a lesson', async () => {
@@ -294,6 +296,137 @@ test('a thought waiting to be sorted survives the app being closed', async () =>
   again.sorter.run();
   await again.done();
   assert.deepEqual(first.store.items.map((t) => t.content), ['After opening']);
+});
+
+test('two changes said in one breath are each looked at: approving one leaves the other waiting', async () => {
+  const { sorter, store, done } = setup([reply([item({ type: 'change', title: 'Mark the survey as done' }), item({ type: 'change', title: 'Move the dentist to Friday' })])]);
+  const entry = sorter.capture('did the survey, dentist to friday');
+  await done();
+  sorter.settle(entry.id, 0);
+  assert.deepEqual(sorter.changes.map((c) => c.line.title), ['Move the dentist to Friday']);
+  assert.equal(store.items.length, 1, 'the words stay until the last one is dealt with');
+  sorter.settle(entry.id, 1);
+  assert.equal(store.items.length, 0);
+});
+
+test('when the first of two things was dropped by hand, taking the sorting back does not lose the second', async () => {
+  const two = () => reply([item({ title: 'Buy soap' }), item({ title: 'Call Dan' })]);
+  for (const how of ['undo', 'correct']) {
+    const { sorter, store, asked, done } = setup([two(), reply(item({ title: 'Call Dan about tickets' }))]);
+    const entry = sorter.capture('buy soap and call dan about tickets');
+    await done();
+    store.close(store.items.find((t) => t.content === 'Buy soap').id);
+    if (how === 'undo') sorter.undo(entry.id);
+    else sorter.correct(entry.id, 'it is about the tickets');
+    await done();
+    assert.deepEqual(store.items.map((t) => t.content), [how === 'undo' ? 'buy soap and call dan about tickets' : 'Call Dan about tickets'], how);
+    if (how === 'correct') assert.match(asked[1].text, /finished or dropped these since, so leave them out: Buy soap/);
+  }
+});
+
+test('a change made by hand while Claude is still reading is not written over', async () => {
+  const { sorter, store, done } = setup([reply(item({ title: 'Call the bank', day: day(9) }))]);
+  const entry = sorter.capture('call bank');
+  store.update(entry.taskId, { content: 'Call the bank, ask for Lan', due: { date: day(1) } });
+  await done();
+  assert.deepEqual([store.items[0].content, store.items[0].due.date], ['Call the bank, ask for Lan', day(1)]);
+});
+
+test('twenty things in one brain dump become twenty tasks', async () => {
+  const { sorter, store, done } = setup([reply(Array.from({ length: 20 }, (_, i) => item({ title: `Thing ${i + 1}` })))]);
+  sorter.capture('twenty things');
+  await done();
+  assert.equal(store.items.length, 20);
+});
+
+test('a thought Claude never answers is given up on after two tries, and the next one gets its turn', async () => {
+  const late = () => new AssistantError('timeout', 'Too long.');
+  const { sorter, store, asked, done } = setup([late(), late(), reply(item({ title: 'The next one' })), reply(item({ title: 'Sorted after all' }))]);
+  const stuck = sorter.capture('stuck');
+  sorter.capture('next');
+  await done();
+  await new Promise((r) => setTimeout(r, 80));
+  await done();
+  assert.equal(asked.length, 3);
+  assert.deepEqual(store.items.map((t) => t.content), ['stuck', 'The next one']);
+  assert.ok(stuck.problem);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(asked.length, 3, 'and it is not asked about again by itself');
+  sorter.again(stuck.id);
+  await done();
+  assert.equal(store.items[0].content, 'Sorted after all');
+});
+
+// The part of the browser's lock manager the sorter uses, shared by all windows. close() lets go of a window's locks.
+function fakeLocks() {
+  const held = new Map();
+  const queue = [];
+  const next = () => {
+    for (const w of [...queue]) {
+      if (held.has(w.name)) continue;
+      queue.splice(queue.indexOf(w), 1);
+      held.set(w.name, w.win);
+      Promise.resolve(w.fn()).then(() => {
+        held.delete(w.name);
+        next();
+      });
+    }
+  };
+  return {
+    window: (win) => ({
+      request(name, a, b) {
+        queue.push({ name, win, fn: b || a });
+        setTimeout(next, 0);
+        return new Promise(() => {});
+      },
+    }),
+    close(win) {
+      for (const [name, w] of held) if (w === win) held.delete(name);
+      next();
+    },
+  };
+}
+
+test('two windows never sort the same thought twice, and a closed window hands over what it left', async () => {
+  const locks = fakeLocks();
+  const storage = fakeStorage();
+  const store = fakeStore();
+  const steps = ['One', 'Two'].map((title) => ({ title, minutes: null, deep: false, day: null }));
+  const a = setup([reply(item({ title: 'Plan it', shape: 'bundle', steps }))], [], { storage, store, locks: locks.window('a') });
+  await tick();
+  a.sorter.capture('plan it');
+  const b = setup([reply(item({ title: 'Never', shape: 'bundle', steps }))], [], { storage, store, locks: locks.window('b') });
+  b.sorter.run();
+  await a.done();
+  await b.done();
+  assert.equal(b.asked.length, 0);
+  assert.equal(store.items.length, 3);
+
+  // Each window's saves leave the other's thoughts in place.
+  a.assistant.hasKey = false;
+  a.sorter.capture('left behind');
+  b.assistant.hasKey = false;
+  b.sorter.capture('from the second window');
+  assert.equal(JSON.parse(storage.getItem('keel.sort.v1')).length, 3);
+
+  locks.close('a');
+  const c = setup([reply(item({ title: 'Picked up' }))], [], { storage, store, locks: locks.window('c') });
+  c.sorter.run();
+  await tick();
+  await tick();
+  await c.done();
+  assert.equal(c.asked.length, 1, 'only what the closed window left, not what the open one still holds');
+  assert.ok(store.items.some((t) => t.content === 'Picked up'));
+});
+
+test('"You decide" on an old question never files on a day that has passed', async () => {
+  const question = { ask: 'Which?', options: [{ label: 'A', means: '' }, { label: 'B', means: '' }] };
+  const { sorter, store, done } = setup([reply(item({ title: 'Old guess', day: day(2) }), { question })]);
+  const entry = sorter.capture('hm');
+  await done();
+  entry.best[0].day = day(-3);
+  sorter.decide(entry.id);
+  assert.equal(store.items[0].due.date, TODAY);
 });
 
 test('an answer from Claude that makes no sense falls back to safe values', () => {

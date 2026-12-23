@@ -68,7 +68,7 @@ Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read an
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 126 rule and data tests and 71 browser tests against stand-ins for Todoist, GitHub and the Claude API
+npm run test:all   # 133 rule and data tests and 74 browser tests against stand-ins for Todoist, GitHub and the Claude API
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app. One of them is made elsewhere: `js/vendor/anthropic-sdk.js` is the official Anthropic SDK (`@anthropic-ai/sdk`, Apache-2.0) bundled into a single file, and `npm run vendor:claude` rebuilds it.
@@ -93,6 +93,8 @@ The app keeps one file there, `settings.json`, which is plain JSON and can be ed
 Your answers and corrections become short lessons. They are kept as comments on one Todoist task, so they reach every device, and they are read each time a thought is sorted. Ledger, then Settings, lists them; each can be forgotten, and you can add your own.
 
 A request to change something already on the list is never carried out from Home. It opens Tell Claude, where you approve it.
+
+What you change by hand while Claude is still reading stands. A thought Claude cannot get through is left as typed after two tries, with a button to try again. With the app open in two windows, each sorts only what was put down in it.
 
 It uses the same key as Tell Claude (below), at medium effort, and costs a few cents for each thought. The rules it follows are in `js/triage.js`. Talking keeps listening through pauses, until you tap again or go quiet, and then saves by itself.
 

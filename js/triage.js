@@ -167,6 +167,7 @@ export function sortRequest(entry, { rows, notes = [], today, now = new Date(), 
   if (entry.asked) lines.push('', `You asked: ${entry.asked}`);
   if (entry.answer) lines.push('', `${entry.asked ? 'They answered' : 'You filed it, and they corrected you'}: ${entry.answer}`);
   if (entry.answer && entry.was) lines.push(`You had filed it as: ${entry.was}`);
+  if (entry.gone && entry.gone.length) lines.push(`They have finished or dropped these since, so leave them out: ${entry.gone.join('; ')}`);
   return { system, text: lines.join('\n'), refs: listing.refs };
 }
 
@@ -176,7 +177,7 @@ export function sortRequest(entry, { rows, notes = [], today, now = new Date(), 
  */
 export function readSorted(data, { refs, today }) {
   const raw = data && Array.isArray(data.items) ? data.items : [];
-  const items = raw.slice(0, 12).map((it) => {
+  const items = raw.map((it) => {
     const title = clip(oneLine(it.title), TITLE_MOST);
     if (!title) return null;
     const type = ['task', 'thought', 'change'].includes(it.type) ? it.type : 'task';
@@ -190,7 +191,7 @@ export function readSorted(data, { refs, today }) {
     const impact = it.impact === 'high' ? 'high' : 'low';
     const steps = thought || type === 'change' || !Array.isArray(it.steps)
       ? []
-      : it.steps.slice(0, 10).map((s) => ({
+      : it.steps.map((s) => ({
         title: clip(oneLine(s.title), TITLE_MOST),
         minutes: validMinutes(s.minutes) ? s.minutes : 0,
         deep: s.deep === true,
@@ -258,15 +259,22 @@ const look = (row) => (row ? { area: row.area, thought: row.thought, priority: r
  * @param {object} o.store from createStore()
  * @param {() => object} o.view the list as it is now: { rows, notes, today, settings, zone }
  * @param {() => string} o.side the side to use until Claude has read it
+ * @param {LockManager} [o.locks] the browser's locks, to tell which other windows of the app are still open
  */
-export function createSorter({ assistant, store, view, side, storage = globalThis.localStorage, onChange = () => {}, retryDelays = [15000, 60000, 300000] }) {
+export function createSorter({ assistant, store, view, side, storage = globalThis.localStorage, onChange = () => {}, retryDelays = [3000, 15000, 60000, 300000], locks = globalThis.navigator && globalThis.navigator.locks }) {
+  // The app can be open in two windows that share one storage. Each window sorts only what was put down
+  // in it, so nothing is filed twice. What a closed window left behind goes to the next one that opens.
+  const me = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   let entries = [];
-  try {
-    entries = JSON.parse(storage.getItem(KEY) || '[]');
-    if (!Array.isArray(entries)) entries = [];
-  } catch {
-    entries = [];
-  }
+  const stored = () => {
+    try {
+      const list = JSON.parse(storage.getItem(KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  };
+  let going = false; // true once the app has asked for sorting to start
   let working = null; // the id of the thought being sorted right now
   let trouble = null; // why sorting is on hold, or null
   let retry = null;
@@ -274,9 +282,12 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
 
   const taskNow = (id) => (id ? store.item(id) || store.item(store.resolve(id)) : null);
 
+  // A change to the list that Claude heard in the words and the person has not looked at yet.
+  const isOpenChange = (entry, line) => entry.state === 'filed' && line.type === 'change' && !line.done && Boolean((entry.undo && entry.undo.before) || taskNow(entry.taskId));
+
   function save() {
     const oldest = Date.now() - KEEP_DAYS * 86400000;
-    const open = (e) => e.state === 'new' || e.state === 'asking';
+    const open = (e) => e.state === 'new' || e.state === 'asking' || (e.lines || []).some((l) => isOpenChange(e, l));
     entries = entries.filter((e) => open(e) || e.at > oldest);
     while (entries.length > KEEP_MOST) {
       const i = entries.findIndex((e) => !open(e));
@@ -284,7 +295,8 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       entries.splice(i, 1);
     }
     try {
-      storage.setItem(KEY, JSON.stringify(entries));
+      const mine = new Set(entries.map((e) => e.id));
+      storage.setItem(KEY, JSON.stringify([...stored().filter((e) => e.owner !== me && !mine.has(e.id)), ...entries]));
     } catch {
       /* storage is full: the thoughts themselves are already in the task list */
     }
@@ -295,8 +307,34 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   };
   const find = (id) => entries.find((e) => e.id === id) || null;
 
+  // Only what was there when this window opened: a thought put down elsewhere since then hangs on a task
+  // this window may not have heard of yet.
+  const found = new Set(stored().map((e) => e.id));
+  function adopt(owner) {
+    const theirs = stored().filter((e) => (e.owner || '') === owner && owner !== me && found.has(e.id));
+    if (!theirs.length) return;
+    theirs.forEach((e) => { e.owner = me; });
+    entries = [...theirs, ...entries].sort((a, b) => a.at - b.at);
+    save();
+  }
+  const owners = [...new Set(stored().map((e) => e.owner || ''))];
+  if (locks) {
+    // Held for as long as this window is open.
+    locks.request(`${KEY}.${me}`, () => new Promise(() => {})).catch(() => {});
+    for (const owner of owners) {
+      // Granted at once when that window is gone, or a moment later when it is this one being reloaded.
+      const wait = new AbortController();
+      setTimeout(() => wait.abort(), 5000);
+      locks.request(`${KEY}.${owner}`, { signal: wait.signal }, () => {
+        adopt(owner);
+        onChange();
+        if (going) run();
+      }).catch(() => { /* still open in another window, which sorts its own */ });
+    }
+  } else owners.forEach(adopt);
+
   // The task as it was saved, to tell whether the person has changed it by hand in the meantime.
-  const mark = (item) => JSON.stringify([item.content, item.due ? item.due.date : null, [...(item.labels || [])].sort(), item.priority || 1]);
+  const mark = (item) => JSON.stringify([oneLine(item.content), String(item.description || '').trim(), item.due ? item.due.date : null, [...(item.labels || [])].sort(), item.priority || 1]);
 
   /** Save a thought now and sort it as soon as possible. */
   function capture(said, { via = 'typed', marked = null } = {}) {
@@ -312,7 +350,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       labels: [parsed.area],
       day: parsed.day,
     });
-    const entry = { id: taskId, taskId, said: words, via, side: marked, at: Date.now(), state: 'new', mark: mark(store.item(taskId)) };
+    const entry = { id: taskId, owner: me, taskId, said: words, via, side: marked, at: Date.now(), state: 'new', mark: mark(store.item(taskId)) };
     entries.push(entry);
     changed();
     run();
@@ -420,6 +458,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   function unfile(entry) {
     const u = entry.undo;
     if (!u) return;
+    const rest = entry.lines.some((l) => (l.type === 'task' || l.type === 'thought') && l.id !== entry.taskId && taskNow(l.id));
     for (const id of [...u.added].reverse()) {
       const item = taskNow(id);
       if (item) drop(item, `Undo adding "${item.content}"`);
@@ -432,6 +471,12 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     if (u.dropped) store.restore(u.dropped);
     const raw = taskNow(entry.taskId);
     if (raw && u.before) store.update(raw.id, u.before, `Undo sorting "${u.before.content}"`);
+    else if (!raw && u.before && rest) {
+      // The task that held the words was finished or dropped, and the rest of them has just been taken
+      // back. Without this nothing of it would be left on the list.
+      const b = u.before;
+      entry.taskId = store.add({ content: b.content, description: b.description, labels: b.labels, day: b.due ? b.due.date.slice(0, 10) : view().today });
+    }
     entry.undo = null;
     entry.lines = [];
   }
@@ -444,7 +489,17 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     changed();
   }
 
-  function hold(err) {
+  function hold(err, entry) {
+    // One thought that never gets an answer must not be asked about forever, or hold up the ones behind it.
+    if (['timeout', 'unknown'].includes(err.code)) {
+      entry.tries = (entry.tries || 0) + 1;
+      if (entry.tries >= 2) {
+        entry.state = 'kept';
+        entry.problem = 'Claude could not get through this one.';
+        trouble = null;
+        return;
+      }
+    }
     trouble = { code: err.code, message: err.message };
     clearTimeout(retry);
     // A passing problem is tried again by itself. A key or billing problem waits for the person.
@@ -456,6 +511,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
 
   /** Sort what is waiting, one thought at a time, so each one is judged with the last already in place. */
   async function run() {
+    going = true;
     if (working || !store.signedIn || !assistant.hasKey) return;
     const entry = entries.find((e) => e.state === 'new');
     if (!entry) return;
@@ -468,6 +524,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       run();
       return;
     }
+    const asSent = mark(item);
     working = entry.id;
     onChange();
     const now = view();
@@ -476,13 +533,16 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       const data = await assistant.answer({ system, text: words, schema: SORT_SCHEMA, effort: 'medium' });
       trouble = null;
       tries = 0;
-      if (entry.state === 'new' && entries.includes(entry) && taskNow(entry.taskId)) {
+      const still = entry.state === 'new' && entries.includes(entry) ? taskNow(entry.taskId) : null;
+      if (still) {
         const sorted = readSorted(data, { refs, today: view().today });
         if (entry.answer && sorted.lesson) {
           store.learn(sorted.lesson);
           entry.lesson = sorted.lesson;
         }
-        if (sorted.question && !entry.answer && !entry.decide) {
+        // Moved, renamed or marked by hand while Claude was reading: theirs stands.
+        if (mark(still) !== asSent) entry.state = 'kept';
+        else if (sorted.question && !entry.answer) {
           entry.state = 'asking';
           entry.question = sorted.question;
           entry.best = sorted.items;
@@ -493,8 +553,8 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       // An answer Claude could not give is not tried forever: the thought stays as it was saved.
       if (['shape', 'refused', 'cutoff', 'request'].includes(err.code)) {
         entry.state = 'kept';
-        entry.problem = err.message;
-      } else hold(err);
+        entry.problem = err.code === 'cutoff' ? 'That was too much to sort in one go.' : err.message;
+      } else hold(err, entry);
     }
     working = null;
     changed();
@@ -518,7 +578,14 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   function decide(id) {
     const entry = find(id);
     if (!entry || entry.state !== 'asking') return;
-    if (entry.best && entry.best.length && taskNow(entry.taskId)) file(entry, entry.best);
+    const { today } = view();
+    // The question may have waited for days. Nothing is filed on a day that has passed.
+    const best = (entry.best || []).map((it) => {
+      const steps = it.steps.map((s) => ({ ...s, day: s.day && s.day < today ? null : s.day }));
+      if (it.type === 'thought' && it.day <= today) return { ...it, steps, day: addDays(today, 7) };
+      return it.day < today ? { ...it, steps, day: today, time: null } : { ...it, steps };
+    });
+    if (best.length && taskNow(entry.taskId)) file(entry, best);
     else entry.state = 'kept';
     changed();
   }
@@ -530,6 +597,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     if (!entry || entry.state !== 'filed' || !said) return;
     const { today } = view();
     entry.was = entry.lines.map((l) => `${l.title} (${l.first ? placeText(l.first, today) : l.type})`).join('; ');
+    entry.gone = [...(entry.gone || []), ...entry.lines.filter((l) => (l.type === 'task' || l.type === 'thought') && !taskNow(l.id)).map((l) => l.title)];
     unfile(entry);
     delete entry.asked;
     entry.answer = said;
@@ -598,16 +666,38 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       store.learn(`“${clip(oneLine(entry.lines.length === 1 ? entry.said : line.title), 140)}” is ${sideName(now)}, not ${sideName(was)}.`);
       save();
     },
-    /** A change the person was shown is on its way to Tell Claude, so the saved copy of the words can go. */
-    handOver(id) {
+    /** Changes to the list that are waiting for the person to look at them. */
+    get changes() {
+      return entries.flatMap((entry) => (entry.lines || []).map((line, index) => ({ entry, line, index })).filter((c) => isOpenChange(entry, c.line)));
+    },
+    /**
+     * One such change was approved, or waved away. Once the last one is dealt with, the saved copy of the
+     * words can go too. Returns a function that takes this back.
+     */
+    settle(id, index) {
       const entry = find(id);
-      if (!entry) return;
-      const raw = this.leftover(id);
+      const line = entry && (entry.lines || [])[index];
+      if (!line || !isOpenChange(entry, line)) return null;
+      line.done = true;
+      const raw = entry.lines.some((l) => isOpenChange(entry, l)) ? null : this.leftover(id);
       const snap = raw && store.snapshot(raw.id);
       if (raw) drop(raw, `Turned into a change: "${raw.content}"`);
-      entry.state = 'kept';
       changed();
-      return snap ? () => store.restore(snap) : null;
+      return () => {
+        if (snap) store.restore(snap);
+        line.done = false;
+        changed();
+      };
+    },
+    /** Try once more with a thought that Claude could not sort. */
+    again(id) {
+      const entry = find(id);
+      if (!entry || !entry.problem) return;
+      delete entry.problem;
+      delete entry.tries;
+      entry.state = 'new';
+      changed();
+      run();
     },
     /** The words themselves, still standing on the list as a task because no task came out of them. */
     leftover(id) {
@@ -643,7 +733,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       return entries.filter((e) => e.state === 'new');
     },
     get questions() {
-      return entries.filter((e) => e.state === 'asking');
+      return entries.filter((e) => e.state === 'asking' && taskNow(e.taskId));
     },
     get working() {
       return working;

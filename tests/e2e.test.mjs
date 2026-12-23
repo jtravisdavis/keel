@@ -2052,6 +2052,79 @@ test('a thought that is really a change to the list goes to Tell Claude, where n
   await ctx.close();
 });
 
+test('a change said on a list screen is waiting on Home, one button for each', async () => {
+  const api = fakeTodoist();
+  const survey = api.add('Fill in the survey', { day: day(0), labels: ['work'] });
+  api.add('See the dentist', { day: day(0), labels: ['personal'] });
+  const claude = fakeClaude();
+  claude.answer = (body, n) => (n === 1
+    ? sorted([{ type: 'change', title: 'Mark the survey as done' }, { type: 'change', title: 'Move the dentist to Friday' }])
+    : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey() });
+  await page.fill('#capture', 'finished the survey, dentist to friday');
+  await page.press('#capture', 'Enter');
+  await page.waitForFunction(() => /Open Home to see it/.test(document.querySelector('#toast').innerText));
+  await page.click('.tab[data-view="home"]');
+  assert.equal(await page.locator('[data-act="sort-change"]').count(), 2);
+  await page.click('[data-act="sort-change"] >> nth=0');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(survey.checked, true);
+  assert.equal(await page.locator('[data-act="sort-change"]').count(), 1, 'the second one still waits');
+  assert.match(await page.locator('#home-after').innerText(), /Move the dentist to Friday/);
+  await page.click('[data-act="sort-ignore"]');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['See the dentist']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('typing takes over from talking, and half-typed words survive a visit to Home', async () => {
+  const api = fakeTodoist();
+  const speech = `
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() { window.__rec = this; setTimeout(() => this.onresult({ results: [[{ transcript: 'call lamb' }]] }), 30); }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
+  await page.click('#dump-talk');
+  await page.waitForFunction(() => document.querySelector('#dump').value === 'call lamb');
+  await page.fill('#dump', 'call Lan about the invoice');
+  await page.evaluate(() => window.__rec.onresult({ results: [[{ transcript: 'call lamb tonight' }]] }));
+  assert.equal(await page.inputValue('#dump'), 'call Lan about the invoice');
+  assert.equal(await page.locator('#dump-talk').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('.home-row .primary').isVisible(), true);
+
+  await page.click('.home-list');
+  await page.fill('#capture', 'half a thought');
+  await page.click('.tab[data-view="home"]');
+  await page.click('.home-list');
+  assert.equal(await page.inputValue('#capture'), 'half a thought');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a second window open on the same device does not file a thought again', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.delay = 900;
+  claude.answer = () => sorted([{ title: 'Buy soap' }, { title: 'Call Dan' }]);
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'soap, dan');
+  await page.press('#dump', 'Enter');
+  const second = await ctx.newPage();
+  await second.goto(base);
+  await second.waitForSelector('#dump');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await second.waitForTimeout(1200);
+  assert.equal(asks(claude).length, 1);
+  assert.deepEqual(api.open().map((t) => t.content), ['Buy soap', 'Call Dan']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('a thought comes back on its day, one at a time, to become a task, wait longer or go', async () => {
   const api = fakeTodoist();
   const a = api.add('Write a book', { day: day(0), labels: ['personal', 'thought'] });

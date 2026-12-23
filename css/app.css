@@ -723,7 +723,10 @@ section > p { max-width: 34rem; }
 .home-talk.is-on { background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); }
 /* Save appears once there is something to save, and takes over as the main button. */
 .home-row > .primary { display: none; flex: 1; }
-.has-words .home-row > .primary { display: block; }
+.has-words .home-talk:not(.is-on) + .primary, .has-words .home-row > .primary:only-child { display: block; }
+/* While it listens there is one thing to tap: done. */
+.home-row > .home-talk.is-on { flex: 1; }
+.home-talk.is-on + .primary { display: none; }
 .has-words .home-talk:not(.is-on) { flex: none; background: var(--wash); color: var(--accent); }
 
 .home-after { margin-top: 1.75rem; }
