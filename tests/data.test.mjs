@@ -6,6 +6,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStore } from '../js/data.js';
 
+// Node has the Event class but no window to send events to. The store listens for the page being put
+// away and brought back, so give it a stand-in where there is none.
+if (typeof globalThis.dispatchEvent !== 'function') {
+  const page = new EventTarget();
+  for (const name of ['addEventListener', 'removeEventListener', 'dispatchEvent']) globalThis[name] = page[name].bind(page);
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TODAY = '2026-12-22';
 const TOMORROW = '2026-12-23';

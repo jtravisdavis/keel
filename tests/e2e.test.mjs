@@ -31,7 +31,9 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, r));
   base = `http://localhost:${server.address().port}/`;
-  browser = await chromium.launch();
+  // The browser can reach this computer and nothing else. A request that slips past the stand-ins below
+  // (one sent with keepalive while a page reloads can) must fail here, never arrive at a real Todoist.
+  browser = await chromium.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'] });
 });
 
 after(async () => {
@@ -208,6 +210,18 @@ const settle = async (page) => {
   }
 };
 const pill = (page) => page.locator('.pill').innerText();
+
+test('the test browser cannot reach a real service', async () => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.goto(base);
+  for (const host of ['api.todoist.com', 'api.github.com', 'api.anthropic.com']) {
+    const failed = page.waitForEvent('requestfailed');
+    await page.evaluate((h) => fetch(`https://${h}/`).catch(() => null), host);
+    assert.match((await failed).failure().errorText, /ERR_(NAME_NOT_RESOLVED|PROXY_CONNECTION_FAILED)/, host);
+  }
+  await ctx.close();
+});
 
 test('connects with the token and accounts for every open task', async () => {
   const api = fakeTodoist();
@@ -627,6 +641,7 @@ test('a Claude session task copies the phrase and opens the thread', async () =>
   api.add('Weekly review: open Planning and say "weekly review"', { day: day(0), labels: ['work'], description: 'https://claude.ai/code/project/abc' });
   const { ctx, page } = await open(api);
   await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await ctx.route('https://claude.ai/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'Claude' }));
   const [popup] = await Promise.all([ctx.waitForEvent('page'), page.click('[data-act="claude"]')]);
   assert.match(popup.url(), /claude\.ai\/code\/project\/abc/);
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'weekly review');
