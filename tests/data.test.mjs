@@ -44,10 +44,11 @@ function fakeTodoist() {
   let n = 0;
   let version = 0;
   const items = [];
+  const notes = [];
   const seenUuids = new Set();
   const tempMap = {};
   const holds = [];
-  const api = { items, requests: [], token: 'good-key', userId: 'u1', offline: false, loseNextReply: false, refuse: null, failSync: 0, forbid: null };
+  const api = { items, notes, requests: [], token: 'good-key', userId: 'u1', offline: false, loseNextReply: false, refuse: null, failSync: 0, forbid: null };
   const stamp = (t) => {
     version += 1;
     t._v = version;
@@ -131,7 +132,18 @@ function fakeTodoist() {
             seenUuids.add(cmd.uuid);
             if (cmd.type === 'item_add') {
               const t = api.add(cmd.args.content, { labels: cmd.args.labels, day: cmd.args.due ? cmd.args.due.date : undefined });
+              const { priority = 1, parent_id = null, child_order = 0 } = cmd.args;
+              Object.assign(t, { priority, parent_id, child_order });
               tempMap[cmd.temp_id] = t.id;
+            } else if (cmd.type === 'note_add') {
+              version += 1;
+              const note = { id: `note${notes.length + 1}`, item_id: cmd.args.item_id, content: cmd.args.content, posted_at: '2026-12-22T03:00:00Z', is_deleted: false, _v: version };
+              notes.push(note);
+              tempMap[cmd.temp_id] = note.id;
+            } else if (cmd.type === 'note_delete') {
+              version += 1;
+              const note = notes.find((x) => x.id === cmd.args.id);
+              if (note) Object.assign(note, { is_deleted: true, _v: version });
             } else if (cmd.type === 'item_update') {
               const t = items.find((x) => x.id === cmd.args.id);
               if (t) {
@@ -149,7 +161,7 @@ function fakeTodoist() {
       const full = body.sync_token === '*';
       const since = full ? 0 : Number(body.sync_token);
       const changed = !wantsItems(body) ? [] : full ? api.open() : items.filter((t) => t._v > since);
-      const out = { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [] };
+      const out = { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: notes.filter((x) => (full ? !x.is_deleted : x._v > since)).map(clean) };
       if (full && (body.resource_types || []).includes('user')) out.user = { id: api.userId };
       return reply(200, out);
     }
@@ -1575,4 +1587,55 @@ test('putting the app away sends what is waiting at once, without the short paus
   await done();
   assert.equal(api.sends().length, 1, 'and not sent a second time when the pause would have ended');
   assert.equal(store.sendNow(), null, 'with nothing waiting there is nothing to do');
+});
+
+test('a bundle typed with no connection arrives with its priority, and its steps in order under it', async (t) => {
+  const api = fakeTodoist();
+  const { store, done } = await device(t, api);
+  api.offline = true;
+  const parent = store.add({ content: 'Plan the retreat', labels: ['work'], day: TODAY, priority: 3 });
+  ['Pick a date', 'Book the room'].forEach((content, i) => store.add({ content, labels: ['work'], parentId: parent, order: i + 1 }));
+  assert.deepEqual(store.items.filter((i) => i.parent_id === parent).map((i) => i.content), ['Pick a date', 'Book the room'], 'under it on the screen at once');
+  await sleep(200);
+  api.offline = false;
+  await done();
+  const [p, ...steps] = api.items;
+  assert.equal(p.priority, 3);
+  assert.deepEqual(steps.map((s) => [s.content, s.parent_id, s.child_order]), [['Pick a date', p.id, 1], ['Book the room', p.id, 2]]);
+  assert.deepEqual(store.items.filter((i) => i.parent_id === p.id).length, 2, 'and still under it once the real ids are known');
+});
+
+test('what the app learns is kept as comments on one task that never shows as a task', async (t) => {
+  const api = fakeTodoist();
+  api.add('Call the bank', { day: TODAY });
+  const { store, done } = await device(t, api);
+  store.learn('Kim means the plumber.');
+  store.learn('Fridays are for rest.');
+  await done();
+  const memory = api.items.filter((i) => i.labels.includes('lam-gi-memory'));
+  assert.equal(memory.length, 1, 'one task holds them all');
+  assert.deepEqual(api.notes.map((n) => [n.item_id, n.content]), [[memory[0].id, 'Learned: Kim means the plumber.'], [memory[0].id, 'Learned: Fridays are for rest.']]);
+  assert.deepEqual(store.items.map((i) => i.content), ['Call the bank']);
+  await store.refresh({ full: true });
+  assert.deepEqual(store.items.map((i) => i.content), ['Call the bank'], 'not after a full count either');
+
+  // A second device sees the same lessons, and one it forgets is gone everywhere.
+  const other = await device(t, api);
+  const lesson = other.store.notes.find((n) => /Kim/.test(n.content));
+  assert.ok(lesson);
+  other.store.unnote(lesson.id);
+  await other.done();
+  assert.deepEqual(other.store.notes.map((n) => n.content), ['Learned: Fridays are for rest.']);
+  assert.equal(api.notes[0].is_deleted, true);
+});
+
+test('a lesson taught and forgotten before it was sent leaves nothing behind', async (t) => {
+  const api = fakeTodoist();
+  const { store, done } = await device(t, api);
+  const note = store.learn('Something wrong.');
+  store.unnote(note);
+  assert.equal(store.notes.length, 0);
+  await done();
+  assert.equal(store.notes.length, 0);
+  assert.ok(api.notes.every((n) => n.is_deleted));
 });

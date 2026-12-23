@@ -77,6 +77,10 @@ function fixtures() {
   task('Nadia', { added: -1 });
   task('Idea: short video update', { added: -8 });
 
+  // thoughts kept for later, each with a day to look at it again
+  task('What if the team day had a quiet hour', { day: 0, labels: ['work', 'thought'], added: -16 });
+  task('Learn to bake sourdough', { day: 18, labels: ['personal', 'thought'], added: -3 });
+
   return { items, notes };
 }
 
@@ -103,10 +107,11 @@ export function createDemoBackend() {
               description: cmd.args.description || '',
               labels: cmd.args.labels || [],
               due: cmd.args.due ? { string: '', is_recurring: false, lang: 'en', ...cmd.args.due } : null,
-              deadline: null,
-              duration: null,
-              priority: 1,
-              parent_id: null,
+              deadline: cmd.args.deadline || null,
+              duration: cmd.args.duration || null,
+              priority: cmd.args.priority || 1,
+              parent_id: cmd.args.parent_id || null,
+              child_order: cmd.args.child_order || 0,
               checked: false,
               is_deleted: false,
               added_at: new Date().toISOString(),
@@ -117,6 +122,12 @@ export function createDemoBackend() {
           } else if (cmd.type === 'item_update') {
             const t = find(cmd.args.id);
             if (t) Object.assign(t, cmd.args, { updated_at: new Date().toISOString() });
+          } else if (cmd.type === 'note_add') {
+            const note = { id: id(), item_id: cmd.args.item_id, content: cmd.args.content, posted_at: new Date().toISOString(), is_deleted: false };
+            state.notes.push(note);
+            out.temp_id_mapping[cmd.temp_id] = note.id;
+          } else if (cmd.type === 'note_delete') {
+            state.notes = state.notes.filter((note) => note.id !== cmd.args.id);
           }
           out.sync_status[cmd.uuid] = 'ok';
         }

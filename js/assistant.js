@@ -114,7 +114,7 @@ const pad = (n) => String(n).padStart(2, '0');
  * The open tasks as text for Claude, with a short ref for each so long ids are never copied.
  * @param {Map<string, object>} rows the rows from derive()
  */
-export function describeTasks(rows, { today, now = new Date(), settings = null, zone = '' } = {}) {
+export function describeTasks(rows, { today, now = new Date(), settings = null, zone = '', ranks = false } = {}) {
   const list = [...rows.values()].sort(
     (a, b) => (a.effectiveDay || '9999').localeCompare(b.effectiveDay || '9999') || a.content.localeCompare(b.content) || a.id.localeCompare(b.id),
   );
@@ -134,6 +134,9 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
     if (row.minutes) bits.push(`${row.minutes} min`);
     if (row.deadline) bits.push(`deadline ${row.deadline}`);
     if (row.priority === 4) bits.push('top');
+    else if (ranks && row.priority === 3) bits.push('high impact');
+    else if (ranks && row.priority === 2) bits.push('urgent, low impact');
+    if (ranks && row.thought) bits.push('a thought kept for later');
     if (row.parentId && ids.has(row.parentId)) bits.push(`inside ${ids.get(row.parentId)}`);
     if (row.description) bits.push(`note: ${oneLine(row.description)}`);
     return bits.join(' | ');
@@ -375,6 +378,7 @@ function explain(err, Anthropic) {
  */
 export function createAssistant({ loadSdk, storage = globalThis.localStorage, fetch: fetchFn = null, maxRetries = 2 } = {}) {
   const getKey = () => (storage.getItem(KEY) || '').trim();
+  let plain = false; // true once the API has refused the fallback option on this key
 
   async function clientFor(key) {
     const Anthropic = await loadSdk();
@@ -382,6 +386,65 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
     // which is the case the SDK's browser switch exists for.
     const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true, maxRetries, timeout: 60000, ...(fetchFn ? { fetch: fetchFn } : {}) });
     return { Anthropic, client };
+  }
+
+  async function connect() {
+    const key = getKey();
+    if (!key) throw new AssistantError('nokey', 'This device has no Claude API key yet.');
+    try {
+      return await clientFor(key);
+    } catch {
+      throw new AssistantError('offline', 'The app could not load its Claude files. Check the connection and try again.');
+    }
+  }
+
+  async function create(sdk, base, signal) {
+    const options = signal ? { signal } : undefined;
+    if (plain) return sdk.client.messages.create(base, options);
+    try {
+      return await sdk.client.beta.messages.create({ ...base, betas: [FALLBACK_BETA], fallbacks: 'default' }, options);
+    } catch (err) {
+      // A key that may not use the fallback option still works without it.
+      if (!(err instanceof sdk.Anthropic.BadRequestError)) throw err;
+      const res = await sdk.client.messages.create(base, options);
+      plain = true;
+      return res;
+    }
+  }
+
+  /** Send one request and return a reply that ended the way it should. Anything else is an AssistantError. */
+  async function request(sdk, base, signal) {
+    let res;
+    try {
+      res = await create(sdk, base, signal);
+      // The reply did not fit the agreed shape. Nothing in it may be used; asking again usually works.
+      if (res.stop_reason === 'schema_enforcement_failed') res = await create(sdk, base, signal);
+    } catch (err) {
+      throw explain(err, sdk.Anthropic);
+    }
+    if (res.stop_reason === 'schema_enforcement_failed') throw new AssistantError('shape', 'Claude could not put that into task changes. Try saying it another way.');
+    if (res.stop_reason === 'refusal') throw new AssistantError('refused', 'Claude declined that request. Try saying it another way.');
+    if (res.stop_reason === 'max_tokens') throw new AssistantError('cutoff', 'That was too much for one request. Ask for fewer changes at a time.');
+    if (res.stop_reason !== 'tool_use' && res.stop_reason !== 'end_turn') throw new AssistantError('unknown', `Claude stopped early (${res.stop_reason}). Try again.`);
+    return res;
+  }
+
+  /** One question with one answer in a fixed shape, used to sort a thought (see triage.js). */
+  async function answer({ system, text: words, schema, effort = 'medium', signal }) {
+    const sdk = await connect();
+    const res = await request(sdk, {
+      model: MODEL,
+      max_tokens: 16000,
+      output_config: { effort, format: { type: 'json_schema', schema } },
+      system,
+      messages: [{ role: 'user', content: words }],
+    }, signal);
+    const last = res.content.filter((b) => b.type === 'text').pop();
+    try {
+      return JSON.parse(last.text);
+    } catch {
+      throw new AssistantError('shape', 'Claude gave an answer the app could not read.');
+    }
   }
 
   /** Check a pasted key with a free call, then keep it on this device. */
@@ -425,22 +488,6 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
     ];
     let messages = [];
     let open = []; // tool calls Claude made that have no result yet
-    let plain = false; // true once the API has refused the fallback option on this key
-
-    async function ask(sdk, next, signal) {
-      const base = { model: MODEL, max_tokens: 16000, output_config: { effort: 'low' }, system, tools: TOOLS, messages: next };
-      const options = signal ? { signal } : undefined;
-      if (plain) return sdk.client.messages.create(base, options);
-      try {
-        return await sdk.client.beta.messages.create({ ...base, betas: [FALLBACK_BETA], fallbacks: 'default' }, options);
-      } catch (err) {
-        // A key that may not use the fallback option still works without it.
-        if (!(err instanceof sdk.Anthropic.BadRequestError)) throw err;
-        const res = await sdk.client.messages.create(base, options);
-        plain = true;
-        return res;
-      }
-    }
 
     /**
      * Send what the person said. Any change Claude proposed that was not settled counts as not applied.
@@ -449,14 +496,7 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
     async function send(words, { signal } = {}) {
       const said = String(words || '').trim();
       if (!said) throw new AssistantError('empty', 'Say or type what to change.');
-      const key = getKey();
-      if (!key) throw new AssistantError('nokey', 'This device has no Claude API key yet.');
-      let sdk;
-      try {
-        sdk = await clientFor(key);
-      } catch {
-        throw new AssistantError('offline', 'The app could not load its Claude files. Check the connection and try again.');
-      }
+      const sdk = await connect();
       const results = open.map((o) => ({
         type: 'tool_result',
         tool_use_id: o.toolUseId,
@@ -465,18 +505,7 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
       }));
       const next = [...messages, { role: 'user', content: [...results, { type: 'text', text: said }] }];
 
-      let res;
-      try {
-        res = await ask(sdk, next, signal);
-        // The reply did not fit the tool's shape. Nothing in it may be used; asking again usually works.
-        if (res.stop_reason === 'schema_enforcement_failed') res = await ask(sdk, next, signal);
-      } catch (err) {
-        throw explain(err, sdk.Anthropic);
-      }
-      if (res.stop_reason === 'schema_enforcement_failed') throw new AssistantError('shape', 'Claude could not put that into task changes. Try saying it another way.');
-      if (res.stop_reason === 'refusal') throw new AssistantError('refused', 'Claude declined that request. Try saying it another way.');
-      if (res.stop_reason === 'max_tokens') throw new AssistantError('cutoff', 'That was too much for one request. Ask for fewer changes at a time.');
-      if (res.stop_reason !== 'tool_use' && res.stop_reason !== 'end_turn') throw new AssistantError('unknown', `Claude stopped early (${res.stop_reason}). Try again.`);
+      const res = await request(sdk, { model: MODEL, max_tokens: 16000, output_config: { effort: 'low' }, system, tools: TOOLS, messages: next }, signal);
 
       const say = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
       // Tool calls count only when Claude stopped in order to make them.
@@ -495,6 +524,7 @@ export function createAssistant({ loadSdk, storage = globalThis.localStorage, fe
 
   return {
     start,
+    answer,
     saveKey,
     get hasKey() {
       return Boolean(getKey());

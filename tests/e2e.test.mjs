@@ -60,7 +60,8 @@ function fakeTodoist() {
   let version = 0;
   const items = [];
   const seenUuids = new Set();
-  const api = { items, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token', userId: 'u1', slowPull: 0, failSync: false };
+  const notes = [];
+  const api = { items, notes, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token', userId: 'u1', slowPull: 0, failSync: false };
   const stamp = (t) => {
     version += 1;
     t._v = version;
@@ -115,8 +116,9 @@ function fakeTodoist() {
           if (!seenUuids.has(cmd.uuid)) {
             seenUuids.add(cmd.uuid);
             if (cmd.type === 'item_add') {
-              const t = api.add(cmd.args.content, { labels: cmd.args.labels, day: cmd.args.due ? cmd.args.due.date : undefined });
-              t.added_at = new Date().toISOString();
+              const a = cmd.args;
+              const t = api.add(a.content, { labels: a.labels, day: a.due ? a.due.date : undefined, description: a.description, priority: a.priority, parent: a.parent_id });
+              Object.assign(t, { added_at: new Date().toISOString(), duration: a.duration || null, deadline: a.deadline || null, child_order: a.child_order || 0 });
               api.tempMap = { ...(api.tempMap || {}), [cmd.temp_id]: t.id };
             } else if (cmd.type === 'item_update') {
               const t = items.find((x) => x.id === cmd.args.id);
@@ -125,6 +127,18 @@ function fakeTodoist() {
                 if (changes.due) changes.due = { string: '', is_recurring: false, lang: 'en', ...changes.due };
                 Object.assign(t, changes);
                 stamp(t);
+              }
+            } else if (cmd.type === 'note_add') {
+              const note = { id: `note${notes.length + 1}`, item_id: cmd.args.item_id, content: cmd.args.content, posted_at: new Date(Date.now() + notes.length).toISOString(), is_deleted: false };
+              notes.push(note);
+              version += 1;
+              note._v = version;
+              api.tempMap = { ...(api.tempMap || {}), [cmd.temp_id]: note.id };
+            } else if (cmd.type === 'note_delete') {
+              const note = notes.find((x) => x.id === cmd.args.id);
+              if (note) {
+                version += 1;
+                Object.assign(note, { is_deleted: true, _v: version });
               }
             }
           }
@@ -139,7 +153,7 @@ function fakeTodoist() {
       const full = body.sync_token === '*';
       const since = full ? 0 : Number(body.sync_token);
       const changed = full ? api.open() : items.filter((t) => t._v > since && !api.hideFromQuick.has(t.id));
-      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [], ...(full ? { user: { id: api.userId } } : {}) });
+      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: notes.filter((x) => (full ? !x.is_deleted : x._v > since)).map(clean), ...(full ? { user: { id: api.userId } } : {}) });
     }
     const m = url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/(close|reopen)$/);
     if (m) {
@@ -164,7 +178,7 @@ function fakeTodoist() {
 
 const traffic = new WeakMap();
 
-async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390 } = {}) {
+async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390, view = 'now' } = {}) {
   const ctx = await browser.newContext({ viewport: { width, height: 844 } });
   await ctx.route('https://api.todoist.com/**', api.handle);
   if (gh) await ctx.route('https://api.github.com/**', gh.handle);
@@ -189,12 +203,16 @@ async function open(api, { signIn = true, gh = null, claude = null, init = null,
   });
   page.on('requestfinished', ended);
   page.on('requestfailed', ended);
-  await page.goto(base);
+  // The app opens on Home. Tests about the lists go straight to theirs, as a bookmark would.
+  await page.goto(view === 'home' ? base : `${base}#${view}`);
   if (signIn) {
     await page.fill('#token', api.token);
     await page.click('#signin-form button[type="submit"]');
-    await page.waitForSelector('.tabs');
-    await page.click('[data-mode="all"]');
+    if (view === 'home') await page.waitForSelector('#dump');
+    else {
+      await page.waitForSelector('.tabs');
+      await page.click('[data-mode="all"]');
+    }
   }
   return { ctx, page, errors };
 }
@@ -657,7 +675,7 @@ test('the sample tasks run without any network and all have a place', async () =
     route.abort();
   });
   const page = await ctx.newPage();
-  await page.goto(base);
+  await page.goto(`${base}#now`);
   await page.click('[data-act="demo"]');
   await page.waitForSelector('.tabs');
   assert.match(await pill(page), /All \d+ in place/);
@@ -771,7 +789,7 @@ test('a settings change made offline uploads when the connection returns', async
   api.offline = false;
   gh.offline = false;
   await ctx.setOffline(false);
-  await page.goto(base);
+  await page.goto(`${base}#now`);
   await page.waitForSelector('.tabs');
   await settle(page);
   assert.equal(gh.settings().workStart, '06:40');
@@ -1557,6 +1575,7 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
   await page.keyboard.press('Escape');
 
   // The key can be removed from the device in Settings.
+  await page.click('.home-list');
   await page.click('.tab[data-view="ledger"]');
   assert.match(await page.locator('#claude-box').innerText(), /On for this device/);
   page.once('dialog', (d) => d.accept());
@@ -1754,3 +1773,339 @@ test('the held welcome back is shown when a try the app makes by itself is the f
   assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
   await ctx.close();
 });
+
+// ---------- Home: put it down, and it gets sorted ----------
+
+const ITEM = { type: 'task', title: '', side: 'work', shape: 'step', steps: [], urgency: 'low', impact: 'low', day: null, time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', outranks: null, already: null };
+const sorted = (items, more = {}) => ({ text: JSON.stringify({ items: [].concat(items).map((i) => ({ ...ITEM, day: day(1), ...i })), question: null, lesson: null, ...more }) });
+const asks = (claude) => claude.requests.filter((r) => r.path === '/v1/messages');
+
+test('Home is one box and one button, and what is typed is filed with its side, place, day and steps', async () => {
+  const api = fakeTodoist();
+  api.add('Send the budget', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = () => sorted([
+    { title: 'Plan the team retreat', shape: 'bundle', impact: 'high', why: 'Rooms go early.', steps: ['Call two venues', 'Set the budget'].map((title) => ({ title, minutes: 15, deep: false, day: null })) },
+    { type: 'thought', title: 'Learn to bake', side: 'personal', day: day(20) },
+  ]);
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  assert.equal(await page.locator('.tabs').count(), 0);
+  assert.equal(await page.locator('.pill').count(), 0, 'nothing else asks for attention');
+  assert.equal(await page.locator('.home button:visible').count(), 1 + (await page.locator('#dump-talk').count()), 'My list, and Talk where the browser can listen');
+
+  await page.fill('#dump', 'plan the team retreat, rooms go early. also learn to bake someday');
+  await page.press('#dump', 'Enter');
+  assert.equal(await page.inputValue('#dump'), '', 'ready for the next one at once');
+  await page.waitForSelector('.receipt');
+  const receipt = await page.locator('.receipt').innerText();
+  assert.match(receipt, /Plan the team retreat\s+Work · Plan it in · tomorrow · 2 steps\s+Rooms go early\.\s+Change/);
+  assert.match(receipt, /Learn to bake\s+Personal · A thought · back/);
+  await settle(page);
+  const parent = api.items.find((t) => t.content === 'Plan the team retreat');
+  assert.equal(parent.priority, 3);
+  assert.deepEqual(api.items.filter((t) => t.parent_id === parent.id).map((t) => t.content), ['Call two venues', 'Set the budget']);
+  assert.ok(api.notes.some((n) => n.item_id === parent.id && n.content === 'Why now: Rooms go early.'));
+  assert.deepEqual(api.items.find((t) => t.content === 'Learn to bake').labels.sort(), ['personal', 'thought']);
+
+  // The lists show it where it belongs.
+  await page.click('.home-list');
+  await page.click('[data-mode="all"]');
+  await page.click('.tab[data-view="ahead"]');
+  assert.match(await page.locator('.thoughts').innerText(), /Thoughts kept for later[\s\S]*Learn to bake/);
+  await page.goBack();
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.receipt').count(), 0, 'Home is empty again');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Undo on Home puts the thought back as typed and takes its steps away', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Plan it', shape: 'bundle', steps: ['One', 'Two'].map((title) => ({ title, minutes: null, deep: false, day: null })) });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'my own words');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await page.click('[data-act="sort-undo"]');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['my own words']);
+  assert.ok(api.items.filter((t) => t.checked).every((t) => t.labels.includes('dropped')));
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('when Claude is unsure a question pops up, the answer files it, and the next thought is sorted knowing it', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  const question = { ask: 'Which pass?', options: [{ label: 'The gym pass', means: 'For a trip.' }, { label: 'The train pass', means: 'Apply for it.' }] };
+  claude.answer = (body, n) => [
+    sorted({ title: 'Pass' }, { question }),
+    sorted({ title: 'Renew the train pass', side: 'personal' }, { lesson: 'A pass is the train pass.' }),
+    sorted({ title: 'Third' }),
+  ][n - 1];
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'pass');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('#ask-h');
+  assert.equal(await page.locator('#ask-h').innerText(), 'Which pass?');
+  assert.deepEqual(await page.locator('.sheet .stack button').allInnerTexts(), ['The gym pass', 'The train pass', 'You decide']);
+
+  // Closing it is allowed. The question stays as one line and does not pop up again by itself.
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await page.click('[data-act="ask"]');
+  await page.click('.sheet .stack button >> nth=1');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content).sort(), ['* Làm Gì memory', 'Renew the train pass'].sort());
+  assert.deepEqual(api.notes.map((n) => n.content), ['Learned: A pass is the train pass.']);
+
+  await page.fill('#dump', 'next one');
+  await page.press('#dump', 'Enter');
+  await page.waitForFunction(() => /Third/.test(document.querySelector('.receipt')?.innerText || ''));
+  assert.ok(asks(claude)[2].body.system.some((b) => b.text.includes('- A pass is the train pass.')));
+
+  // What it learned is on show in the Ledger and can be forgotten.
+  await page.click('.home-list');
+  await page.click('.tab[data-view="ledger"]');
+  assert.match(await page.locator('.lessons').innerText(), /A pass is the train pass\./);
+  await page.click('[data-act="forget"]');
+  await settle(page);
+  assert.equal(await page.locator('.lessons').count(), 0);
+  assert.equal(api.notes[0].is_deleted, true);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a question never pops up over words being typed, and a redraw never touches the box', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.delay = 500;
+  claude.answer = () => sorted({ title: 'Pass' }, { question: { ask: 'Which?', options: [{ label: 'A', means: '' }, { label: 'B', means: '' }] } });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'pass');
+  await page.press('#dump', 'Enter');
+  await page.evaluate(() => { document.querySelector('#dump').dataset.same = 'yes'; });
+  await page.type('#dump', 'the next thing');
+  await page.waitForSelector('[data-act="ask"]');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await page.inputValue('#dump'), 'the next thing');
+  assert.equal(await page.evaluate(() => `${document.activeElement.id} ${document.activeElement.dataset.same}`), 'dump yes', 'the same box, still in use');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Change puts a filed thought right at once, and closing the sheet teaches Claude', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Call Sam', side: 'work' });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'call sam');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await page.click('[data-act="fix"]');
+  await page.click('#fix-form label:has([name="side"][value="personal"])');
+  await page.click('#fix-form label:has([name="priority"][value="4"])');
+  await page.click('#fix-form label:has([name="day"][value="0"])');
+  await page.click('.sheet-x');
+  assert.match(await page.locator('.receipt').innerText(), /Personal · Do first · today/);
+  await settle(page);
+  const t = api.items.find((x) => x.content === 'Call Sam');
+  assert.deepEqual([t.labels.join(), t.priority, t.due.date], ['personal', 4, day(0)]);
+  assert.match(api.notes[api.notes.length - 1].content, /^Learned: “call sam” is personal, not work, and ranks as "Do first"/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('talking on Home carries on through a pause and saves when the person is done', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Heard it' });
+  const speech = `${withKey()}
+    window.__say = ['call the plumber', 'about the kitchen tap', ''];
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          const words = window.__say.shift();
+          if (words === 'BLOCKED') this.onerror({ error: 'not-allowed' });
+          else if (words) this.onresult({ results: [[{ transcript: words }]] });
+          else this.onerror({ error: 'no-speech' });
+          this.onend();
+        }, 60);
+      }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { claude, init: speech, view: 'home' });
+  await page.click('#dump-talk');
+  await page.waitForSelector('.receipt');
+  assert.match(asks(claude)[0].body.messages[0].content, /said this out loud[\s\S]*call the plumber about the kitchen tap/);
+  assert.equal(asks(claude).length, 1);
+  // A phone that will not listen again after a pause: what was said is saved, with no error.
+  await page.evaluate(() => { window.__say = ['only this much', 'BLOCKED']; });
+  await page.click('#dump-talk');
+  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#dump-talk').getAttribute('aria-pressed') === 'false');
+  assert.equal(await page.locator('#dump-error').count(), 0);
+  await settle(page);
+  assert.match(asks(claude)[1].body.messages[0].content, /only this much/);
+
+  await page.evaluate(() => { window.__say = ['BLOCKED']; });
+  await page.click('#dump-talk');
+  await page.waitForSelector('#dump-error');
+  assert.match(await page.locator('#dump-error').innerText(), /microphone is blocked/);
+  assert.equal(await page.locator('#dump-talk').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('half a thought is still in the box after the app was closed', async () => {
+  const api = fakeTodoist();
+  const { ctx, page, errors } = await open(api, { view: 'home' });
+  await page.fill('#dump', 'half a thou');
+  await page.reload();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.inputValue('#dump'), 'half a thou');
+  await page.press('#dump', 'Enter');
+  await settle(page);
+  await page.reload();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.inputValue('#dump'), '', 'gone once it is saved');
+  assert.deepEqual(api.items.map((t) => t.content), ['half a thou']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('without a key a thought is saved as typed, and connecting Claude from Home sorts it', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Buy a lamp', side: 'personal' });
+  const { ctx, page, errors } = await open(api, { claude, view: 'home' });
+  await page.fill('#dump', 'lamp');
+  await page.press('#dump', 'Enter');
+  await settle(page);
+  assert.equal(api.items[0].content, 'lamp', 'safe in Todoist already');
+  await page.click('[data-act="claude-connect"]');
+  await page.fill('#claude-key', claude.key);
+  await page.click('#claude-key-form button[type="submit"]');
+  await page.waitForSelector('.receipt');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await settle(page);
+  assert.equal(api.items[0].content, 'Buy a lamp');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with no connection a thought is kept, survives a reload, and is sorted once back online', async () => {
+  const api = fakeTodoist();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Sorted at last' });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  api.offline = true;
+  claude.offline = true;
+  await page.fill('#dump', 'an offline thought');
+  await page.press('#dump', 'Enter');
+  await page.waitForFunction(() => /sorted when you are back online/.test(document.querySelector('#home-after').innerText), null, { timeout: 20000 });
+  await page.reload();
+  await page.waitForSelector('#dump');
+  api.offline = false;
+  claude.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => !document.querySelector('.home-note'), null, { timeout: 20000 });
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['Sorted at last']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a thought that is really a change to the list goes to Tell Claude, where nothing changes until it is approved', async () => {
+  const api = fakeTodoist();
+  const survey = api.add('Fill in the survey', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = (body, n) => (n === 1
+    ? sorted({ type: 'change', title: 'Mark the survey as done' })
+    : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'finished the survey');
+  await page.press('#dump', 'Enter');
+  await page.click('[data-act="sort-change"]');
+  await page.waitForSelector('#claude-apply');
+  assert.match(await page.locator('.claude-said').innerText(), /Mark the survey as done/);
+  assert.ok(!asks(claude)[1].body.system.some((b) => b.text.includes('finished the survey')), 'the words are not offered as a task to change');
+  // Closing without approving changes nothing, and the thought is still there.
+  await page.click('.sheet-x');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['Fill in the survey', 'finished the survey']);
+  await page.click('[data-act="sort-change"]');
+  await page.waitForSelector('#claude-apply');
+  assert.equal(survey.checked, false);
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(survey.checked, true);
+  assert.deepEqual(api.open(), [], 'the note about it is gone too');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a thought comes back on its day, one at a time, to become a task, wait longer or go', async () => {
+  const api = fakeTodoist();
+  const a = api.add('Write a book', { day: day(0), labels: ['personal', 'thought'] });
+  const b = api.add('Learn the cello', { day: day(-1), labels: ['personal', 'thought'] });
+  const c = api.add('Paint the door', { day: day(-2), labels: ['personal', 'thought'] });
+  const { ctx, page, errors } = await open(api);
+  assert.equal(await page.locator('.hero').filter({ hasText: /book|cello|door/ }).count(), 0, 'a thought is not a task for now');
+  await page.click('[data-kind="thoughts"]');
+  await page.waitForTimeout(400); // a tap that lands the moment the page opens is ignored on purpose
+  for (const what of ['task', 'month', 'drop']) {
+    await page.click(`[data-act="sweep-do"][data-do="${what}"]`);
+    await page.waitForTimeout(350);
+  }
+  await settle(page);
+  const made = [a, b, c].filter((t) => !t.checked && !t.labels.includes('thought'));
+  const kept = [a, b, c].filter((t) => !t.checked && t.labels.includes('thought'));
+  assert.deepEqual(made.map((t) => t.due.date), [day(0)]);
+  assert.deepEqual(kept.map((t) => t.due.date), [day(30)]);
+  assert.equal([a, b, c].filter((t) => t.checked && t.labels.includes('dropped')).length, 1);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+for (const width of [320, 390, 1280]) {
+  test(`Home fits a ${width}px screen: nothing scrolls sideways and every button can be tapped`, async () => {
+    const api = fakeTodoist();
+    const claude = fakeClaude();
+    claude.answer = (body, n) => (n === 1 ? sorted({ title: 'A rather long title for one small thing that has to wrap onto lines', why: 'A reason.' }) : sorted({ title: 'X' }, { question: { ask: 'Which one do you mean by that?', options: [{ label: 'The first of the two', means: '' }, { label: 'The second', means: '' }] } }));
+    const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', width });
+    const check = async (where) => {
+      const r = await page.evaluate(() => {
+        const small = [...document.querySelectorAll('.home button, .sheet button, .sheet label')].filter((b) => b.offsetParent && b.getBoundingClientRect().height < 24).map((b) => b.innerText);
+        return { wide: document.documentElement.scrollWidth - document.documentElement.clientWidth, small };
+      });
+      assert.deepEqual(r, { wide: 0, small: [] }, where);
+    };
+    await check('empty');
+    await page.fill('#dump', 'averyveryveryveryveryveryveryveryverylongwordwithoutanyspaces and more');
+    await check('typing');
+    await page.press('#dump', 'Enter');
+    await page.waitForSelector('.receipt');
+    await check('filed');
+    await page.click('[data-act="fix"]');
+    await check('change');
+    await page.click('.sheet-x');
+    await page.fill('#dump', 'x');
+    await page.press('#dump', 'Enter');
+    await page.waitForSelector('#ask-h');
+    await check('question');
+    await page.keyboard.press('Escape');
+    await page.click('.home-list');
+    await page.waitForSelector('.tabs');
+    await check('lists');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  });
+}

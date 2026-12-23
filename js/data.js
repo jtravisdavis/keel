@@ -3,6 +3,7 @@
 // every change waits in the outbox until Todoist confirms it.
 
 import { createDemoBackend } from './demo.js';
+import { LABEL, isMemory } from './core.js';
 
 const API = 'https://api.todoist.com/api/v1';
 const K = {
@@ -246,7 +247,7 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
     if (stripped) saveOutbox();
     for (const note of data.notes || []) {
       if (note.is_deleted) delete cache.notes[note.id];
-      else if (/^\s*why now:/i.test(note.content || '')) cache.notes[note.id] = note;
+      else if (/^\s*(why now|learned):/i.test(note.content || '')) cache.notes[note.id] = note;
     }
     for (const id of Object.keys(cache.notes)) {
       if (!cache.items[cache.notes[id].item_id]) delete cache.notes[id];
@@ -276,9 +277,10 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
     const fromScratch = cache.syncToken === '*';
     const first = !cache.lastFullAt;
     if (!fromScratch) await pull(false);
-    const before = new Set(Object.keys(cache.items));
+    // The memory task is the app's own notebook, not one of the person's tasks, so it is not counted.
+    const before = new Set(Object.keys(cache.items).filter((id) => !isMemory(cache.items[id])));
     const data = await pull(true);
-    const theirs = new Set((data.items || []).filter((t) => !t.is_deleted && !t.checked).map((t) => t.id));
+    const theirs = new Set((data.items || []).filter((t) => !t.is_deleted && !t.checked && !isMemory(t)).map((t) => t.id));
     // A task with a change still waiting here differs from Todoist on purpose. That is not a mistake
     // in the local copy, so it is left out of the comparison. So is a new task Todoist does not have yet.
     const waiting = new Set(outbox.flatMap((op) => [op.id, realId(op.id)]));
@@ -313,8 +315,9 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
         due: op.args.due || null,
         deadline: op.args.deadline || null,
         duration: op.args.duration || null,
-        priority: 1,
-        parent_id: null,
+        priority: op.args.priority || 1,
+        parent_id: op.args.parent_id ? realId(op.args.parent_id) : null,
+        child_order: op.args.child_order || 0,
         checked: false,
         is_deleted: false,
         added_at: at,
@@ -329,6 +332,11 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
       delete cache.items[id];
     } else if (op.kind === 'reopen' && op.snapshot) {
       cache.items[id] = { ...op.snapshot, id, _pending: true };
+    } else if (op.kind === 'note') {
+      if (idmap[op.tempId]) return;
+      cache.notes[op.tempId] = { id: op.tempId, item_id: id, content: op.args.content, posted_at: at, is_deleted: false };
+    } else if (op.kind === 'unnote') {
+      delete cache.notes[id];
     }
   }
 
@@ -381,8 +389,9 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
 
   async function sendOne(op) {
     if (op.kind === 'add') {
+      const args = op.args.parent_id ? { ...op.args, parent_id: realId(op.args.parent_id) } : op.args;
       const data = await request('/sync', {
-        body: { commands: [{ type: 'item_add', uuid: op.uuid, temp_id: op.tempId, args: op.args }] },
+        body: { commands: [{ type: 'item_add', uuid: op.uuid, temp_id: op.tempId, args }] },
       });
       const result = data.sync_status ? data.sync_status[op.uuid] : 'ok';
       if (result && result !== 'ok') throw new ApiError(`Todoist refused the new task: ${result.error || 'unknown reason'}`);
@@ -392,9 +401,31 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
         if (cache.items[op.tempId]) {
           cache.items[newId] = { ...cache.items[op.tempId], id: newId };
           delete cache.items[op.tempId];
+          // What hangs on the new task by its temporary id now hangs on its real one.
+          for (const t of Object.values(cache.items)) if (t.parent_id === op.tempId) t.parent_id = newId;
+          for (const n of Object.values(cache.notes)) if (n.item_id === op.tempId) n.item_id = newId;
           saveCache();
         }
       }
+    } else if (op.kind === 'note') {
+      const data = await request('/sync', {
+        body: { commands: [{ type: 'note_add', uuid: op.uuid, temp_id: op.tempId, args: { item_id: realId(op.id), content: op.args.content } }] },
+      });
+      const result = data.sync_status ? data.sync_status[op.uuid] : 'ok';
+      if (result && result !== 'ok') throw new ApiError(`Todoist refused the comment: ${result.error || 'unknown reason'}`);
+      const newId = data.temp_id_mapping ? data.temp_id_mapping[op.tempId] : null;
+      if (newId) {
+        idmap[op.tempId] = newId;
+        if (cache.notes[op.tempId]) {
+          cache.notes[newId] = { ...cache.notes[op.tempId], id: newId };
+          delete cache.notes[op.tempId];
+          saveCache();
+        }
+      }
+    } else if (op.kind === 'unnote') {
+      const data = await request('/sync', { body: { commands: [{ type: 'note_delete', uuid: op.uuid, args: { id: realId(op.id) } }] } });
+      const result = data.sync_status ? data.sync_status[op.uuid] : 'ok';
+      if (result && result !== 'ok') throw new ApiError(`Todoist refused to remove the comment: ${result.error || 'unknown reason'}`);
     } else if (op.kind === 'update') {
       const data = await request('/sync', {
         body: { commands: [{ type: 'item_update', uuid: op.uuid, args: { ...op.args, id: realId(op.id) } }] },
@@ -511,7 +542,7 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
 
   return {
     get items() {
-      return Object.values(cache.items);
+      return Object.values(cache.items).filter((t) => !isMemory(t));
     },
     get notes() {
       return Object.values(cache.notes);
@@ -649,13 +680,43 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, awa
       return { ok: status.state === 'ok', swapped: true, state: status.state, message: status.message };
     },
 
-    add({ content, description = '', labels = [], day, time = null, minutes = 0, deadline = null }) {
+    add({ content, description = '', labels = [], day, time = null, minutes = 0, deadline = null, priority = 1, parentId = null, order = 0 }) {
       const tempId = `tmp-${uuid()}`;
       const args = { content, description, labels, due: day ? { date: time ? `${day}T${time}:00` : day } : null };
       if (minutes) args.duration = { amount: minutes, unit: 'minute' };
       if (deadline) args.deadline = { date: deadline, lang: 'en' };
+      if (priority > 1) args.priority = priority;
+      if (parentId) args.parent_id = parentId;
+      if (order) args.child_order = order;
       enqueue({ kind: 'add', tempId, id: tempId, label: `Add "${content}"`, args });
       return tempId;
+    },
+
+    /** Put a comment on a task. Only "Why now:" and "Learned:" comments are read back by the app. */
+    note(id, content, label) {
+      const tempId = `tmp-${uuid()}`;
+      enqueue({ kind: 'note', tempId, id, args: { content }, label: label || 'Add a comment' });
+      return tempId;
+    },
+
+    // What the app learns is kept as comments on one task of its own, so it follows the person to every
+    // device the way their tasks do. Each lesson is a separate comment: two devices cannot overwrite each other.
+    learn(text) {
+      const words = String(text || '').replace(/\s+/g, ' ').trim();
+      if (!words) return null;
+      const home = Object.values(cache.items).filter(isMemory).sort((a, b) => String(a.added_at).localeCompare(String(b.added_at)))[0];
+      const id = home
+        ? home.id
+        : this.add({
+          content: '* Làm Gì memory', // the star means Todoist gives it no box to tick
+          description: 'What the Làm Gì app has learned about how you think, one comment for each thing. It reads them every time it sorts a thought. Delete a comment to make it forget. Keep the label.',
+          labels: [LABEL.memory],
+        });
+      return this.note(id, `Learned: ${words}`, 'Remember something about you');
+    },
+    /** Take a comment off again: a lesson to forget, or a reason that no longer holds. */
+    unnote(noteId, label) {
+      enqueue({ kind: 'unnote', id: noteId, label: label || 'Forget something about you' });
     },
 
     update(id, args, label) {

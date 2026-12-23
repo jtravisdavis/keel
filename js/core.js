@@ -8,7 +8,30 @@ export const LABEL = {
   deep: 'deep',
   claude: 'claude',
   dropped: 'dropped',
+  thought: 'thought', // kept for later: not a task yet, looked at again on its date
+  memory: 'lam-gi-memory', // the one Todoist task whose comments hold what the app has learned
 };
+
+// Urgent or not, important or not. The four answers are Todoist's four priorities, so the
+// Todoist apps and any other Claude session read the same marks. (In the API, p1 is 4 and p4 is 1.)
+export const priorityFor = (urgency, impact) => (impact === 'high' ? (urgency === 'high' ? 4 : 3) : urgency === 'high' ? 2 : 1);
+export const PLACE = { 4: 'Do first', 3: 'Plan it in', 2: 'Quick, then gone', 1: 'Out of the way' };
+
+export const isMemory = (item) => (item.labels || []).includes(LABEL.memory);
+
+/** What the app has learned about the person, oldest first. Each one is a comment on the memory task. */
+export function lessonsFrom(notes) {
+  const seen = new Set();
+  const out = [];
+  for (const n of [...(notes || [])].sort((a, b) => String(a.posted_at).localeCompare(String(b.posted_at)))) {
+    const m = String(n.content || '').match(/^\s*learned:\s*([\s\S]+)/i);
+    const text = m && !n.is_deleted ? m[1].trim() : '';
+    if (!text || seen.has(text.toLowerCase())) continue;
+    seen.add(text.toLowerCase());
+    out.push({ id: n.id, text });
+  }
+  return out;
+}
 
 export const DEFAULT_SETTINGS = {
   workStart: '08:30',
@@ -203,7 +226,7 @@ export function durationMinutes(duration) {
 }
 
 export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
-  const open = items.filter((t) => !t.checked && !t.is_deleted);
+  const open = items.filter((t) => !t.checked && !t.is_deleted && !isMemory(t));
   const byId = new Map(open.map((t) => [t.id, t]));
 
   const whyByTask = new Map();
@@ -247,6 +270,8 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
       areaGuessed: !hasArea,
       waiting: waitingTagged || waitingGuess,
       waitingGuessed: waitingGuess,
+      thought: labels.includes(LABEL.thought),
+      order: t.child_order || 0,
       deep: labels.includes(LABEL.deep) || minutes >= settings.deepMinutes,
       claude: labels.includes(LABEL.claude)
         ? claudeSession(t.content, t.description) || { url: null, project: null, phrase: null }
@@ -272,6 +297,10 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
     row.ridesWithParent = Boolean(parent && !row.day);
     row.effectiveDay = effectiveDay(row);
     if (parent) parent.children.push(row.id);
+  }
+  // Steps show in the order they were written.
+  for (const row of rows.values()) {
+    if (row.children.length > 1) row.children.sort((a, b) => rows.get(a).order - rows.get(b).order);
   }
 
   for (const row of rows.values()) {
@@ -350,8 +379,11 @@ export function byRank(a, b) {
 const inMode = (row, mode) => mode === 'all' || row.area === mode;
 const shown = (row) => !row.ridesWithParent;
 
+// A thought kept for later is never ranked against tasks, so it cannot take a place among them.
+const isThought = (row) => row.thought && (row.bucket === 'now' || row.bucket === 'ahead');
+
 export function selectNow(rows, mode) {
-  const all = [...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && inMode(r, mode));
+  const all = [...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && !isThought(r) && inMode(r, mode));
   const quick = all.filter((r) => !r.deep).sort(byRank);
   const deep = all.filter((r) => r.deep).sort(byRank);
   return { top: quick.slice(0, 3), rest: quick.slice(3), deep };
@@ -364,8 +396,16 @@ export function selectWaiting(rows, mode, today) {
     .map((r) => ({ ...r, nudgeDue: r.day <= today }));
 }
 
+/** Thoughts kept for later: the ones whose day has come, and the ones still resting. */
+export function selectThoughts(rows, mode, today) {
+  const all = [...rows.values()]
+    .filter((r) => isThought(r) && shown(r) && inMode(r, mode))
+    .sort((a, b) => a.day.localeCompare(b.day) || String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
+  return { due: all.filter((r) => r.day <= today), resting: all.filter((r) => r.day > today) };
+}
+
 export function selectDeep(rows, mode, today) {
-  const all = [...rows.values()].filter((r) => r.deep && shown(r) && r.bucket !== 'unclear' && r.bucket !== 'waiting' && inMode(r, mode));
+  const all = [...rows.values()].filter((r) => r.deep && !r.thought && shown(r) && r.bucket !== 'unclear' && r.bucket !== 'waiting' && inMode(r, mode));
   const sort = (a, b) => (a.day || '').localeCompare(b.day || '') || byRank(a, b);
   return {
     needsBlock: all.filter((r) => r.day <= today && !(r.day === today && r.time)).sort(sort),
@@ -376,7 +416,7 @@ export function selectDeep(rows, mode, today) {
 
 export function selectAhead(rows, mode, today) {
   const all = [...rows.values()]
-    .filter((r) => r.bucket === 'ahead' && shown(r) && inMode(r, mode))
+    .filter((r) => r.bucket === 'ahead' && shown(r) && !isThought(r) && inMode(r, mode))
     .sort((a, b) => a.day.localeCompare(b.day) || byRank(a, b));
   const groups = [];
   const push = (label, row) => {
@@ -403,7 +443,7 @@ export function selectUnclear(rows) {
 
 export function selectCarried(rows, mode = 'all') {
   return [...rows.values()]
-    .filter((r) => r.bucket === 'now' && r.rolled > 0 && shown(r) && inMode(r, mode))
+    .filter((r) => r.bucket === 'now' && r.rolled > 0 && shown(r) && !isThought(r) && inMode(r, mode))
     .sort((a, b) => b.rolled - a.rolled);
 }
 
@@ -425,6 +465,9 @@ export function audit(rows, today) {
   collect(selectWaiting(rows, 'all', today));
   selectAhead(rows, 'all', today).forEach((g) => collect(g.rows));
   collect(selectUnclear(rows));
+  const thoughts = selectThoughts(rows, 'all', today);
+  collect(thoughts.due);
+  collect(thoughts.resting);
 
   for (const r of rows.values()) {
     if (!BUCKETS.includes(r.bucket)) {
@@ -482,7 +525,7 @@ export function reentry(rows, lastOpenIso, today, now = new Date()) {
   if (hoursAway < 36) return null;
   const all = [...rows.values()].filter((r) => !r.ridesWithParent);
   const added = all.filter((r) => r.addedAt && r.addedAt > lastOpenIso);
-  const carried = all.filter((r) => r.bucket === 'now' && r.rolled > 0);
+  const carried = all.filter((r) => r.bucket === 'now' && r.rolled > 0 && !r.thought);
   const deadlines = all
     .filter((r) => r.deadline && diffDays(r.deadline, today) >= 0 && diffDays(r.deadline, today) <= 7)
     .sort((a, b) => a.deadline.localeCompare(b.deadline));
