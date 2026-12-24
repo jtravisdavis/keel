@@ -101,8 +101,8 @@ function todoistRoute(td) {
 
 const traffic = new WeakMap();
 
-async function open(api, { signIn = true, todoist = null, claude = null, init = null, width = 390, view = 'now', start = false } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height: 844 } });
+async function open(api, { signIn = true, todoist = null, claude = null, init = null, width = 390, view = 'now', touch = false } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height: 844 }, ...(touch ? { isMobile: true, hasTouch: true } : {}) });
   await ctx.route('https://api.github.com/**', api.route);
   if (todoist) await ctx.route('https://api.todoist.com/**', todoistRoute(todoist));
   if (claude) await ctx.route('https://api.anthropic.com/**', claude.handle);
@@ -131,10 +131,8 @@ async function open(api, { signIn = true, todoist = null, claude = null, init = 
   if (signIn) {
     await page.fill('#token', api.token);
     await page.click('#signin-form button[type="submit"]');
-    // Home is one button. Most tests are about what comes after the tap.
     if (view === 'home') {
-      await page.waitForSelector('#home-open');
-      if (!start) await page.click('#home-open');
+      await page.waitForSelector('#dump');
     } else {
       await page.waitForSelector('.tabs');
       await page.click('[data-mode="all"]');
@@ -1506,7 +1504,6 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
   await page.keyboard.press('Escape');
 
   // The key can be removed from the device in Settings.
-  await page.click('#home-open');
   await page.click('.home-list');
   await page.click('.tab[data-view="ledger"]');
   assert.match(await page.locator('#claude-box').innerText(), /On for this device/);
@@ -1723,7 +1720,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   assert.equal(await page.locator('.tabs').count(), 0);
   assert.equal(await page.locator('.pill').count(), 0, 'nothing else asks for attention');
-  assert.equal(await page.locator('.home button:visible').count(), 1 + (await page.locator('#dump-talk').count()), 'My list, and Talk where the browser can listen');
+  assert.equal(await page.locator('.home button:visible').count(), 2, 'Làm Gì and the way to the lists');
 
   await page.fill('#dump', 'plan the team retreat, rooms go early. also learn to bake someday');
   await page.press('#dump', 'Enter');
@@ -1746,7 +1743,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   assert.match(await page.locator('.thoughts').innerText(), /Thoughts kept for later[\s\S]*Learn to bake/);
   await page.goBack();
   await page.goBack();
-  await page.waitForSelector('#home-open');
+  await page.waitForSelector('#home-go');
   assert.equal(await page.locator('.receipt').count(), 0, 'Home is empty again');
   assert.deepEqual(errors, []);
   await ctx.close();
@@ -1875,43 +1872,112 @@ test('talking on Home carries on through a pause and saves when the person is do
       abort() {}
     };`;
   const { ctx, page, errors } = await open(api, { claude, init: speech, view: 'home' });
-  await page.click('#dump-talk');
+  await page.click('#home-go');
   await page.waitForSelector('.receipt');
   assert.match(asks(claude)[0].body.messages[0].content, /said this out loud[\s\S]*call the plumber about the kitchen tap/);
   assert.equal(asks(claude).length, 1);
   // A phone that will not listen again after a pause: what was said is saved, with no error.
   await page.evaluate(() => { window.__say = ['only this much', 'BLOCKED']; });
-  await page.click('#dump-talk');
-  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#dump-talk').getAttribute('aria-pressed') === 'false');
+  await page.click('#home-go');
+  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#home-go').getAttribute('aria-pressed') === 'false');
   assert.equal(await page.locator('#dump-error').count(), 0);
   await settle(page);
   assert.match(asks(claude)[1].body.messages[0].content, /only this much/);
 
   await page.evaluate(() => { window.__say = ['BLOCKED']; });
-  await page.click('#dump-talk');
+  await page.click('#home-go');
   await page.waitForSelector('#dump-error');
   assert.match(await page.locator('#dump-error').innerText(), /microphone is blocked/);
-  assert.equal(await page.locator('#dump-talk').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('#home-go').getAttribute('aria-pressed'), 'false');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('the first page is one button that says Làm Gì, and a tap or a key opens the box', async () => {
+test('the first page says only Làm Gì: one tap listens, stopping talking saves it, and typing needs no tap', async () => {
   const api = fakeSheet();
-  const { ctx, page, errors } = await open(api, { view: 'home', start: true });
+  const speech = `
+    window.__say = ['call the bank', ''];
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          const words = window.__say.shift();
+          if (words) this.onresult({ results: [[{ transcript: words }]] });
+          else this.onerror({ error: 'no-speech' });
+          this.onend();
+        }, 60);
+      }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
   assert.equal((await page.locator('body').innerText()).trim(), 'Làm Gì', 'no other words');
-  assert.equal(await page.locator('button:visible, a:visible, input:visible, textarea:visible').count(), 1);
-  await page.click('#home-open');
-  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'ready to type');
-  await page.click('.home-list');
-  await page.click('.tab[data-view="home"]');
-  assert.equal(await page.locator('#home-open').isVisible(), true, 'back to the button');
-  await page.keyboard.type('call the bank');
-  assert.equal(await page.inputValue('#dump'), 'call the bank', 'no letter is lost');
-  await page.fill('#dump', '');
-  assert.equal(await page.locator('#dump').isVisible(), true, 'an empty box stays open');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'with a real keyboard it is ready to type');
+
+  // One tap, talk, stop talking: saved. There is no second tap.
+  await page.click('#home-go');
+  await page.waitForSelector('.home-note');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['call the bank']);
+
+  // Typing goes into the line wherever the cursor was, with no letter lost.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.type('buy soap');
+  assert.equal(await page.inputValue('#dump'), 'buy soap');
+  await page.keyboard.press('Enter');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['call the bank', 'buy soap']);
   assert.deepEqual(errors, []);
   await ctx.close();
+});
+
+test('on a phone one tap is enough: nothing moves away under the finger while the keyboard is up', async () => {
+  const api = fakeSheet();
+  const speech = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() { window.__starts = (window.__starts || 0) + 1; }
+    stop() { this.onend(); }
+    abort() {}
+  };`;
+  const { ctx, page, errors } = await open(api, { init: speech, view: 'home', touch: true });
+  const focus = () => page.evaluate(() => document.activeElement.id);
+  assert.notEqual(await focus(), 'dump', 'the keyboard does not come up unasked');
+  await page.tap('#dump');
+  await page.keyboard.type('buy soap');
+  await page.tap('.home-line .primary');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['buy soap']);
+  assert.equal(await focus(), 'dump', 'ready for the next one');
+  // The button listens, and the keyboard makes way.
+  await page.tap('#home-go');
+  assert.equal(await page.evaluate(() => window.__starts), 1);
+  assert.notEqual(await focus(), 'dump');
+  await page.tap('#home-go');
+  await page.tap('#dump');
+  await page.tap('[data-act="claude-connect"]');
+  await page.waitForSelector('#overlay .sheet');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('where the browser cannot listen, the button gets ready to type instead', async () => {
+  const api = fakeSheet();
+  const refuses = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() { window.__starts = (window.__starts || 0) + 1; setTimeout(() => { this.onerror({ error: 'service-not-allowed' }); this.onend(); }, 30); }
+    stop() {}
+    abort() {}
+  };`;
+  for (const init of ['delete window.SpeechRecognition; delete window.webkitSpeechRecognition; window.SpeechRecognition = window.webkitSpeechRecognition = undefined;', refuses]) {
+    const { ctx, page, errors } = await open(api, { init, view: 'home' });
+    if (init === refuses) {
+      await page.click('#home-go');
+      assert.match(await page.locator('#dump-error').innerText(), /not available in this browser/);
+    }
+    await page.evaluate(() => document.activeElement.blur());
+    await page.click('#home-go');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
+    assert.equal(await page.evaluate(() => window.__starts || 0), init === refuses ? 1 : 0, 'it is not asked again');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
 });
 
 test('half a thought is still in the box after the app was closed', async () => {
@@ -1924,7 +1990,7 @@ test('half a thought is still in the box after the app was closed', async () => 
   await page.press('#dump', 'Enter');
   await settle(page);
   await page.reload();
-  await page.click('#home-open');
+  await page.waitForSelector('#dump');
   assert.equal(await page.inputValue('#dump'), '', 'gone once it is saved');
   assert.deepEqual(api.items.map((t) => t.content), ['half a thou']);
   assert.deepEqual(errors, []);
@@ -1962,7 +2028,7 @@ test('with no connection a thought is kept, survives a reload, and is sorted onc
   await page.press('#dump', 'Enter');
   await page.waitForFunction(() => /sorted when you are back online/.test(document.querySelector('#home-after').innerText), null, { timeout: 20000 });
   await page.reload();
-  await page.waitForSelector('#home-open');
+  await page.waitForSelector('#home-go');
   api.offline = false;
   claude.offline = false;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -2038,13 +2104,13 @@ test('typing takes over from talking, and half-typed words survive a visit to Ho
       abort() {}
     };`;
   const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
-  await page.click('#dump-talk');
+  await page.click('#home-go');
   await page.waitForFunction(() => document.querySelector('#dump').value === 'call lamb');
   await page.fill('#dump', 'call Lan about the invoice');
   await page.evaluate(() => window.__rec.onresult({ results: [[{ transcript: 'call lamb tonight' }]] }));
   assert.equal(await page.inputValue('#dump'), 'call Lan about the invoice');
-  assert.equal(await page.locator('#dump-talk').getAttribute('aria-pressed'), 'false');
-  assert.equal(await page.locator('.home-row .primary').isVisible(), true);
+  assert.equal(await page.locator('#home-go').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('.home-line .primary').isVisible(), true);
 
   await page.click('.home-list');
   await page.fill('#capture', 'half a thought');
@@ -2065,7 +2131,7 @@ test('a second window open on the same device does not file a thought again', as
   await page.press('#dump', 'Enter');
   const second = await ctx.newPage();
   await second.goto(base);
-  await second.waitForSelector('#home-open');
+  await second.waitForSelector('#home-go');
   await page.waitForSelector('.receipt');
   await settle(page);
   await second.waitForTimeout(1200);
@@ -2112,10 +2178,6 @@ for (const width of [320, 390, 1280]) {
       assert.deepEqual(r, { wide: 0, small: [] }, where);
     };
     await check('empty');
-    await page.click('.home-list');
-    await page.click('.tab[data-view="home"]');
-    await check('button');
-    await page.click('#home-open');
     await page.fill('#dump', 'averyveryveryveryveryveryveryveryverylongwordwithoutanyspaces and more');
     await check('typing');
     await page.press('#dump', 'Enter');

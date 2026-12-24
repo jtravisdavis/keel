@@ -76,7 +76,7 @@ const ui = {
   asked: new Set(), // questions that already popped up once
   told: new Set(), // thoughts whose place was already said in a short message
   addDraft: '', // the words in the Add box on the lists
-  homeOpen: false, // Home is one button until it is tapped
+  noVoice: false, // this browser has said that it cannot listen
   fix: null, // the filed thing being put right
   allLessons: false,
   restOpen: false,
@@ -757,6 +757,8 @@ function todoistHtml() {
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 let hearing = null; // the speech recogniser while it listens
 let talk = { done: false, base: '' }; // one stretch of talking on Home
+const PENCIL = '<svg class="pencil" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></svg>';
+const LIST = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>';
 const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
 
 function timeZone() {
@@ -903,7 +905,7 @@ const MIC_PROBLEMS = {
   'service-not-allowed': 'Voice is not available in this browser. Use the microphone on your keyboard.',
   'audio-capture': 'No microphone was found. You can still type.',
   network: 'Voice needs a connection. You can still type.',
-  'no-speech': 'Nothing was heard. Tap Talk and try again.',
+  'no-speech': 'Nothing was heard. Tap and try again.',
 };
 
 // Listen once. What was heard goes into the box and is sent as soon as the person stops talking.
@@ -1040,7 +1042,6 @@ function go(view, { push = true } = {}) {
     stopHearing();
   }
   ui.view = view;
-  if (view === 'home') ui.homeOpen = homeNews();
   ui.open.clear();
   if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
 }
@@ -1095,12 +1096,14 @@ function changesHtml() {
 }
 
 // What Home says under the box: what is being sorted, what needs an answer, and where the last one went.
+// A new visit starts clean: from an earlier one only what needs an answer is still there.
 function homeAfter() {
   const parts = [];
-  const waiting = sorter.waiting;
+  const now = (e) => e.at >= ui.since;
+  const waiting = sorter.waiting.filter(now);
   const n = waiting.length;
   if (n && !assistant.hasKey) {
-    if (n && waiting[n - 1].at >= ui.since) parts.push(`<p class="home-note">Saved to your list, as you typed it.</p>`);
+    parts.push('<p class="home-note">Saved to your list, in your words.</p>');
     parts.push(`<div class="choices"><button data-act="claude-connect">Connect Claude to sort ${n === 1 ? 'it' : 'them'} for you</button></div>`);
   } else if (n && sorter.trouble) {
     const t = sorter.trouble;
@@ -1115,32 +1118,36 @@ function homeAfter() {
   if (asks.length) {
     parts.push(`<button class="line" data-act="ask" data-entry="${esc(asks[0].id)}"><strong>${plural(asks.length, 'quick question')}</strong><span>${esc(clipped(asks[0].said))}</span></button>`);
   }
-  const last = [...sorter.entries].reverse().find((e) => (e.state === 'filed' && !e.seen) || (e.problem && e.at >= ui.since));
+  const last = [...sorter.entries].reverse().find((e) => now(e) && ((e.state === 'filed' && !e.seen) || e.problem));
   parts.push(changesHtml());
   if (last && last.state === 'filed') parts.push(receiptHtml(last));
-  else if (last) parts.push(`<p class="home-note">Saved as you typed it. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
+  else if (last) parts.push(`<p class="home-note">Saved in your words. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
   if (ui.dumpError) parts.unshift(`<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.dumpError)}</p>`);
   return parts.join('');
 }
 
-const talkInner = () => `${MIC}<span>${ui.talking ? 'Listening… tap when done' : 'Talk'}</span>`;
+const goInner = () => (ui.talking ? `${MIC}<span>Listening</span>` : 'Làm Gì');
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
   const pill = store.trouble || model.audit.homeless.length ? statusPill() : '';
-  return `${pill}<button class="home-list" data-act="view" data-view="now">My list</button>`;
+  return `${pill}<button class="home-list" data-act="view" data-view="now" aria-label="My list" title="My list">${LIST}</button>`;
 };
 
-// Something from this visit that Home has to show: then it opens by itself when the person comes back to it.
-const homeNews = () => sorter.changes.length > 0
-  || sorter.entries.some((e) => e.at >= ui.since && (e.problem || ['new', 'asking'].includes(e.state) || (e.state === 'filed' && !e.seen)));
-
-// The first thing the app shows: one button. A tap, or just starting to type, opens the box.
-const viewStart = () => '<main id="main" class="home-start"><button id="home-open" data-act="home-open">Làm Gì</button></main>';
-function openHome() {
-  ui.homeOpen = true;
-  render();
-  $('#dump').focus(); // within the tap itself, or a phone does not bring up the keyboard
+// The one tap on Home: it listens right away. Where the browser cannot listen, it gets ready to type,
+// and the keyboard of a phone has a microphone of its own.
+function homeGo() {
+  if (!Speech || ui.noVoice) {
+    $('#dump').focus();
+    return;
+  }
+  if (window.matchMedia('(pointer: coarse)').matches) $('#dump').blur(); // the keyboard makes way for talking
+  dumpTalk();
 }
+// While the box has the cursor on a phone, Home is drawn smaller. A tap on a button must not take the cursor
+// away first: everything would move under the finger and the tap would miss.
+document.addEventListener('mousedown', (e) => {
+  if (e.target.closest('.home button') && document.activeElement && document.activeElement.id === 'dump') e.preventDefault();
+});
 
 function viewHome() {
   return `
@@ -1148,9 +1155,10 @@ function viewHome() {
       <header class="home-bar" id="home-top">${homeTop()}</header>
       <main id="main">
         <form id="dump-form" autocomplete="off">
-          <textarea id="dump" rows="1" aria-label="What’s on your mind?" enterkeyhint="send" autocapitalize="sentences"></textarea>
-          <div class="home-row">
-            ${Speech ? `<button type="button" class="home-talk${ui.talking ? ' is-on' : ''}" id="dump-talk" data-act="dump-talk" aria-pressed="${ui.talking}">${talkInner()}</button>` : ''}
+          <button type="button" id="home-go" data-act="home-go">${goInner()}</button>
+          <div class="home-line">
+            ${PENCIL}
+            <textarea id="dump" rows="1" aria-label="What’s on your mind?" enterkeyhint="send" autocapitalize="sentences"></textarea>
             <button class="primary" type="submit">Save</button>
           </div>
         </form>
@@ -1171,12 +1179,9 @@ function patchHome() {
   };
   put('#home-top', homeTop());
   put('#home-after', homeAfter());
-  const talk = $('#dump-talk');
-  if (talk) {
-    talk.classList.toggle('is-on', ui.talking);
-    talk.setAttribute('aria-pressed', String(ui.talking));
-    put('#dump-talk', talkInner());
-  }
+  $('#home-go').classList.toggle('is-on', ui.talking);
+  $('#home-go').setAttribute('aria-pressed', String(ui.talking));
+  put('#home-go', goInner());
 }
 
 // The box grows with what is in it.
@@ -1257,6 +1262,7 @@ function dumpTalk() {
           end('');
           return;
         }
+        if (code === 'service-not-allowed') ui.noVoice = true;
         end(MIC_PROBLEMS[code] || 'Voice did not work this time. You can still type.');
         return;
       }
@@ -1737,14 +1743,13 @@ function render({ background = false } = {}) {
   const html = ui.view === 'home' ? 'home' : frame(views[ui.view]());
   const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || askHtml() || fixHtml() || sheetHtml();
   if (ui.view === 'home') {
-    if (ui.dump.trim() || ui.talking || ui.dumpError) ui.homeOpen = true;
-    if (!ui.homeOpen) {
-      if (!$('#home-open')) app.innerHTML = viewStart();
-    } else if ($('#dump')) patchHome();
-    else {
+    if (!$('#dump')) {
       app.innerHTML = viewHome();
       setDump(ui.dump);
+      // With a real keyboard there is nothing to tap first. On a phone this would bring its keyboard up unasked.
+      if (!over && window.matchMedia('(hover: hover) and (pointer: fine)').matches) $('#dump').focus({ preventScroll: true });
     }
+    patchHome();
   }
   // A sync that changed nothing on screen leaves the page alone, so it cannot
   // swallow a tap, move the scroll or close something that was open.
@@ -1786,11 +1791,8 @@ document.addEventListener('click', (e) => {
       render();
       window.scrollTo(0, 0);
       break;
-    case 'home-open':
-      openHome();
-      break;
-    case 'dump-talk':
-      dumpTalk();
+    case 'home-go':
+      homeGo();
       break;
     case 'sort-undo':
       sorter.undo(el.dataset.entry);
@@ -2006,7 +2008,6 @@ document.addEventListener('click', (e) => {
         sorter.clear();
         setDump('');
         ui.addDraft = '';
-        ui.homeOpen = false;
         ui.ask = null;
         ui.fix = null;
         go('home');
@@ -2275,9 +2276,9 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-  // On a computer there is no need to tap first: the letter lands in the box that opens under it.
-  if ($('#home-open') && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
-    openHome();
+  // On Home whatever is typed lands in the box, wherever the cursor was.
+  if (!typing && $('#dump') && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
+    $('#dump').focus();
     return;
   }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix) return;
@@ -2351,7 +2352,6 @@ function look() {
   if (leftAt && Date.now() - leftAt > 20 * 60000) {
     sorter.seen();
     ui.since = Date.now();
-    ui.homeOpen = false;
     render({ background: true });
   }
   leftAt = 0;
