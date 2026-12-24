@@ -8,7 +8,7 @@ Làm Gì is a static web app. It has no server of its own. Tasks stay in Todoist
 
 | Screen | What it is for |
 |---|---|
-| Home | One box and one Talk button. Type or say what is on your mind; Claude works out what it is and files it. |
+| Home | One button, Làm Gì. It opens a box: type or say what is on your mind; Claude works out what it is and files it. |
 | Now | The top 3 tasks for today, ranked, each with the reason it ranks there. Deep work is listed apart. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |

@@ -75,6 +75,7 @@ const ui = {
   asked: new Set(), // questions that already popped up once
   told: new Set(), // thoughts whose place was already said in a short message
   addDraft: '', // the words in the Add box on the lists
+  homeOpen: false, // Home is one button until it is tapped
   fix: null, // the filed thing being put right
   allLessons: false,
   restOpen: false,
@@ -1007,6 +1008,7 @@ function go(view, { push = true } = {}) {
     stopHearing();
   }
   ui.view = view;
+  if (view === 'home') ui.homeOpen = homeNews();
   ui.open.clear();
   if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
 }
@@ -1093,8 +1095,20 @@ const talkInner = () => `${MIC}<span>${ui.talking ? 'Listening… tap when done'
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
   const pill = store.trouble || store.failed.length || model.audit.homeless.length ? statusPill() : '';
-  return `<span class="home-name">Làm Gì</span>${pill}<button class="home-list" data-act="view" data-view="now">My list</button>`;
+  return `${pill}<button class="home-list" data-act="view" data-view="now">My list</button>`;
 };
+
+// Something from this visit that Home has to show: then it opens by itself when the person comes back to it.
+const homeNews = () => sorter.changes.length > 0
+  || sorter.entries.some((e) => e.at >= ui.since && (e.problem || ['new', 'asking'].includes(e.state) || (e.state === 'filed' && !e.seen)));
+
+// The first thing the app shows: one button. A tap, or just starting to type, opens the box.
+const viewStart = () => '<main id="main" class="home-start"><button id="home-open" data-act="home-open">Làm Gì</button></main>';
+function openHome() {
+  ui.homeOpen = true;
+  render();
+  $('#dump').focus(); // within the tap itself, or a phone does not bring up the keyboard
+}
 
 function viewHome() {
   return `
@@ -1102,8 +1116,7 @@ function viewHome() {
       <header class="home-bar" id="home-top">${homeTop()}</header>
       <main id="main">
         <form id="dump-form" autocomplete="off">
-          <h1><label for="dump">What’s on your mind?</label></h1>
-          <textarea id="dump" rows="1" placeholder="Type it however it comes out" enterkeyhint="send" autocapitalize="sentences"></textarea>
+          <textarea id="dump" rows="1" aria-label="What’s on your mind?" enterkeyhint="send" autocapitalize="sentences"></textarea>
           <div class="home-row">
             ${Speech ? `<button type="button" class="home-talk${ui.talking ? ' is-on' : ''}" id="dump-talk" data-act="dump-talk" aria-pressed="${ui.talking}">${talkInner()}</button>` : ''}
             <button class="primary" type="submit">Save</button>
@@ -1686,7 +1699,10 @@ function render({ background = false } = {}) {
   const html = ui.view === 'home' ? 'home' : frame(views[ui.view]());
   const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || askHtml() || fixHtml() || sheetHtml();
   if (ui.view === 'home') {
-    if ($('#dump')) patchHome();
+    if (ui.dump.trim() || ui.talking || ui.dumpError) ui.homeOpen = true;
+    if (!ui.homeOpen) {
+      if (!$('#home-open')) app.innerHTML = viewStart();
+    } else if ($('#dump')) patchHome();
     else {
       app.innerHTML = viewHome();
       setDump(ui.dump);
@@ -1731,6 +1747,9 @@ document.addEventListener('click', (e) => {
       go(el.dataset.view);
       render();
       window.scrollTo(0, 0);
+      break;
+    case 'home-open':
+      openHome();
       break;
     case 'dump-talk':
       dumpTalk();
@@ -1951,6 +1970,7 @@ document.addEventListener('click', (e) => {
         sorter.clear();
         setDump('');
         ui.addDraft = '';
+        ui.homeOpen = false;
         ui.ask = null;
         ui.fix = null;
         go('home');
@@ -2228,6 +2248,11 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  // On a computer there is no need to tap first: the letter lands in the box that opens under it.
+  if ($('#home-open') && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
+    openHome();
+    return;
+  }
   if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix) return;
   if (e.key === 'n' || e.key === '/') {
     e.preventDefault();
@@ -2276,8 +2301,9 @@ async function start() {
   if (shared && store.signedIn) {
     actions.capture(shared);
     history.replaceState(null, '', location.pathname);
-  } else if (params.has('capture') && ($('#dump') || $('#capture'))) {
-    ($('#dump') || $('#capture')).focus();
+  } else if (params.has('capture') && store.signedIn) {
+    if (ui.view === 'home') openHome();
+    else $('#capture').focus();
   } else if (params.has('claude') && store.signedIn) {
     // The "Tell Claude" shortcut on the app icon.
     history.replaceState(null, '', location.pathname);
@@ -2298,6 +2324,8 @@ function look() {
   if (leftAt && Date.now() - leftAt > 20 * 60000) {
     sorter.seen();
     ui.since = Date.now();
+    ui.homeOpen = false;
+    render({ background: true });
   }
   leftAt = 0;
   lastLook = Date.now();

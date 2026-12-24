@@ -178,7 +178,7 @@ function fakeTodoist() {
 
 const traffic = new WeakMap();
 
-async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390, view = 'now' } = {}) {
+async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390, view = 'now', start = false } = {}) {
   const ctx = await browser.newContext({ viewport: { width, height: 844 } });
   await ctx.route('https://api.todoist.com/**', api.handle);
   if (gh) await ctx.route('https://api.github.com/**', gh.handle);
@@ -208,8 +208,11 @@ async function open(api, { signIn = true, gh = null, claude = null, init = null,
   if (signIn) {
     await page.fill('#token', api.token);
     await page.click('#signin-form button[type="submit"]');
-    if (view === 'home') await page.waitForSelector('#dump');
-    else {
+    // Home is one button. Most tests are about what comes after the tap.
+    if (view === 'home') {
+      await page.waitForSelector('#home-open');
+      if (!start) await page.click('#home-open');
+    } else {
       await page.waitForSelector('.tabs');
       await page.click('[data-mode="all"]');
     }
@@ -1575,6 +1578,7 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
   await page.keyboard.press('Escape');
 
   // The key can be removed from the device in Settings.
+  await page.click('#home-open');
   await page.click('.home-list');
   await page.click('.tab[data-view="ledger"]');
   assert.match(await page.locator('#claude-box').innerText(), /On for this device/);
@@ -1814,7 +1818,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   assert.match(await page.locator('.thoughts').innerText(), /Thoughts kept for later[\s\S]*Learn to bake/);
   await page.goBack();
   await page.goBack();
-  await page.waitForSelector('#dump');
+  await page.waitForSelector('#home-open');
   assert.equal(await page.locator('.receipt').count(), 0, 'Home is empty again');
   assert.deepEqual(errors, []);
   await ctx.close();
@@ -1964,6 +1968,24 @@ test('talking on Home carries on through a pause and saves when the person is do
   await ctx.close();
 });
 
+test('the first page is one button that says Làm Gì, and a tap or a key opens the box', async () => {
+  const api = fakeTodoist();
+  const { ctx, page, errors } = await open(api, { view: 'home', start: true });
+  assert.equal((await page.locator('body').innerText()).trim(), 'Làm Gì', 'no other words');
+  assert.equal(await page.locator('button:visible, a:visible, input:visible, textarea:visible').count(), 1);
+  await page.click('#home-open');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'ready to type');
+  await page.click('.home-list');
+  await page.click('.tab[data-view="home"]');
+  assert.equal(await page.locator('#home-open').isVisible(), true, 'back to the button');
+  await page.keyboard.type('call the bank');
+  assert.equal(await page.inputValue('#dump'), 'call the bank', 'no letter is lost');
+  await page.fill('#dump', '');
+  assert.equal(await page.locator('#dump').isVisible(), true, 'an empty box stays open');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('half a thought is still in the box after the app was closed', async () => {
   const api = fakeTodoist();
   const { ctx, page, errors } = await open(api, { view: 'home' });
@@ -1974,7 +1996,7 @@ test('half a thought is still in the box after the app was closed', async () => 
   await page.press('#dump', 'Enter');
   await settle(page);
   await page.reload();
-  await page.waitForSelector('#dump');
+  await page.click('#home-open');
   assert.equal(await page.inputValue('#dump'), '', 'gone once it is saved');
   assert.deepEqual(api.items.map((t) => t.content), ['half a thou']);
   assert.deepEqual(errors, []);
@@ -2012,7 +2034,7 @@ test('with no connection a thought is kept, survives a reload, and is sorted onc
   await page.press('#dump', 'Enter');
   await page.waitForFunction(() => /sorted when you are back online/.test(document.querySelector('#home-after').innerText), null, { timeout: 20000 });
   await page.reload();
-  await page.waitForSelector('#dump');
+  await page.waitForSelector('#home-open');
   api.offline = false;
   claude.offline = false;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -2115,7 +2137,7 @@ test('a second window open on the same device does not file a thought again', as
   await page.press('#dump', 'Enter');
   const second = await ctx.newPage();
   await second.goto(base);
-  await second.waitForSelector('#dump');
+  await second.waitForSelector('#home-open');
   await page.waitForSelector('.receipt');
   await settle(page);
   await second.waitForTimeout(1200);
@@ -2162,6 +2184,10 @@ for (const width of [320, 390, 1280]) {
       assert.deepEqual(r, { wide: 0, small: [] }, where);
     };
     await check('empty');
+    await page.click('.home-list');
+    await page.click('.tab[data-view="home"]');
+    await check('button');
+    await page.click('#home-open');
     await page.fill('#dump', 'averyveryveryveryveryveryveryveryverylongwordwithoutanyspaces and more');
     await check('typing');
     await page.press('#dump', 'Enter');
