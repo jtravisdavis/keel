@@ -1,7 +1,7 @@
 {
   "name": "Làm Gì",
   "short_name": "Làm Gì",
-  "description": "One screen that says what to do now, and proof that nothing is lost.",
+  "description": "Put down what is on your mind. It gets sorted, and nothing is lost.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

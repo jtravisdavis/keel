@@ -1,4 +1,4 @@
-// End-to-end checks in a real browser, against a stand-in for Todoist.
+// End-to-end checks in a real browser, against a stand-in for GitHub, where the task sheet lives.
 // They prove the promise the app makes: nothing typed or changed here is lost.
 
 import test, { before, after } from 'node:test';
@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { fakeGitHub, fakeTodoist } from './fake-github.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,7 +32,9 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, r));
   base = `http://localhost:${server.address().port}/`;
-  browser = await chromium.launch();
+  // The browser can reach this computer and nothing else. A request that slips past the stand-ins below
+  // (one sent with keepalive while a page reloads can) must fail here, never arrive at a real service.
+  browser = await chromium.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'] });
 });
 
 after(async () => {
@@ -47,131 +50,67 @@ const day = (offset = 0) => {
 };
 
 const nextMonth = (date) => {
-  const d = new Date(`${date.slice(0, 10)}T00:00:00`);
-  d.setMonth(d.getMonth() + 1);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const [y, m, d] = date.slice(0, 10).split('-').map(Number);
+  const last = new Date(y, m + 1, 0).getDate();
+  const next = new Date(y, m, Math.min(d, last));
+  return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`;
 };
 
-// A small in-memory Todoist. It records every request so tests can inspect them.
-function fakeTodoist() {
-  let n = 0;
-  let version = 0;
-  const items = [];
-  const seenUuids = new Set();
-  const api = { items, requests: [], offline: false, loseNextReply: false, refuse: null, hideFromQuick: new Set(), token: 'good-token', userId: 'u1', slowPull: 0, failSync: false };
-  const stamp = (t) => {
-    version += 1;
-    t._v = version;
-    t.updated_at = new Date().toISOString();
-  };
-  api.add = (content, o = {}) => {
-    const t = {
-      id: `id${(n += 1)}`,
-      content,
-      description: o.description || '',
-      labels: o.labels || [],
-      due: o.day === undefined ? null : { date: o.day, string: o.every || '', is_recurring: Boolean(o.every), lang: 'en' },
-      deadline: null,
-      duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-      priority: o.priority || 1,
-      parent_id: o.parent || null,
-      checked: false,
-      is_deleted: false,
-      added_at: new Date(Date.now() - 5 * 86400000).toISOString(),
-    };
-    stamp(t);
-    items.push(t);
-    return t;
-  };
-  api.open = () => items.filter((t) => !t.checked && !t.is_deleted);
-  const clean = (t) => {
-    const { _v, ...rest } = t;
-    return rest;
-  };
+const CORS = {
+  'access-control-allow-origin': '*',
+  // The only headers GitHub lets a web page send that this app uses.
+  'access-control-allow-headers': 'Authorization, Content-Type, If-Match, If-None-Match, X-Requested-With, X-GitHub-Api-Version, Accept',
+  'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE',
+  'access-control-expose-headers': 'ETag',
+};
 
-  api.handle = async (route) => {
+// The stand-in GitHub, wired to the browser. A task that was added can be looked at as it is in the sheet right now.
+function fakeSheet(options) {
+  const api = fakeGitHub(options);
+  const { add } = api;
+  api.lag = 0; // a slow connection: how long each read takes
+  api.add = (content, o) => {
+    const { id } = add(content, o);
+    return new Proxy({}, { get: (_, key) => (key === 'id' ? id : (api.rows().get(id) || {})[key]) });
+  };
+  api.settings = () => JSON.parse(api.files.get('settings.json').text);
+  api.route = async (route) => {
     const req = route.request();
-    const url = new URL(req.url());
-    const headers = req.headers();
-    // The same rule the real Todoist applies to browsers: only these two headers may be sent.
-    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'Authorization,Content-Type', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS' };
-    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (api.offline) return route.abort('internetdisconnected');
-    const body = req.postData() ? JSON.parse(req.postData()) : null;
-    api.requests.push({ path: url.pathname, body, auth: headers.authorization });
-    const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (headers.authorization !== `Bearer ${api.token}`) return json(401, { error: 'bad token' });
-
-    if (url.pathname === '/api/v1/sync') {
-      if (body.commands) {
-        const out = { sync_status: {}, temp_id_mapping: {} };
-        for (const cmd of body.commands) {
-          if (api.refuse && api.refuse(cmd)) {
-            out.sync_status[cmd.uuid] = { error: 'Invalid argument value', error_code: 20, http_code: 400 };
-            continue;
-          }
-          if (!seenUuids.has(cmd.uuid)) {
-            seenUuids.add(cmd.uuid);
-            if (cmd.type === 'item_add') {
-              const t = api.add(cmd.args.content, { labels: cmd.args.labels, day: cmd.args.due ? cmd.args.due.date : undefined });
-              t.added_at = new Date().toISOString();
-              api.tempMap = { ...(api.tempMap || {}), [cmd.temp_id]: t.id };
-            } else if (cmd.type === 'item_update') {
-              const t = items.find((x) => x.id === cmd.args.id);
-              if (t) {
-                const { id, ...changes } = cmd.args;
-                if (changes.due) changes.due = { string: '', is_recurring: false, lang: 'en', ...changes.due };
-                Object.assign(t, changes);
-                stamp(t);
-              }
-            }
-          }
-          if (cmd.temp_id && api.tempMap && api.tempMap[cmd.temp_id]) out.temp_id_mapping[cmd.temp_id] = api.tempMap[cmd.temp_id];
-          out.sync_status[cmd.uuid] = 'ok';
-        }
-        return json(200, out);
-      }
-      // A slow connection, or a Todoist that answers with an error.
-      if (api.slowPull) await new Promise((r) => setTimeout(r, api.slowPull));
-      if (api.failSync) return json(400, { error: 'Sync is broken' });
-      const full = body.sync_token === '*';
-      const since = full ? 0 : Number(body.sync_token);
-      const changed = full ? api.open() : items.filter((t) => t._v > since && !api.hideFromQuick.has(t.id));
-      return json(200, { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [], ...(full ? { user: { id: api.userId } } : {}) });
-    }
-    const m = url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/(close|reopen)$/);
-    if (m) {
-      const t = items.find((x) => x.id === m[1]);
-      if (!t) return json(404, { error: 'not found' });
-      if (m[2] === 'close') {
-        if (t.due && t.due.is_recurring) t.due = { ...t.due, date: nextMonth(t.due.date) };
-        else t.checked = true;
-      } else t.checked = false;
-      stamp(t);
-      if (api.loseNextReply) {
-        // Todoist did the work but the answer never arrived.
-        api.loseNextReply = false;
-        return route.abort('connectionreset');
-      }
-      return route.fulfill({ status: 204, headers: cors });
-    }
-    return json(404, { error: 'unknown' });
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+    if (api.lag && req.method() === 'GET') await new Promise((done) => setTimeout(done, api.lag));
+    const h = req.headers();
+    const url = new URL(req.url());
+    const answer = await api.handle({ method: req.method(), path: url.pathname, query: url.search, auth: h.authorization, etag: h['if-none-match'], body: req.postData() ? JSON.parse(req.postData()) : null });
+    if (!answer) return route.abort('connectionreset');
+    return route.fulfill({ status: answer.status, headers: { ...CORS, ...answer.headers, 'content-type': 'application/json' }, body: answer.data ? JSON.stringify(answer.data) : '' });
   };
   return api;
 }
 
+// The Todoist account of before. It fails the test when the app tries to change anything there.
+function todoistRoute(td) {
+  return async (route) => {
+    const req = route.request();
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+    const answer = td.handle({ path: new URL(req.url()).pathname, auth: req.headers().authorization, body: JSON.parse(req.postData()) });
+    if (!answer) return route.abort('internetdisconnected');
+    return route.fulfill({ status: answer.status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(answer.data) });
+  };
+}
+
 const traffic = new WeakMap();
 
-async function open(api, { signIn = true, gh = null, claude = null, init = null, width = 390 } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height: 844 } });
-  await ctx.route('https://api.todoist.com/**', api.handle);
-  if (gh) await ctx.route('https://api.github.com/**', gh.handle);
+async function open(api, { signIn = true, todoist = null, claude = null, init = null, width = 390, view = 'now', touch = false } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height: 844 }, ...(touch ? { isMobile: true, hasTouch: true } : {}) });
+  await ctx.route('https://api.github.com/**', api.route);
+  if (todoist) await ctx.route('https://api.todoist.com/**', todoistRoute(todoist));
   if (claude) await ctx.route('https://api.anthropic.com/**', claude.handle);
   if (init) await ctx.addInitScript(init);
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  // Count the requests to Todoist and GitHub that are on their way, so settle() can wait for them.
+  // Count the requests that are on their way, so settle() can wait for them.
   const t = { open: 0, last: Date.now() };
   traffic.set(page, t);
   const counts = (r) => r.url().startsWith('https://api.');
@@ -187,12 +126,17 @@ async function open(api, { signIn = true, gh = null, claude = null, init = null,
   });
   page.on('requestfinished', ended);
   page.on('requestfailed', ended);
-  await page.goto(base);
+  // The app opens on Home. Tests about the lists go straight to theirs, as a bookmark would.
+  await page.goto(view === 'home' ? base : `${base}#${view}`);
   if (signIn) {
     await page.fill('#token', api.token);
     await page.click('#signin-form button[type="submit"]');
-    await page.waitForSelector('.tabs');
-    await page.click('[data-mode="all"]');
+    if (view === 'home') {
+      await page.waitForSelector('#dump');
+    } else {
+      await page.waitForSelector('.tabs');
+      await page.click('[data-mode="all"]');
+    }
   }
   return { ctx, page, errors };
 }
@@ -208,9 +152,23 @@ const settle = async (page) => {
   }
 };
 const pill = (page) => page.locator('.pill').innerText();
+const waiting = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v2') || '[]').length);
+const tokenOn = (page) => page.evaluate(() => (JSON.parse(localStorage.getItem('keel.gh.v1')) || {}).token);
+
+test('the test browser cannot reach a real service', async () => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.goto(base);
+  for (const host of ['api.todoist.com', 'api.github.com', 'api.anthropic.com']) {
+    const failed = page.waitForEvent('requestfailed');
+    await page.evaluate((h) => fetch(`https://${h}/`).catch(() => null), host);
+    assert.match((await failed).failure().errorText, /ERR_(NAME_NOT_RESOLVED|PROXY_CONNECTION_FAILED)/, host);
+  }
+  await ctx.close();
+});
 
 test('connects with the token and accounts for every open task', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Reply to Dana', { day: day(0), labels: ['work'] });
   api.add('Pay rent', { day: day(0), labels: ['personal'] });
   api.add('Carried task', { day: day(-3), labels: ['work'] });
@@ -219,8 +177,8 @@ test('connects with the token and accounts for every open task', async () => {
   api.add('Loose note');
   api.add('Waiting on Lena', { day: day(2), labels: ['work', 'waiting'] });
   const { ctx, page, errors } = await open(api);
-  assert.equal(api.requests[0].auth, 'Bearer good-token');
-  assert.equal(api.requests[0].body.sync_token, '*');
+  assert.ok(api.requests.length && api.requests.every((r) => r.auth === 'Bearer github_pat_good'));
+  assert.equal(api.writes().length, 0, 'looking at the list writes nothing');
   assert.match(await pill(page), /All 7 in place/);
   await page.click('.tab[data-view="ledger"]');
   assert.equal(await page.locator('.statement .big').innerText(), '7');
@@ -231,25 +189,24 @@ test('connects with the token and accounts for every open task', async () => {
 });
 
 test('a wrong token is refused with a plain message and nothing is stored', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const { ctx, page } = await open(api, { signIn: false });
   await page.fill('#token', 'wrong');
   await page.click('#signin-form button[type="submit"]');
   await page.waitForSelector('.warn-text');
-  assert.match(await page.locator('.warn-text').innerText(), /did not accept the key/);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), null);
+  assert.match(await page.locator('.warn-text').innerText(), /did not accept that token/);
+  assert.equal(await tokenOn(page), undefined);
   await ctx.close();
 });
 
-test('finishing a task closes it in Todoist once, and Undo brings it back', async () => {
-  const api = fakeTodoist();
+test('finishing a task closes it in the sheet once, and Undo brings it back', async () => {
+  const api = fakeSheet();
   const t = api.add('Reply to Dana', { day: day(0), labels: ['work'] });
   api.add('Second task', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click(`[data-row="${t.id}"] .lead-actions [data-act="done"]`);
   await settle(page);
-  const closes = api.requests.filter((r) => r.path.endsWith('/close'));
-  assert.equal(closes.length, 1);
+  assert.equal(api.writes().length, 1);
   assert.equal(t.checked, true);
   assert.match(await pill(page), /All 1 in place/);
   await page.click('[data-act="undo"]');
@@ -259,8 +216,8 @@ test('finishing a task closes it in Todoist once, and Undo brings it back', asyn
   await ctx.close();
 });
 
-test('a captured task reaches Todoist with a side and a date, and survives a reload', async () => {
-  const api = fakeTodoist();
+test('a captured task reaches the sheet with a side and a date, and survives a reload', async () => {
+  const api = fakeSheet();
   api.add('Existing', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-mode="personal"]');
@@ -268,7 +225,7 @@ test('a captured task reaches Todoist with a side and a date, and survives a rel
   await page.press('#capture', 'Enter');
   await settle(page);
   const added = api.items.find((t) => t.content === 'Pickup laundry');
-  assert.ok(added, 'Todoist has the task');
+  assert.ok(added, 'the sheet has the task');
   assert.deepEqual(added.labels, ['personal']);
   assert.equal(added.due.date, day(0), 'it always gets a date so it comes back');
   await page.reload();
@@ -279,7 +236,7 @@ test('a captured task reaches Todoist with a side and a date, and survives a rel
 });
 
 test('offline: changes wait on the device, survive a reload, then send exactly once', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const first = api.add('Finish me offline', { day: day(0), labels: ['work'] });
   api.add('Stay', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
@@ -304,75 +261,74 @@ test('offline: changes wait on the device, survive a reload, then send exactly o
   assert.equal(api.items.filter((t) => t.content === 'Thought while offline').length, 1, 'sent exactly once');
   assert.equal(first.checked, true);
   assert.match(await pill(page), /All 2 in place/);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  assert.equal(await waiting(page), 0);
   await ctx.close();
 });
 
-test('a change Todoist refuses is kept in the Ledger, not dropped', async () => {
-  const api = fakeTodoist();
+test('a token that may read but not write is reported, and the change waits here', async () => {
+  const api = fakeSheet();
   api.add('Existing', { day: day(0), labels: ['work'] });
-  api.refuse = (cmd) => cmd.type === 'item_add';
   const { ctx, page } = await open(api);
-  await page.fill('#capture', 'Refused thought');
+  api.readOnly = true;
+  await page.fill('#capture', 'Not written yet');
   await page.press('#capture', 'Enter');
   await settle(page);
-  assert.match(await pill(page), /1 change refused/);
+  assert.match(await pill(page), /GitHub token stopped working/);
   await page.click('.pill');
-  assert.match(await page.locator('.failed').innerText(), /Add "Refused thought"/);
-  api.refuse = null;
-  await page.click('[data-act="retry"]');
-  await settle(page);
-  assert.equal(api.items.filter((t) => t.content === 'Refused thought').length, 1, 'Try again sends it');
+  assert.match(await page.locator('.trouble').innerText(), /1 change made here is saved[\s\S]*may not change this repository/);
+  api.readOnly = false; // the token was given write access on GitHub, so the same one works now
+  await page.fill('#rekey-form input[name="token"]', api.token);
+  await page.press('#rekey-form input[name="token"]', 'Enter');
+  await page.waitForSelector('.trouble', { state: 'detached' });
+  assert.equal(api.items.filter((t) => t.content === 'Not written yet').length, 1);
   assert.match(await pill(page), /All 2 in place/);
   await ctx.close();
 });
 
-test('a full recount finds a task the quick updates missed', async () => {
-  const api = fakeTodoist();
+test('"Check again now" reads the sheet afresh and says what it holds', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
-  const hidden = api.add('Added elsewhere and missed', { day: day(0), labels: ['work'] });
-  api.hideFromQuick.add(hidden.id);
-  await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await settle(page);
-  assert.match(await pill(page), /All 1 in place/, 'the quick update did not see it');
   await page.click('.pill');
+  assert.match(await page.locator('.ledger-top').innerText(), /Sheet checked just now: 1 open there/);
+  api.add('Typed into the sheet by hand', { day: day(0), labels: ['work'] });
   await page.click('[data-act="recount"]');
   await settle(page);
+  assert.match(await page.locator('#toast').innerText(), /Checked\./);
+  assert.match(await page.locator('.ledger-top').innerText(), /2 open there/);
   assert.match(await pill(page), /All 2 in place/);
-  assert.match(await page.locator('.log').innerText(), /Corrected 1/);
   await ctx.close();
 });
 
 test('a repeating task is never finished twice when the answer is lost', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
   api.add('Other', { day: day(0), labels: ['personal'] });
   const { ctx, page } = await open(api);
+  await settle(page);
   api.loseNextReply = true;
   await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
   await settle(page);
   const once = rent.due.date;
-  assert.equal(once, nextMonth(day(0)), 'Todoist moved it to next month');
+  assert.equal(once, nextMonth(day(0)), 'the change arrived, only its answer was lost');
   assert.match(await pill(page), /Offline\. 1 change saved here/);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await settle(page);
   assert.equal(rent.due.date, once, 'the retry did not move it a second month');
-  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  assert.equal(await waiting(page), 0);
   await page.click('.tab[data-view="ahead"]');
   assert.equal(await page.locator('.title', { hasText: 'Pay rent' }).count(), 1, 'it shows again on its next date');
   await ctx.close();
 });
 
 test('a double tap on Done finishes a repeating task once, and Undo still works', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
   api.add('Other', { day: day(0), labels: ['personal'] });
   const { ctx, page } = await open(api);
   await page.dblclick(`[data-row="${rent.id}"] [data-act="done"]`);
   await settle(page);
-  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one tap counted');
+  assert.equal(api.writes().length, 1, 'one tap counted');
   assert.equal(rent.due.date, nextMonth(day(0)), 'it moved one month, not two');
   await page.click('[data-act="undo"]');
   await settle(page);
@@ -380,17 +336,15 @@ test('a double tap on Done finishes a repeating task once, and Undo still works'
   await ctx.close();
 });
 
-test('a double tap on Drop sends one label change and one close, and Undo still works', async () => {
-  const api = fakeTodoist();
+test('a double tap on Drop drops it once, and Undo still works', async () => {
+  const api = fakeSheet();
   const t = api.add('Maybe someday', { day: day(0), labels: ['work'] });
   api.add('Other', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click(`[data-row="${t.id}"] [data-act="toggle"]`);
   await page.dblclick(`[data-row="${t.id}"] .detail [data-act="drop"]`);
   await settle(page);
-  const updates = api.requests.filter((r) => r.path.endsWith('/sync') && r.body && r.body.commands && r.body.commands[0].type === 'item_update');
-  assert.equal(updates.length, 1, 'one label change');
-  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one close');
+  assert.equal(api.writes().length, 1, 'one new version of the sheet');
   assert.equal(t.checked, true);
   assert.equal(t.labels.includes('dropped'), true);
   await page.click('[data-act="undo"]');
@@ -400,54 +354,53 @@ test('a double tap on Drop sends one label change and one close, and Undo still 
   await ctx.close();
 });
 
-test('a task typed while a recount is running stays on the screen and reaches Todoist', async () => {
-  const api = fakeTodoist();
+test('a task typed while a recount is running stays on the screen and reaches the sheet', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('.pill');
-  api.slowPull = 1200;
+  api.lag = 1200;
   await page.click('[data-act="recount"]');
   await page.click('.tab[data-view="now"]');
   await page.fill('#capture', 'Typed during the recount');
   await page.press('#capture', 'Enter');
   assert.equal(await page.locator('.title', { hasText: 'Typed during the recount' }).count(), 1, 'shown at once');
   assert.equal(api.items.some((t) => t.content === 'Typed during the recount'), false, 'the recount is still running');
-  api.slowPull = 0;
+  api.lag = 0;
   await page.waitForTimeout(2200);
   assert.equal(await page.locator('.title', { hasText: 'Typed during the recount' }).count(), 1, 'still shown after the recount');
   assert.equal(api.items.filter((t) => t.content === 'Typed during the recount').length, 1, 'sent without waiting for another visit');
   assert.match(await pill(page), /All 2 in place/);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  assert.equal(await waiting(page), 0);
   await ctx.close();
 });
 
 test('a sync that fails shows a warning, never "all in place"', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   assert.match(await pill(page), /All 1 in place/);
-  api.failSync = true;
+  api.fail = 400;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await settle(page);
   assert.match(await pill(page), /Sync problem\. Showing your saved copy/);
   assert.equal(await page.locator('.title', { hasText: 'Known' }).count(), 1, 'the saved copy is still there');
   // Opened again while the first sync is still on its way: the warning is there from the start.
-  api.slowPull = 1500;
+  api.lag = 1500;
   await page.reload();
   await page.waitForSelector('.tabs');
   assert.match(await pill(page), /Sync problem/, 'no "all in place" after a reload');
-  api.slowPull = 0;
+  api.lag = 0;
   await page.waitForTimeout(1900);
   assert.match(await pill(page), /Sync problem/);
 
   await page.click('.pill');
   assert.match(await page.locator('.trouble').innerText(), /Sync problem/);
   assert.match(await page.locator('#trouble-detail').innerText(), /400/);
-  assert.doesNotMatch(await page.locator('#trouble-detail').innerText(), /refused the change/, 'a failed read is not called a refused change');
   await page.click('[data-act="sync-retry"]');
   await settle(page);
   assert.match(await page.locator('#toast').innerText(), /Still not syncing/, 'a retry that fails says so');
-  api.failSync = false;
+  api.fail = 0;
   await page.click('[data-act="sync-retry"]');
   await settle(page);
   assert.match(await pill(page), /All 1 in place/);
@@ -456,41 +409,41 @@ test('a sync that fails shows a warning, never "all in place"', async () => {
 });
 
 test('a key that stops working is replaced without losing what was waiting', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   api.token = 'new-token'; // the old key was revoked
   await page.fill('#capture', 'Typed with a dead key');
   await page.press('#capture', 'Enter');
   await settle(page);
-  assert.match(await pill(page), /Todoist key stopped working/);
+  assert.match(await pill(page), /GitHub token stopped working/);
   await page.click('.pill');
   assert.match(await page.locator('.trouble').innerText(), /1 change made here is saved/);
 
   await page.fill('#rekey-form input[name="token"]', 'wrong');
   await page.click('#rekey-form button[type="submit"]');
   await page.waitForSelector('#rekey-error');
-  assert.match(await page.locator('#rekey-error').innerText(), /did not accept the key/);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'a wrong key costs nothing');
+  assert.match(await page.locator('#rekey-error').innerText(), /did not accept that token.*The token was not changed/);
+  assert.equal(await waiting(page), 1, 'a wrong token costs nothing');
 
   await page.fill('#rekey-form input[name="token"]', 'new-token');
-  api.slowPull = 600; // a slow connection, so the check takes a moment
+  api.lag = 600; // a slow connection, so the check takes a moment
   await page.click('#rekey-form button[type="submit"]');
   await page.waitForTimeout(250);
   assert.match(await page.locator('#rekey-form button[type="submit"]').innerText(), /Checking/, 'the form shows that a check is running');
   assert.equal(await page.locator('#rekey-form button[type="submit"]').isDisabled(), true);
-  api.slowPull = 0;
+  api.lag = 0;
   await page.waitForTimeout(1500);
   assert.match(await pill(page), /All 2 in place/);
   assert.equal(await page.locator('.trouble').count(), 0);
   assert.equal(api.items.filter((t) => t.content === 'Typed with a dead key').length, 1, 'sent with the new key');
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'new-token');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  assert.equal(await tokenOn(page), 'new-token');
+  assert.equal(await waiting(page), 0);
   await ctx.close();
 });
 
 test('moving a repeating task keeps it repeating', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every 22nd' });
   const { ctx, page } = await open(api);
   await page.click(`[data-row="${rent.id}"] [data-act="sheet-later"]`);
@@ -502,8 +455,8 @@ test('moving a repeating task keeps it repeating', async () => {
   await ctx.close();
 });
 
-test('waiting, deep work and work or personal are saved as Todoist labels', async () => {
-  const api = fakeTodoist();
+test('waiting, deep work and work or personal are saved with the task', async () => {
+  const api = fakeSheet();
   const t = api.add('Sent the proposal to Sam', { day: day(0) });
   const { ctx, page } = await open(api);
   await page.click(`[data-row="${t.id}"] [data-act="toggle"]`);
@@ -542,8 +495,8 @@ test('waiting, deep work and work or personal are saved as Todoist labels', asyn
   await ctx.close();
 });
 
-test('dropping keeps the task in Todoist history with a label, and can be undone', async () => {
-  const api = fakeTodoist();
+test('dropping keeps the task in the sheet as dropped, and can be undone', async () => {
+  const api = fakeSheet();
   const t = api.add('Maybe never', { day: day(-6), labels: ['work'] });
   api.add('Keep', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
@@ -552,7 +505,7 @@ test('dropping keeps the task in Todoist history with a label, and can be undone
   await settle(page);
   assert.equal(t.checked, true);
   assert.ok(t.labels.includes('dropped'));
-  assert.equal(t.is_deleted, false, 'nothing is ever deleted');
+  assert.equal(t.status, 'dropped', 'nothing is ever deleted');
   await page.click('[data-act="undo"]');
   await settle(page);
   assert.equal(t.checked, false);
@@ -561,7 +514,7 @@ test('dropping keeps the task in Todoist history with a label, and can be undone
 });
 
 test('carried tasks are sorted one at a time and nothing is shown in red', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const a = api.add('Old A', { day: day(-5), labels: ['work'] });
   const b = api.add('Old B', { day: day(-4), labels: ['work'] });
   const c = api.add('Old C', { day: day(-3), labels: ['work'] });
@@ -588,9 +541,9 @@ test('carried tasks are sorted one at a time and nothing is shown in red', async
 });
 
 test('a burst walks through tasks one at a time and records what was done', async () => {
-  const api = fakeTodoist();
-  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
-  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3 });
+  const api = fakeSheet();
+  const one = api.add('One', { day: day(0), labels: ['work'], at: { impact: 90 } });
+  const two = api.add('Two', { day: day(0), labels: ['work'], at: { impact: 70 } });
   const three = api.add('Three', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="burst"]');
@@ -610,7 +563,7 @@ test('a burst walks through tasks one at a time and records what was done', asyn
 });
 
 test('welcome back shows after days away and says nothing was lost', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Carried', { day: day(-2), labels: ['work'] });
   const { ctx, page } = await open(api);
   // Leaving the page stamps the time, so set the old stamp as the next page starts.
@@ -623,10 +576,11 @@ test('welcome back shows after days away and says nothing was lost', async () =>
 });
 
 test('a Claude session task copies the phrase and opens the thread', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Weekly review: open Planning and say "weekly review"', { day: day(0), labels: ['work'], description: 'https://claude.ai/code/project/abc' });
   const { ctx, page } = await open(api);
   await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await ctx.route('https://claude.ai/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: 'Claude' }));
   const [popup] = await Promise.all([ctx.waitForEvent('page'), page.click('[data-act="claude"]')]);
   assert.match(popup.url(), /claude\.ai\/code\/project\/abc/);
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'weekly review');
@@ -637,12 +591,12 @@ test('a Claude session task copies the phrase and opens the thread', async () =>
 test('the sample tasks run without any network and all have a place', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   let calls = 0;
-  await ctx.route('https://api.todoist.com/**', (route) => {
+  await ctx.route('https://api.*/**', (route) => {
     calls += 1;
     route.abort();
   });
   const page = await ctx.newPage();
-  await page.goto(base);
+  await page.goto(`${base}#now`);
   await page.click('[data-act="demo"]');
   await page.waitForSelector('.tabs');
   assert.match(await pill(page), /All \d+ in place/);
@@ -652,70 +606,25 @@ test('the sample tasks run without any network and all have a place', async () =
 
 // ---------- settings sync through a private GitHub repository ----------
 
-// A small in-memory GitHub with one data repository. It applies the header rule GitHub applies to browsers.
-function fakeGitHub({ isPrivate = true } = {}) {
-  const gh = { file: null, version: 0, requests: [], offline: false, token: 'github_pat_good' };
-  const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
-  gh.settings = () => JSON.parse(gh.file.text);
-  gh.handle = async (route) => {
-    const req = route.request();
-    const url = new URL(req.url());
-    const cors = {
-      'access-control-allow-origin': '*',
-      'access-control-allow-headers': 'Authorization, Content-Type, If-Match, If-None-Match, X-Requested-With, X-GitHub-Api-Version',
-      'access-control-allow-methods': 'GET, POST, PATCH, PUT, DELETE',
-    };
-    if (gh.offline) return route.abort('internetdisconnected');
-    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
-    const headers = req.headers();
-    gh.requests.push({ method: req.method(), path: url.pathname, auth: headers.authorization, body: req.postData() || '' });
-    const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (headers.authorization !== `Bearer ${gh.token}`) return json(401, { message: 'Bad credentials' });
-    if (url.pathname === '/user') return json(200, { login: 'someone' });
-    if (url.pathname === '/repos/someone/lam-gi-data') return json(200, { private: isPrivate, default_branch: 'main' });
-    if (url.pathname === '/repos/someone/lam-gi-data/contents/settings.json') {
-      if (req.method() === 'GET') return gh.file ? json(200, { content: b64(gh.file.text), sha: gh.file.sha }) : json(404, { message: 'Not Found' });
-      const body = JSON.parse(req.postData());
-      if ((gh.file ? gh.file.sha : undefined) !== body.sha) return json(409, { message: 'sha does not match' });
-      gh.version += 1;
-      gh.file = { text: Buffer.from(body.content, 'base64').toString('utf8'), sha: `sha${gh.version}` };
-      return json(200, { content: { sha: gh.file.sha } });
-    }
-    return json(404, { message: 'Not Found' });
-  };
-  return gh;
-}
-
-async function connectSync(page, gh, token = gh.token) {
-  await page.click('.tab[data-view="ledger"]');
-  await page.fill('#sync-form [name="token"]', token);
-  await page.click('#sync-form button[type="submit"]');
-}
-
-test('settings changed on one device arrive on another through the data repository', async () => {
-  const api = fakeTodoist();
+test('settings changed on one device arrive on another, and each key goes only to its own service', async () => {
+  const api = fakeSheet();
+  const td = fakeTodoist();
   api.add('Something to do', { day: day(0), labels: ['work'] });
-  const gh = fakeGitHub();
-  const a = await open(api, { gh });
-  await connectSync(a.page, gh);
-  await a.page.waitForSelector('#sync-line');
-  assert.match(await a.page.locator('#sync-line').innerText(), /Synced through someone\/lam-gi-data/);
-  assert.equal(gh.settings().workStart, '08:30', 'the first device creates the file');
+  const a = await open(api, { todoist: td, view: 'ledger' });
+  await settle(a.page);
+  assert.match(await a.page.locator('#sync-line').innerText(), /Settings are saved there too/);
+  assert.equal(api.settings().workStart, '08:30', 'the first device creates the file');
 
   await a.page.fill('#settings-form [name="workStart"]', '07:15');
   await a.page.fill('#settings-form [name="personalWords"]', 'bà ngoại, gym');
   await a.page.click('#settings-form button[type="submit"]');
   await a.page.waitForTimeout(2600);
-  assert.equal(gh.settings().workStart, '07:15');
+  assert.equal(api.settings().workStart, '07:15');
 
-  const b = await open(api, { gh });
-  await b.page.click('.tab[data-view="ledger"]');
-  assert.equal(await b.page.inputValue('#settings-form [name="workStart"]'), '08:30', 'a new device starts with the defaults');
-  await connectSync(b.page, gh);
-  await b.page.waitForSelector('#sync-line');
-  assert.equal(await b.page.inputValue('#settings-form [name="workStart"]'), '07:15');
+  const b = await open(api, { view: 'ledger' });
+  await settle(b.page);
+  assert.equal(await b.page.inputValue('#settings-form [name="workStart"]'), '07:15', 'signing in is all a new device needs');
   assert.equal(await b.page.inputValue('#settings-form [name="personalWords"]'), 'bà ngoại, gym');
-
   await b.page.fill('#settings-form [name="workEnd"]', '16:45');
   await b.page.click('#settings-form button[type="submit"]');
   await b.page.waitForTimeout(2600);
@@ -724,153 +633,215 @@ test('settings changed on one device arrive on another through the data reposito
   assert.equal(await a.page.inputValue('#settings-form [name="workEnd"]'), '16:45');
   assert.equal(await a.page.inputValue('#settings-form [name="workStart"]'), '07:15');
 
-  // Still connected after a reload, and each key goes only to its own service.
   await a.page.reload();
   await a.page.waitForSelector('.tabs');
-  await a.page.click('.tab[data-view="ledger"]');
-  assert.equal(await a.page.locator('#sync-line').count(), 1);
+  await settle(a.page);
   assert.equal(await a.page.inputValue('#settings-form [name="workEnd"]'), '16:45');
-  assert.ok(gh.requests.every((r) => r.auth === `Bearer ${gh.token}` && !r.body.includes(api.token)), 'the Todoist key never goes to GitHub');
-  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}` && !JSON.stringify(r.body || '').includes(gh.token)), 'the GitHub token never goes to Todoist');
-  assert.ok(!gh.file.text.includes(gh.token) && !gh.file.text.includes(api.token), 'no key is stored in the repository');
+  await a.page.click('#todoist-box summary');
+  await a.page.fill('#todoist-form input', td.token);
+  await a.page.click('#todoist-form button');
+  await a.page.waitForSelector('#todoist-box [data-act="todoist-off"]');
+  assert.ok(td.requests.length && td.requests.every((r) => r.auth === `Bearer ${td.token}` && !JSON.stringify(r).includes(api.token)), 'the GitHub token never goes to Todoist');
+  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}`), 'the Todoist key never goes to GitHub');
+  for (const { text } of api.files.values()) assert.ok(!text.includes(api.token) && !text.includes(td.token), 'no key is stored in the repository');
   assert.deepEqual([...a.errors, ...b.errors], []);
   await a.ctx.close();
   await b.ctx.close();
 });
 
 test('a settings change made offline uploads when the connection returns', async () => {
-  const api = fakeTodoist();
-  const gh = fakeGitHub();
-  const { ctx, page, errors } = await open(api, { gh });
-  await connectSync(page, gh);
-  await page.waitForSelector('#sync-line');
+  const api = fakeSheet();
+  const { ctx, page, errors } = await open(api, { view: 'ledger' });
+  await settle(page);
   await ctx.setOffline(true);
   api.offline = true;
-  gh.offline = true;
   await page.fill('#settings-form [name="workStart"]', '06:40');
   await page.click('#settings-form button[type="submit"]');
   await page.waitForTimeout(2600);
-  assert.equal(gh.settings().workStart, '08:30');
+  assert.equal(api.settings().workStart, '08:30');
   assert.match(await page.locator('#sync-line').innerText(), /waiting to upload/);
   await page.reload().catch(() => {});
   api.offline = false;
-  gh.offline = false;
   await ctx.setOffline(false);
-  await page.goto(base);
+  await page.goto(`${base}#now`);
   await page.waitForSelector('.tabs');
   await settle(page);
-  assert.equal(gh.settings().workStart, '06:40');
+  assert.equal(api.settings().workStart, '06:40');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('a public repository or a wrong token is refused with a reason, and syncing can be stopped', async () => {
-  const api = fakeTodoist();
-  const open1 = await open(api, { gh: fakeGitHub({ isPrivate: false }) });
-  await connectSync(open1.page, { token: 'github_pat_good' });
-  await open1.page.waitForSelector('#sync-error');
-  assert.match(await open1.page.locator('#sync-error').innerText(), /public repository/);
-  assert.equal(await open1.page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
-  await open1.ctx.close();
-
-  const gh = fakeGitHub();
-  const { ctx, page } = await open(api, { gh });
-  await connectSync(page, gh, 'github_pat_wrong');
-  await page.waitForSelector('#sync-error');
-  assert.match(await page.locator('#sync-error').innerText(), /did not accept that token/);
-  await page.fill('#sync-form [name="token"]', gh.token);
-  await page.click('#sync-form button[type="submit"]');
-  await page.waitForSelector('#sync-line');
-  page.once('dialog', (d) => d.accept());
-  await page.click('[data-act="sync-off"]');
-  await page.waitForSelector('#sync-form');
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.gh.v1')), null);
-  assert.equal(await page.inputValue('#settings-form [name="workStart"]'), '08:30', 'settings stay on the device');
-  await ctx.close();
-});
-
-test('a key for another Todoist account is refused on the form, and the waiting change stays on the device', async () => {
-  const api = fakeTodoist();
-  api.add('Known', { day: day(0), labels: ['work'] });
-  const { ctx, page, errors } = await open(api);
-  api.token = 'other-token'; // a working key, but for someone else's account
-  api.userId = 'u2';
-  await page.fill('#capture', 'Private thought');
-  await page.press('#capture', 'Enter');
+test('a public repository is refused with a reason, and disconnecting takes the token off the device', async () => {
+  const api = fakeSheet({ isPrivate: false });
+  api.add('Stay private', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api, { signIn: false });
+  const connect = async () => {
+    await page.fill('#token', api.token);
+    await page.click('#signin-form button[type="submit"]');
+  };
+  await connect();
+  await page.waitForSelector('#signin-error');
+  assert.match(await page.locator('#signin-error').innerText(), /public repository/);
+  assert.equal(await tokenOn(page), undefined);
+  assert.equal(await page.locator('#signin-form button[type="submit"]').innerText(), 'Connect', 'ready for another try');
+  api.isPrivate = true;
+  await connect();
+  await page.waitForSelector('.tabs');
   await settle(page);
-  assert.match(await pill(page), /Todoist key stopped working/);
-  await page.click('.pill');
-  await page.fill('#rekey-form input[name="token"]', 'other-token');
-  await page.click('#rekey-form button[type="submit"]');
-  await page.waitForSelector('#rekey-error');
-  assert.match(await page.locator('#rekey-error').innerText(), /different Todoist account/);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token', 'the key on the device is unchanged');
-  assert.equal(api.items.some((t) => t.content === 'Private thought'), false, 'the other account did not get the task');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'it is still waiting here');
-  assert.match(await pill(page), /Todoist key stopped working/);
+  await page.click('.tab[data-view="ledger"]');
+  assert.match(await page.locator('.syncbox a').first().getAttribute('href'), /^https:\/\/github\.com\/someone\/lam-gi-data\/blob\/main\/tasks\.csv$/);
+  page.once('dialog', (d) => d.accept());
+  await page.click('[data-act="signout"]');
+  await page.waitForSelector('#signin-form');
+  assert.equal(await tokenOn(page), undefined);
+  assert.deepEqual(api.open().map((t) => t.content), ['Stay private'], 'the sheet is left alone');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('a device with no account on record asks before using a key whose account has none of its tasks', async () => {
-  const api = fakeTodoist();
+test('two windows on one device share what is waiting, and disconnecting one disconnects both', async () => {
+  const api = fakeSheet();
+  api.add('Pay rent', { day: day(0), every: 'every full moon', labels: ['personal'] });
+  api.add('Reply to Dana', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api);
+  const second = await ctx.newPage();
+  second.on('pageerror', (e) => errors.push(e.message));
+  await second.goto(`${base}#now`);
+  await second.getByText('Reply to Dana').first().waitFor();
+  api.offline = true;
+  await page.click('[data-act="done"][aria-label*="Reply to Dana"]');
+  await settle(page);
+  await second.getByText('Reply to Dana').first().waitFor({ state: 'detached' });
+  assert.equal(await waiting(second), 1);
+  await page.close();
+  api.offline = false;
+  await second.evaluate(() => window.dispatchEvent(new Event('online')));
+  await second.waitForTimeout(1500);
+  assert.equal(api.find('Reply to Dana').status, 'done', 'the window that stayed sent it');
+  assert.equal(await waiting(second), 0);
+  // A repeat the app cannot read does not promise a next date.
+  await second.click('[data-act="done"][aria-label*="Pay rent"]');
+  await second.getByText('Give it its next date').waitFor();
+  await second.waitForTimeout(1200);
+
+  const third = await ctx.newPage();
+  await third.goto(`${base}#ledger`);
+  await third.getByText('Disconnect', { exact: false }).first().waitFor();
+  third.on('dialog', (d) => d.accept());
+  await third.click('[data-act="signout"]');
+  await second.waitForSelector('#signin-form');
+  assert.equal(await tokenOn(second), undefined);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a token that cannot see the repository is refused on the form, and the waiting change stays on the device', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page, errors } = await open(api);
-  // The copy on this device was saved by the version before this one: it does not say whose account it is.
-  await page.evaluate(() => {
-    const c = JSON.parse(localStorage.getItem('keel.cache.v1'));
-    delete c.userId;
-    localStorage.setItem('keel.cache.v1', JSON.stringify(c));
-  });
-  api.token = 'other-token'; // the key on the device is dead; the one about to be pasted is for another account
-  api.userId = 'u2';
-  api.items.length = 0;
-  api.add('Somebody else task', { day: day(0), labels: ['work'] });
-  await page.reload();
-  await page.waitForSelector('.tabs');
+  api.token = 'other-token'; // a working token, but one that was not given this repository
+  api.visible = false;
   await page.fill('#capture', 'Private thought');
   await page.press('#capture', 'Enter');
   await settle(page);
-  assert.match(await pill(page), /Todoist key stopped working/);
+  assert.match(await pill(page), /GitHub token stopped working/);
   await page.click('.pill');
-
-  const asked = [];
-  page.once('dialog', (d) => {
-    asked.push(d.message());
-    d.dismiss();
-  });
   await page.fill('#rekey-form input[name="token"]', 'other-token');
   await page.click('#rekey-form button[type="submit"]');
   await page.waitForSelector('#rekey-error');
-  assert.equal(asked.length, 1, 'the device asks first');
-  assert.match(asked[0], /None of the tasks saved on this device/);
-  assert.match(await page.locator('#rekey-error').innerText(), /The key was not changed/);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
-  assert.equal(api.items.some((t) => t.content === 'Private thought'), false, 'nothing was sent to the other account');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1);
+  assert.match(await page.locator('#rekey-error').innerText(), /cannot see someone\/lam-gi-data/);
+  assert.equal(await tokenOn(page), 'github_pat_good', 'the token on the device is unchanged');
+  assert.equal(await waiting(page), 1, 'it is still waiting here');
+  assert.equal(await page.locator('.statement .big').innerText(), '2', 'and nothing looks lost');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
 
-  // Saying yes is still possible, so nobody is locked out when every saved task has gone from Todoist.
+// ---------- moving out of Todoist ----------
+
+// What the version that kept its tasks in Todoist left on a device.
+const oldDevice = (key, outbox = []) => `if (!localStorage.getItem('keel.moved.test')) {
+  localStorage.setItem('keel.moved.test', '1');
+  localStorage.setItem('keel.token', ${JSON.stringify(key)});
+  localStorage.setItem('keel.outbox.v1', ${JSON.stringify(JSON.stringify(outbox))});
+}`;
+
+test('a device that used Todoist is asked for the GitHub token once, and every open task comes over', async () => {
+  const api = fakeSheet();
+  const td = fakeTodoist();
+  const rent = td.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month', comment: 'Ask about the deposit' });
+  const trip = td.add('Plan the trip', { day: day(4), labels: ['personal'], priority: 3 });
+  td.add('Book the train', { parent: trip.id });
+  const waitingAdd = { uuid: 'w1', kind: 'add', tempId: 'tmp-1', id: 'tmp-1', createdAt: new Date().toISOString(), label: 'Add "Typed just before the update"', args: { content: 'Typed just before the update', labels: ['work'], due: { date: day(0) } } };
+  const { ctx, page, errors } = await open(api, { todoist: td, signIn: false, init: oldDevice(td.token, [waitingAdd]) });
+  assert.match(await page.locator('.gate-lede').innerText(), /moving out of Todoist.*1 change still waiting on this device comes along/);
+  await page.fill('#token', api.token);
+  await page.click('#signin-form button[type="submit"]');
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.match(await pill(page), /All 4 in place/);
+  assert.deepEqual(api.open().map((t) => t.content).sort(), ['Book the train', 'Pay rent', 'Plan the trip', 'Typed just before the update']);
+  assert.equal(api.find('Pay rent').comments.includes('Ask about the deposit'), true);
+  assert.equal(api.find('Book the train').parent_id, api.find('Plan the trip').id);
+
+  // The rent is finished here. The next look at Todoist, where it is still open, must not bring it back.
+  await page.click('[data-mode="all"]');
+  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await settle(page);
+  td.add('Added by a helper', { day: day(0), labels: ['work'], added_at: new Date().toISOString() });
+  await page.click('.tab[data-view="ledger"]');
+  await page.click('[data-act="recount"]');
+  await settle(page);
+  assert.equal(api.find('Pay rent').due.date, nextMonth(day(0)));
+  assert.equal(api.items.filter((t) => t.content === 'Added by a helper').length, 1, 'a new task that still lands in Todoist comes over');
+  assert.equal(api.open().length, 5);
+
   page.once('dialog', (d) => d.accept());
-  await page.fill('#rekey-form input[name="token"]', 'other-token');
-  await page.click('#rekey-form button[type="submit"]');
+  await page.click('[data-act="todoist-off"]');
+  await settle(page);
+  const looks = td.requests.length;
+  await page.click('[data-act="recount"]');
+  await settle(page);
+  assert.equal(td.requests.length, looks, 'Todoist is left alone after that');
+  assert.ok(!(await page.evaluate(() => JSON.stringify(localStorage))).includes(td.token), 'and its key is off the device');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('when Todoist cannot be read the app says the tasks are not copied yet, and a new key copies them', async () => {
+  const api = fakeSheet();
+  const td = fakeTodoist();
+  td.add('Still in Todoist', { day: day(0), labels: ['work'] });
+  const { ctx, page, errors } = await open(api, { todoist: td, signIn: false, init: oldDevice('a dead key'.replace(/ /g, '-')) });
+  await page.fill('#token', api.token);
+  await page.click('#signin-form button[type="submit"]');
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.doesNotMatch(await pill(page), /in place/, 'an empty list is not called complete');
+  await page.click('.pill');
+  assert.match(await page.locator('.trouble').innerText(), /not copied yet[\s\S]*safe in Todoist/);
+  assert.match(await page.locator('.statement').innerText(), /have not been loaded yet/);
+  await page.fill('.trouble #todoist-form input', td.token);
+  await page.click('.trouble #todoist-form button');
   await page.waitForSelector('.trouble', { state: 'detached' });
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'other-token');
-  assert.equal(await page.locator('.trouble').count(), 0);
+  await settle(page);
+  assert.match(await pill(page), /All 1 in place/);
+  assert.deepEqual(api.open().map((t) => t.content), ['Still in Todoist']);
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
 test('a double tap on "Done, next" in a burst finishes one task, not two', async () => {
-  const api = fakeTodoist();
-  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
-  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3, every: 'every month' });
+  const api = fakeSheet();
+  const one = api.add('One', { day: day(0), labels: ['work'], at: { impact: 90 } });
+  const two = api.add('Two', { day: day(0), labels: ['work'], at: { impact: 70 }, every: 'every month' });
   api.add('Three', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="burst"]');
   await page.waitForTimeout(400);
   await page.dblclick('[data-act="burst-do"][data-do="done"]');
   await settle(page);
-  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one tap counted');
+  assert.equal(api.writes().length, 1, 'one tap counted');
   assert.equal(one.checked, true);
   assert.equal(two.due.date, day(0), 'the next task was not finished by the second tap');
   assert.match(await page.locator('.over-title').innerText(), /Two/);
@@ -878,7 +849,7 @@ test('a double tap on "Done, next" in a burst finishes one task, not two', async
 });
 
 test('a double tap on "Drop it" in a sweep drops one task, not two', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const a = api.add('Old A', { day: day(-5), labels: ['work'] });
   const b = api.add('Old B', { day: day(-4), labels: ['work'] });
   api.add('Old C', { day: day(-3), labels: ['work'] });
@@ -888,21 +859,21 @@ test('a double tap on "Drop it" in a sweep drops one task, not two', async () =>
   const first = await page.locator('.over-title').innerText();
   await page.dblclick('[data-act="sweep-do"][data-do="drop"]');
   await settle(page);
-  assert.equal(api.requests.filter((r) => r.path.endsWith('/close')).length, 1, 'one task dropped');
+  assert.equal(api.writes().length, 1, 'one task dropped');
   assert.equal([a, b].filter((t) => t.checked).length, 1);
   assert.notEqual(await page.locator('.over-title').innerText(), first, 'and the sweep moved on by one');
   await ctx.close();
 });
 
 test('welcome back waits for a sync that worked before it says nothing was lost', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Carried', { day: day(-2), labels: ['work'] });
   const { ctx, page } = await open(api);
   await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
   // While away two tasks were added on the phone. Then the first sync back fails.
   api.add('New while away', { day: day(-1), labels: ['work'] });
   api.add('Also new', { day: day(0), labels: ['work'] });
-  api.failSync = true;
+  api.fail = 400;
   await page.reload();
   await page.waitForSelector('.tabs');
   await settle(page);
@@ -914,7 +885,7 @@ test('welcome back waits for a sync that worked before it says nothing was lost'
     document.dispatchEvent(new Event('visibilitychange'));
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   });
-  api.failSync = false;
+  api.fail = 0;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForSelector('.over-title');
   assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
@@ -924,14 +895,14 @@ test('welcome back waits for a sync that worked before it says nothing was lost'
 
 test('a double tap on the button that opens a sweep or a burst changes no task', async () => {
   for (const width of [390, 820, 1280]) {
-    const api = fakeTodoist();
+    const api = fakeSheet();
     api.add('Old A', { day: day(-5), labels: ['work'] });
     api.add('Old B', { day: day(-4), labels: ['work'] });
     api.add('Old C', { day: day(-3), labels: ['work'] });
     api.add('Today D', { day: day(0), labels: ['work'], every: 'every month' });
     const { ctx, page } = await open(api);
     await page.setViewportSize({ width, height: 900 });
-    const writes = () => api.requests.filter((r) => r.path.endsWith('/close') || (r.body && r.body.commands)).length;
+    const writes = () => api.writes().length;
     await page.dblclick('[data-act="burst"]');
     await settle(page);
     assert.match(await page.locator('.over-kicker').innerText(), /Burst, task 1 of 4/, `the burst is on its first task (${width} wide)`);
@@ -939,7 +910,7 @@ test('a double tap on the button that opens a sweep or a burst changes no task',
     await page.dblclick('[data-act="sweep"][data-kind="carried"]');
     await settle(page);
     assert.match(await page.locator('.over-kicker').innerText(), /Carried over, 1 of 3/, `the sweep is on its first task (${width} wide)`);
-    assert.equal(writes(), 0, `nothing was sent to Todoist (${width} wide)`);
+    assert.equal(writes(), 0, `nothing was changed (${width} wide)`);
     await ctx.close();
   }
 });
@@ -947,7 +918,7 @@ test('a double tap on the button that opens a sweep or a burst changes no task',
 // ---------- the new-key form and the wording while the sync is in trouble ----------
 
 async function deadKey(api, page) {
-  api.token = 'new-token'; // the old key was revoked
+  api.token = 'new-token'; // the old token was revoked
   await page.fill('#capture', 'Typed with a dead key');
   await page.press('#capture', 'Enter');
   await settle(page);
@@ -957,7 +928,7 @@ async function deadKey(api, page) {
 const field = '#rekey-form input[name="token"]';
 
 test('a sync in the background does not wipe a key that is being typed', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
@@ -970,8 +941,8 @@ test('a sync in the background does not wipe a key that is being typed', async (
   await ctx.close();
 });
 
-test('a new key entered with no connection, or when Todoist answers with an error, says the key was not changed', async () => {
-  const api = fakeTodoist();
+test('a new token entered with no connection is not taken, and one taken while GitHub has trouble says the sync is not finished', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
@@ -979,43 +950,41 @@ test('a new key entered with no connection, or when Todoist answers with an erro
   api.offline = true;
   await page.press(field, 'Enter');
   await page.waitForSelector('#rekey-error');
-  assert.match(await page.locator('#rekey-error').innerText(), /No connection to Todoist, so the key was not changed/);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  assert.match(await page.locator('#rekey-error').innerText(), /No connection to GitHub.*The token was not changed/);
+  assert.equal(await tokenOn(page), 'github_pat_good');
   api.offline = false;
-  api.failSync = true;
+  api.fail = 400;
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
-  await page.waitForFunction(() => /400/.test((document.getElementById('rekey-error') || {}).innerText || ''));
-  assert.match(await page.locator('#rekey-error').innerText(), /Todoist answered with an error \(400\).*The key was not changed\./);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
-  api.failSync = false;
-  await page.fill(field, 'new-token');
-  await page.press(field, 'Enter');
+  await page.waitForFunction(() => /New token accepted\. The sync has not finished yet/.test(document.getElementById('toast').innerText));
+  assert.equal(await tokenOn(page), 'new-token');
+  assert.match(await page.locator('.trouble').innerText(), /Sync problem[\s\S]*1 change made here is saved[\s\S]*\(400\)/);
+  api.fail = 0;
+  await page.click('[data-act="sync-retry"]');
   await page.waitForSelector('.trouble', { state: 'detached' });
-  assert.match(await page.locator('#toast').innerText(), /New key accepted\./);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'new-token');
+  assert.ok(api.find('Typed with a dead key'));
   await ctx.close();
 });
 
 test('while the sync is failing the Ledger speaks of the saved copy, and a recount that fails says so', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('.pill');
-  assert.match(await page.locator('.statement').innerText(), /open task in Todoist/);
-  api.failSync = true;
+  assert.match(await page.locator('.statement').innerText(), /open task in your sheet/);
+  api.fail = 400;
   await page.click('[data-act="recount"]');
   await settle(page);
-  assert.match(await page.locator('#toast').innerText(), /The recount could not finish/);
+  assert.match(await page.locator('#toast').innerText(), /The sheet could not be checked/);
   assert.match(await page.locator('.statement').innerText(), /open task in the copy saved on this device/);
-  assert.doesNotMatch(await page.locator('.statement').innerText(), /in Todoist/);
+  assert.doesNotMatch(await page.locator('.statement').innerText(), /in your sheet/);
   await ctx.close();
 });
 
 test('a first connection that cannot load the list says nothing has been loaded yet', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
-  api.failSync = true;
+  api.fail = 400;
   const { ctx, page } = await open(api, { signIn: false });
   await page.fill('#token', api.token);
   await page.click('#signin-form button[type="submit"]');
@@ -1024,32 +993,32 @@ test('a first connection that cannot load the list says nothing has been loaded 
   assert.match(await page.locator('.trouble').innerText(), /nothing has been loaded on this device yet/);
   assert.doesNotMatch(await page.locator('.trouble').innerText(), /never/);
   assert.match(await pill(page), /Sync problem\. Nothing loaded yet\./, 'no saved copy is claimed');
-  assert.match(await page.locator('.statement').innerText(), /have not been loaded from Todoist yet/);
+  assert.match(await page.locator('.statement').innerText(), /have not been loaded yet/);
   assert.doesNotMatch(await page.locator('.statement').innerText(), /have a place here/);
   await ctx.close();
 });
 
 test('the reason for a refused key is taken down while the next key is checked', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
   await page.fill(field, 'wrong');
   await page.press(field, 'Enter');
   await page.waitForSelector('#rekey-error');
-  api.slowPull = 600; // a slow connection, so the check takes a moment
+  api.lag = 600; // a slow connection, so the check takes a moment
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
   await page.waitForTimeout(250);
   assert.match(await page.locator('#rekey-form button[type="submit"]').innerText(), /Checking/);
   assert.equal(await page.locator('#rekey-error').count(), 0, 'the old reason is not shown beside "Checking…"');
-  api.slowPull = 0;
+  api.lag = 0;
   await page.waitForSelector('.trouble', { state: 'detached' });
   await ctx.close();
 });
 
-test('a new key entered after the connection dropped says the key was not changed, and the reason does not come back later', async () => {
-  const api = fakeTodoist();
+test('a new key entered after the connection dropped says the token was not changed, and the reason does not come back later', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
@@ -1059,9 +1028,9 @@ test('a new key entered after the connection dropped says the key was not change
   await page.evaluate(() => window.dispatchEvent(new Event('online'))); // a background sync finds the connection gone
   await settle(page);
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => /the key was not changed/.test(document.getElementById('toast').innerText));
+  await page.waitForFunction(() => /The token was not changed/.test(document.getElementById('toast').innerText));
   assert.equal(await page.locator('#rekey-form').count(), 0, 'offline: the box is not shown');
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  assert.equal(await tokenOn(page), 'github_pat_good');
   api.offline = false;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await settle(page);
@@ -1070,28 +1039,27 @@ test('a new key entered after the connection dropped says the key was not change
   await ctx.close();
 });
 
-test('a busy Todoist while the new key is checked is not called a lost connection', async () => {
-  const api = fakeTodoist();
+test('a busy GitHub while the new token is checked is not called a lost connection', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
-  await ctx.unroute('https://api.todoist.com/**');
-  await ctx.route('https://api.todoist.com/**', (route) => {
-    if (route.request().method() === 'POST') return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'busy' });
-    return api.handle(route);
-  });
+  await ctx.unroute('https://api.github.com/**');
+  await ctx.route('https://api.github.com/**', (route) => (route.request().url().endsWith('/repos/someone/lam-gi-data')
+    ? route.fulfill({ status: 503, headers: CORS, body: 'busy' })
+    : api.route(route)));
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
   await page.waitForSelector('#rekey-error');
   const text = await page.locator('#rekey-error').innerText();
-  assert.match(text, /Todoist is busy \(503\), so the key was not changed/);
+  assert.match(text, /GitHub is busy \(503\).*The token was not changed/);
   assert.doesNotMatch(text, /No connection|online/);
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), 'good-token');
+  assert.equal(await tokenOn(page), 'github_pat_good');
   await ctx.close();
 });
 
 test('a refused key puts the cursor back in the field and ties the reason to it', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
@@ -1105,11 +1073,11 @@ test('a refused key puts the cursor back in the field and ties the reason to it'
 });
 
 test('a reload while a sync is on its way is not remembered as being offline', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page, errors } = await open(api);
   assert.match(await pill(page), /All 1 in place/);
-  api.slowPull = 1200; // a sync that is still on its way when the page is reloaded
+  api.lag = 1200; // a sync that is still on its way when the page is reloaded
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForTimeout(200);
   await page.reload();
@@ -1117,8 +1085,8 @@ test('a reload while a sync is on its way is not remembered as being offline', a
   await page.waitForTimeout(200); // the first sync after the reload is still running
   assert.equal(await page.evaluate(() => navigator.onLine), true);
   assert.doesNotMatch(await pill(page), /Offline/, 'the page going away is not a lost connection');
-  assert.notEqual(await page.evaluate(() => (JSON.parse(localStorage.getItem('keel.cache.v1')).lastEnd || {}).state), 'offline');
-  api.slowPull = 0;
+  assert.notEqual(await page.evaluate(() => (JSON.parse(localStorage.getItem('keel.sheet.v2')).lastEnd || {}).state), 'offline');
+  api.lag = 0;
   await page.waitForTimeout(1600);
   assert.match(await pill(page), /All 1 in place/);
   assert.deepEqual(errors, []);
@@ -1128,7 +1096,7 @@ test('a reload while a sync is on its way is not remembered as being offline', a
 test('a double tap on "Start a burst" changes no task at any screen size', async () => {
   const hits = [];
   for (const [width, height] of [[360, 640], [820, 900], [1920, 1080]]) {
-    const api = fakeTodoist();
+    const api = fakeSheet();
     api.add('Old A', { day: day(-5), labels: ['work'] });
     api.add('Today D', { day: day(0), labels: ['work'], every: 'every month' });
     api.add('Today E', { day: day(0), labels: ['work'] });
@@ -1136,7 +1104,7 @@ test('a double tap on "Start a burst" changes no task at any screen size', async
     await page.setViewportSize({ width, height });
     await page.dblclick('[data-act="burst"]');
     await settle(page);
-    const writes = api.requests.filter((r) => r.path.endsWith('/close') || (r.body && r.body.commands)).length;
+    const writes = api.writes().length;
     const kicker = (await page.locator('.over-kicker').count()) ? await page.locator('.over-kicker').innerText() : '(no burst)';
     if (writes || !/task 1 of/.test(kicker)) hits.push(`${width}x${height}: ${writes} writes, ${kicker}`);
     await ctx.close();
@@ -1173,10 +1141,10 @@ const welcomed = async (page) => {
 };
 
 test('the held welcome back is shown as soon as "Try again" has synced', async () => {
-  const api = fakeTodoist();
-  const { ctx, page } = await backAfterFourDays(api, () => { api.failSync = true; });
+  const api = fakeSheet();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.fail = 400; });
   assert.match(await pill(page), /Sync problem/);
-  api.failSync = false;
+  api.fail = 0;
   await page.click('.pill');
   await page.click('[data-act="sync-retry"]');
   await welcomed(page);
@@ -1184,9 +1152,9 @@ test('the held welcome back is shown as soon as "Try again" has synced', async (
 });
 
 test('the held welcome back is shown as soon as a new key has synced', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const { ctx, page } = await backAfterFourDays(api, () => { api.token = 'new-token'; }); // the key was revoked while away
-  assert.match(await pill(page), /Todoist key stopped working/);
+  assert.match(await pill(page), /GitHub token stopped working/);
   await page.click('.pill');
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
@@ -1195,17 +1163,17 @@ test('the held welcome back is shown as soon as a new key has synced', async () 
 });
 
 test('the held welcome back is shown when the once-a-minute check is the first sync that works', async () => {
-  const api = fakeTodoist();
-  const { ctx, page } = await backAfterFourDays(api, () => { api.failSync = true; });
+  const api = fakeSheet();
+  const { ctx, page } = await backAfterFourDays(api, () => { api.fail = 400; });
   assert.match(await pill(page), /Sync problem/);
-  api.failSync = false;
+  api.fail = 0;
   await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
   await welcomed(page);
   await ctx.close();
 });
 
 test('the reason for a refused key is gone when the box comes back after the connection dropped', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
@@ -1226,43 +1194,42 @@ test('the reason for a refused key is gone when the box comes back after the con
 });
 
 test('disconnecting while a new key is being checked says nothing about a key', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
   page.on('dialog', (d) => d.accept());
-  api.slowPull = 900; // the check takes a moment
+  api.lag = 900; // the check takes a moment
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
   await page.waitForTimeout(200);
   await page.click('[data-act="signout"]');
   await page.waitForSelector('#signin-form');
-  api.slowPull = 0;
+  api.lag = 0;
   await page.waitForTimeout(1500); // the answer to the check has come back by now
   assert.doesNotMatch(await page.locator('#toast').innerText(), /key/i, 'no word about a key on a device that has none');
-  assert.equal(await page.evaluate(() => localStorage.getItem('keel.token')), null);
+  assert.equal(await tokenOn(page), undefined);
   await ctx.close();
 });
 
-test('a new key that Todoist takes and then turns away on the next request is not reported as accepted', async () => {
-  const api = fakeTodoist();
+test('a new token that GitHub takes and then turns away on the next request is not reported as accepted', async () => {
+  const api = fakeSheet();
   api.add('Known', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await deadKey(api, page);
-  // Todoist says yes to the check of the new key, and the key is revoked before the next request.
-  await ctx.unroute('https://api.todoist.com/**');
-  await ctx.route('https://api.todoist.com/**', async (route) => {
-    const body = route.request().method() === 'POST' ? route.request().postDataJSON() : null;
-    const check = Boolean(body && !body.commands && String(body.resource_types) === 'user');
-    await api.handle(route);
+  // GitHub says yes to the check of the new token, and the token is revoked before the next request.
+  await ctx.unroute('https://api.github.com/**');
+  await ctx.route('https://api.github.com/**', async (route) => {
+    const check = route.request().url().endsWith('/repos/someone/lam-gi-data');
+    await api.route(route);
     if (check) api.token = 'revoked-meanwhile';
   });
   await page.fill(field, 'new-token');
   await page.press(field, 'Enter');
   await page.waitForSelector('#rekey-error', { timeout: 6000 });
-  assert.match(await page.locator('#rekey-error').innerText(), /turned it away/);
-  assert.doesNotMatch(await page.locator('#toast').innerText(), /New key accepted/);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 1, 'the waiting change is still here');
+  assert.match(await page.locator('#rekey-error').innerText(), /no longer accepts the access token.*Nothing here is lost/);
+  assert.doesNotMatch(await page.locator('#toast').innerText(), /New token accepted/);
+  assert.equal(await waiting(page), 1, 'the waiting change is still here');
   await ctx.close();
 });
 
@@ -1270,7 +1237,8 @@ test('a new key that Todoist takes and then turns away on the next request is no
 
 // A stand-in for the Claude API. `answer` gets each request and says what Claude replies.
 function fakeClaude() {
-  const claude = { requests: [], key: 'sk-ant-good-key', offline: false, delay: 0, answer: () => ({ text: 'Nothing to change.' }) };
+  // `placing` holds the quiet requests for a place on the map, apart from what the person asked for.
+  const claude = { requests: [], placing: [], places: () => [], key: 'sk-ant-good-key', offline: false, delay: 0, answer: () => ({ text: 'Nothing to change.' }) };
   // The ref Claude was given for a task, read from the task list in the request.
   claude.ref = (body, title) => {
     const line = body.system.map((b) => b.text).join('\n').split('\n').find((l) => l.split(' | ')[1] === title);
@@ -1288,7 +1256,8 @@ function fakeClaude() {
     if (claude.offline) return route.abort('internetdisconnected');
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     const body = req.postData() ? JSON.parse(req.postData()) : null;
-    claude.requests.push({ method: req.method(), path: url.pathname, headers, body, raw: req.postData() || '' });
+    const quiet = body && body.output_config && body.output_config.format && body.output_config.format.schema.properties.places;
+    (quiet ? claude.placing : claude.requests).push({ method: req.method(), path: url.pathname, headers, body, raw: req.postData() || '' });
     const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (headers.authorization !== `Bearer ${claude.key}` && headers['x-api-key'] !== claude.key) {
       return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
@@ -1296,7 +1265,7 @@ function fakeClaude() {
     if (url.pathname.startsWith('/v1/models/')) return json(200, { id: url.pathname.split('/').pop(), type: 'model', display_name: 'Claude Sonnet', created_at: '2026-01-01T00:00:00Z' });
     if (url.pathname !== '/v1/messages') return json(404, { type: 'error', error: { type: 'not_found_error', message: 'not found' } });
     if (claude.delay) await new Promise((r) => setTimeout(r, claude.delay));
-    const a = claude.answer(body, claude.requests.filter((r) => r.path === '/v1/messages').length);
+    const a = quiet ? { text: JSON.stringify({ places: claude.places(body) }) } : claude.answer(body, claude.requests.filter((r) => r.path === '/v1/messages').length);
     const content = [];
     if (a.text) content.push({ type: 'text', text: a.text });
     (a.calls || []).forEach((c, i) => content.push({ type: 'tool_use', id: `toolu_${claude.requests.length}_${i}`, name: c.name, input: c.input }));
@@ -1308,12 +1277,10 @@ function fakeClaude() {
   return claude;
 }
 
-const KEEP = { title: null, day: null, time: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, top: null };
+const KEEP = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null };
 const withKey = (key = 'sk-ant-good-key') => `localStorage.setItem('keel.claude.key', ${JSON.stringify(key)});`;
-const todoistWrites = (api) => api.requests.filter((r) => (r.body && r.body.commands) || /\/(close|reopen)$/.test(r.path));
-
-test('Tell Claude: set up the key, type a change, approve it, and Todoist gets exactly that', async () => {
-  const api = fakeTodoist();
+test('Tell Claude: set up the key, type a change, approve it, and the sheet gets exactly that', async () => {
+  const api = fakeSheet();
   const dentist = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
   const budget = api.add('Send the budget to Pete', { day: day(0), labels: ['work'] });
   const claude = fakeClaude();
@@ -1340,7 +1307,7 @@ test('Tell Claude: set up the key, type a change, approve it, and Todoist gets e
   assert.equal(await page.evaluate(() => localStorage.getItem('keel.claude.key')), claude.key);
 
   // Type a change. Enter sends it, and the plan is shown before anything happens.
-  const before = todoistWrites(api).length;
+  const before = api.writes().length;
   await page.fill('#claude-text', 'move the dentist call to friday morning, and I sent the budget');
   await page.press('#claude-text', 'Enter');
   await page.waitForSelector('.claude-steps');
@@ -1349,7 +1316,7 @@ test('Tell Claude: set up the key, type a change, approve it, and Todoist gets e
   assert.match(plan, /Call the dentist\s+Day: today → .* at 09:30/);
   assert.match(plan, /Send the budget to Pete\s+Finish/);
   assert.equal(await page.locator('#claude-apply').innerText(), 'Make 2 changes');
-  assert.equal(todoistWrites(api).length, before, 'nothing is changed before the person says yes');
+  assert.equal(api.writes().length, before, 'nothing is changed before the person says yes');
 
   await page.click('#claude-apply');
   await settle(page);
@@ -1370,14 +1337,14 @@ test('Tell Claude: set up the key, type a change, approve it, and Todoist gets e
   assert.deepEqual(ask.body.output_config, { effort: 'low' });
   assert.equal(ask.headers.authorization, `Bearer ${claude.key}`);
   assert.ok(ask.raw.includes('Call the dentist') && ask.raw.includes('Send the budget to Pete'));
-  assert.ok(!ask.raw.includes(api.token) && !Object.values(ask.headers).join(' ').includes(api.token), 'the Todoist token never goes to Anthropic');
-  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}` && !JSON.stringify(r.body || '').includes(claude.key)), 'the Claude key never goes to Todoist');
+  assert.ok(!ask.raw.includes(api.token) && !Object.values(ask.headers).join(' ').includes(api.token), 'the GitHub token never goes to Anthropic');
+  assert.ok(api.requests.every((r) => r.auth === `Bearer ${api.token}` && !JSON.stringify(r.body || '').includes(claude.key)), 'the Claude key never goes to GitHub');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
 test('Tell Claude: a question from Claude continues the conversation, and a change can be left out', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const a = api.add('Dentist: book the cleaning', { day: day(0), labels: ['personal'] });
   const b = api.add('Dentist: pay the invoice', { day: day(0), labels: ['personal'] });
   const claude = fakeClaude();
@@ -1387,7 +1354,7 @@ test('Tell Claude: a question from Claude continues the conversation, and a chan
       text: 'Marking the invoice as waiting and adding the reminder.',
       calls: [
         { name: 'edit_task', input: { task: claude.ref(body, 'Dentist: pay the invoice'), ...KEEP, waiting: true, day: day(2) } },
-        { name: 'add_task', input: { title: 'Email Sarah the report', day: day(1), time: '10:00', side: 'work', waiting: false, deep: true, minutes: 45, deadline: day(4), note: 'Use the Q4 numbers' } },
+        { name: 'add_task', input: { title: 'Email Sarah the report', day: day(1), time: '10:00', repeat: '', side: 'work', waiting: false, deep: true, minutes: 45, deadline: day(4), note: 'Use the Q4 numbers' } },
         { name: 'drop_task', input: { task: claude.ref(body, 'Dentist: book the cleaning') } },
         { name: 'finish_task', input: { task: 't999' } },
       ],
@@ -1418,11 +1385,8 @@ test('Tell Claude: a question from Claude continues the conversation, and a chan
   assert.equal(b.due.date, day(2));
   assert.equal(a.checked, false, 'the change left out did not happen');
   assert.deepEqual(a.labels, ['personal']);
-  const added = api.requests.flatMap((r) => (r.body && r.body.commands) || []).find((c) => c.type === 'item_add');
-  assert.deepEqual(added.args, {
-    content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'],
-    due: { date: `${day(1)}T10:00:00` }, duration: { amount: 45, unit: 'minute' }, deadline: { date: day(4), lang: 'en' },
-  });
+  const added = api.find('Email Sarah the report');
+  assert.deepEqual([added.description, added.labels, added.due.date, added.duration.amount, added.deadline.date], ['Use the Q4 numbers', ['work', 'deep'], `${day(1)}T10:00:00`, 45, day(4)]);
   assert.equal(api.items.filter((t) => t.content === 'Email Sarah the report').length, 1);
 
   // The second request carried the whole conversation, and its start did not change.
@@ -1444,7 +1408,7 @@ test('Tell Claude: a question from Claude continues the conversation, and a chan
 });
 
 test('Tell Claude: talking sends what was heard, and a blocked microphone is explained', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const t = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
   const claude = fakeClaude();
   claude.answer = (body) => ({ text: 'Finishing the dentist call.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Call the dentist') } }] });
@@ -1491,12 +1455,12 @@ test('Tell Claude: talking sends what was heard, and a blocked microphone is exp
 });
 
 test('Tell Claude: when Claude cannot be reached the words are kept and no task changes', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const t = api.add('Call the dentist', { day: day(0), labels: ['personal'] });
   const claude = fakeClaude();
   claude.answer = (body) => ({ calls: [{ name: 'drop_task', input: { task: claude.ref(body, 'Call the dentist') } }] });
   const { ctx, page, errors } = await open(api, { claude, init: withKey() });
-  const before = todoistWrites(api).length;
+  const before = api.writes().length;
 
   // No connection.
   claude.offline = true;
@@ -1527,12 +1491,12 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
   await page.fill('#claude-key', 'sk-ant-rotated');
   await page.click('#claude-key-form button[type="submit"]');
   await page.waitForSelector('.claude-steps');
-  assert.match(await page.locator('.claude-steps').innerText(), /Call the dentist\s+Drop\. It stays in your Todoist history\./);
+  assert.match(await page.locator('.claude-steps').innerText(), /Call the dentist\s+Drop\. It stays in your history\./);
 
   // Closing without approving changes nothing.
   await page.click('.sheet-x');
   await settle(page);
-  assert.equal(todoistWrites(api).length, before);
+  assert.equal(api.writes().length, before);
   assert.equal(t.checked, false);
 
   // The shortcut on the app icon opens the sheet.
@@ -1542,6 +1506,7 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
   await page.keyboard.press('Escape');
 
   // The key can be removed from the device in Settings.
+  await page.click('.home-list');
   await page.click('.tab[data-view="ledger"]');
   assert.match(await page.locator('#claude-box').innerText(), /On for this device/);
   page.once('dialog', (d) => d.accept());
@@ -1553,7 +1518,7 @@ test('Tell Claude: when Claude cannot be reached the words are kept and no task 
 });
 
 test('Tell Claude fits a small phone: nothing scrolls sideways and every button can be tapped', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('A task with a very long title that keeps going so the plan has to wrap it across several lines on a narrow screen', { day: day(0), labels: ['work'] });
   const claude = fakeClaude();
   claude.answer = (body) => ({
@@ -1584,15 +1549,15 @@ test('Tell Claude fits a small phone: nothing scrolls sideways and every button 
   await ctx.close();
 });
 
-// ---- Keeping in step with Todoist without being asked ----
+// ---- Keeping in step with the sheet without being asked ----
 
-// Record every request the page makes to Todoist: when, whether it can outlive the page, and its path.
+// Record every request the page makes about the task sheet: when, and whether it can outlive the page.
 const watchSends = () => {
   const real = window.fetch;
   window.sent = [];
   window.fetch = (url, init = {}) => {
-    if (String(url).startsWith('https://api.todoist.com/')) {
-      window.sent.push({ path: new URL(url).pathname, keepalive: init.keepalive === true, at: performance.now(), writes: /"commands"|\/close|\/reopen/.test(String(url) + (init.body || '')) });
+    if (String(url).includes('/contents/tasks.csv')) {
+      window.sent.push({ path: new URL(url).pathname, keepalive: init.keepalive === true, at: performance.now(), writes: init.method === 'PUT' });
     }
     return real(url, init);
   };
@@ -1614,7 +1579,7 @@ const bringBack = () => {
 };
 
 test('a change that could not be sent goes out by itself a few seconds later, with nothing tapped', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Stay', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   api.offline = true;
@@ -1629,12 +1594,12 @@ test('a change that could not be sent goes out by itself a few seconds later, wi
   assert.equal(api.items.filter((t) => t.content === 'Typed with no signal').length, 1, 'sent by itself, once');
   await settle(page);
   assert.match(await pill(page), /All 2 in place/);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.outbox.v1')).length), 0);
+  assert.equal(await waiting(page), 0);
   await ctx.close();
 });
 
 test('putting the app away right after a tap sends the change at once, in a way that outlives the page', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const first = api.add('Finish then pocket the phone', { day: day(0), labels: ['work'] });
   const second = api.add('Finish then close the app', { day: day(0), labels: ['work'] });
   api.add('Stay', { day: day(0), labels: ['work'] });
@@ -1656,7 +1621,7 @@ test('putting the app away right after a tap sends the change at once, in a way 
   assert.equal(sent.length, 1, 'one request carried the change');
   assert.ok(sent[0].at - hid.tapped < 150, `sent at once (${Math.round(sent[0].at - hid.tapped)} ms after the tap), not after the 410 ms a tap normally waits`);
   assert.equal(sent[0].keepalive, true, 'and marked to outlive the page');
-  assert.equal(first.checked, true, 'Todoist has it');
+  assert.equal(first.checked, true, 'the sheet has it');
 
   // Back in sight: the list is checked again and ordinary sending is as before.
   await page.evaluate((back) => new Function(`(${back})()`)(), bringBack.toString());
@@ -1683,7 +1648,7 @@ test('putting the app away right after a tap sends the change at once, in a way 
 });
 
 test('in plain sight a change is sent the ordinary way', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const t = api.add('Finish in plain sight', { day: day(0), labels: ['work'] });
   api.add('Stay', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api, { init: watchSends });
@@ -1697,20 +1662,20 @@ test('in plain sight a change is sent the ordinary way', async () => {
 });
 
 test('the once-a-minute check shows a task added elsewhere, and leaves the page alone when nothing changed', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   api.add('Already here', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api, { init: watchSends });
   await settle(page);
   assert.equal(await page.evaluate(() => window.everyMinute.length > 0), true, 'a once-a-minute timer is running');
 
-  // Nothing changed in Todoist: the check runs, and what is on the page is not rebuilt.
+  // Nothing changed in the sheet: the check runs, and what is on the page is not rebuilt.
   await page.evaluate(() => {
     window.kept = document.querySelector('[data-row]');
   });
   const asked = api.requests.length;
   await page.evaluate(() => window.everyMinute.forEach((ring) => ring()));
   await settle(page);
-  assert.ok(api.requests.length > asked, 'Todoist was asked');
+  assert.ok(api.requests.length > asked, 'GitHub was asked');
   assert.equal(await page.evaluate(() => window.kept.isConnected), true, 'the row on the page is the same one: nothing was redrawn');
 
   // A task added on another device shows up at the next check, with nothing tapped.
@@ -1731,7 +1696,7 @@ test('the once-a-minute check shows a task added elsewhere, and leaves the page 
 });
 
 test('the held welcome back is shown when a try the app makes by itself is the first sync that works', async () => {
-  const api = fakeTodoist();
+  const api = fakeSheet();
   const { ctx, page } = await backAfterFourDays(api, () => { api.offline = true; });
   assert.match(await pill(page), /Offline/);
   api.offline = false; // nothing is tapped and the phone never says the signal is back
@@ -1739,3 +1704,543 @@ test('the held welcome back is shown when a try the app makes by itself is the f
   assert.match(await page.locator('.overlay-inner').innerText(), /Away 4 days/);
   await ctx.close();
 });
+
+// ---------- Home: put it down, and it gets sorted ----------
+
+const ITEM = { change: false, title: '', urgent: 42, impact: 38, focus: 27, act: 86, work: 84, weight: 25, sure: 72, steps: [], day: null, time: null, deadline: null, minutes: null, waiting: false, repeat: null, note: '', why: '', already: null };
+const sorted = (items, more = {}) => ({ text: JSON.stringify({ items: [].concat(items).map((i) => ({ ...ITEM, day: day(1), ...i })), question: null, lesson: null, ...more }) });
+const asks = (claude) => claude.requests.filter((r) => r.path === '/v1/messages');
+
+test('Home is one box and one button, and what is typed is filed with its side, place, day and steps', async () => {
+  const api = fakeSheet();
+  api.add('Send the budget', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = () => sorted([
+    { title: 'Plan the team retreat', urgent: 48, impact: 77, why: 'Rooms go early.', steps: ['Call two venues', 'Set the budget'].map((title) => ({ title, minutes: 15, focus: 20, day: null })) },
+    { title: 'Learn to bake', act: 14, work: 6, day: day(20) },
+  ]);
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  assert.equal(await page.locator('.tabs').count(), 0);
+  assert.equal(await page.locator('.pill').count(), 0, 'nothing else asks for attention');
+  assert.equal(await page.locator('.home button:visible').count(), 2, 'the round button and the way to the lists');
+
+  await page.fill('#dump', 'plan the team retreat, rooms go early. also learn to bake someday');
+  await page.press('#dump', 'Enter');
+  assert.equal(await page.inputValue('#dump'), '', 'ready for the next one at once');
+  await page.waitForSelector('.receipt');
+  const receipt = await page.locator('.receipt').innerText();
+  assert.match(receipt, /Plan the team retreat\s+Work · tomorrow · 2 steps\s+Rooms go early\.\s+Change/);
+  assert.match(receipt, /Learn to bake\s+Personal · A thought · back/);
+  await settle(page);
+  const parent = api.items.find((t) => t.content === 'Plan the team retreat');
+  assert.deepEqual([parent.at.urgent, parent.at.impact, parent.at.on], [48, 77, day(0)], 'its exact place is in the sheet');
+  assert.doesNotMatch(receipt, /\b(48|77|38|42)\b/, 'and its scores are not on the screen');
+  assert.deepEqual(api.items.filter((t) => t.parent_id === parent.id).map((t) => t.content), ['Call two venues', 'Set the budget']);
+  assert.equal(parent.why, 'Rooms go early.');
+  assert.deepEqual(api.items.find((t) => t.content === 'Learn to bake').labels.sort(), ['personal', 'thought']);
+
+  // The lists show it where it belongs.
+  await page.click('.home-list');
+  await page.click('[data-mode="all"]');
+  await page.click('.tab[data-view="ahead"]');
+  assert.match(await page.locator('.thoughts').innerText(), /Thoughts kept for later[\s\S]*Learn to bake/);
+  await page.goBack();
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.receipt').count(), 0, 'Home is empty again');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Undo on Home puts the thought back as typed and takes its steps away', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Plan it', steps: ['One', 'Two'].map((title) => ({ title, minutes: null, focus: 20, day: null })) });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'my own words');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await page.click('[data-act="sort-undo"]');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['my own words']);
+  assert.ok(api.items.filter((t) => t.checked).every((t) => t.labels.includes('dropped')));
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('when Claude is unsure a question pops up, the answer files it, and the next thought is sorted knowing it', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  const question = { ask: 'Which pass?', options: [{ label: 'The gym pass', means: 'For a trip.' }, { label: 'The train pass', means: 'Apply for it.' }] };
+  claude.answer = (body, n) => [
+    sorted({ title: 'Pass' }, { question }),
+    sorted({ title: 'Renew the train pass', work: 12 }, { lesson: 'A pass is the train pass.' }),
+    sorted({ title: 'Third' }),
+  ][n - 1];
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'pass');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('#ask-h');
+  assert.equal(await page.locator('#ask-h').innerText(), 'Which pass?');
+  assert.deepEqual(await page.locator('.sheet .stack button').allInnerTexts(), ['The gym pass', 'The train pass', 'You decide']);
+
+  // Closing it is allowed. The question stays as one line and does not pop up again by itself.
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await page.click('[data-act="ask"]');
+  await page.click('.sheet .stack button >> nth=1');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content).sort(), ['Renew the train pass']);
+  assert.deepEqual(api.lessons(), ['A pass is the train pass.']);
+
+  await page.fill('#dump', 'next one');
+  await page.press('#dump', 'Enter');
+  await page.waitForFunction(() => /Third/.test(document.querySelector('.receipt')?.innerText || ''));
+  assert.ok(asks(claude)[2].body.system.some((b) => b.text.includes('- A pass is the train pass.')));
+
+  // What it learned is on show in the Ledger and can be forgotten.
+  await page.click('.home-list');
+  await page.click('.tab[data-view="ledger"]');
+  assert.match(await page.locator('.lessons').innerText(), /A pass is the train pass\./);
+  await page.click('[data-act="forget"]');
+  await settle(page);
+  assert.equal(await page.locator('.lessons').count(), 0);
+  assert.deepEqual(api.lessons(), []);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a question never pops up over words being typed, and a redraw never touches the box', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.delay = 500;
+  claude.answer = () => sorted({ title: 'Pass' }, { question: { ask: 'Which?', options: [{ label: 'A', means: '' }, { label: 'B', means: '' }] } });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'pass');
+  await page.press('#dump', 'Enter');
+  await page.evaluate(() => { document.querySelector('#dump').dataset.same = 'yes'; });
+  await page.type('#dump', 'the next thing');
+  await page.waitForSelector('[data-act="ask"]');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await page.inputValue('#dump'), 'the next thing');
+  assert.equal(await page.evaluate(() => `${document.activeElement.id} ${document.activeElement.dataset.same}`), 'dump yes', 'the same box, still in use');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Change puts a filed thought right at once, and closing the sheet teaches Claude', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Call Sam' });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'call sam');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await page.click('[data-act="fix"]');
+  await page.click('#fix-form label:has([name="side"][value="personal"])');
+  await page.locator('#fix-form [name="impact"]').fill('91');
+  assert.equal(await page.evaluate(() => document.activeElement.name), 'impact', 'the slider can be moved on from where it is');
+  await page.click('#fix-form label:has([name="day"][value="0"])');
+  await page.click('.sheet-x');
+  assert.match(await page.locator('.receipt').innerText(), /Personal · today/);
+  await settle(page);
+  const t = api.items.find((x) => x.content === 'Call Sam');
+  assert.deepEqual([t.labels.join(), t.at.impact, t.at.sure, t.due.date], ['personal', 91, 95, day(0)]);
+  assert.match(api.lessons().pop(), /^“call sam” is personal, not work, and matters more than it was put \(impact 91, not 38\)/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('talking on Home carries on through a pause and saves when the person is done', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Heard it' });
+  const speech = `${withKey()}
+    window.__say = ['call the plumber', 'about the kitchen tap', ''];
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          const words = window.__say.shift();
+          if (words === 'BLOCKED') this.onerror({ error: 'not-allowed' });
+          else if (words) this.onresult({ results: [[{ transcript: words }]] });
+          else this.onerror({ error: 'no-speech' });
+          this.onend();
+        }, 60);
+      }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { claude, init: speech, view: 'home' });
+  await page.click('#home-go');
+  await page.waitForSelector('.receipt');
+  assert.match(asks(claude)[0].body.messages[0].content, /said this out loud[\s\S]*call the plumber about the kitchen tap/);
+  assert.equal(asks(claude).length, 1);
+  // A phone that will not listen again after a pause: what was said is saved, with no error.
+  await page.evaluate(() => { window.__say = ['only this much', 'BLOCKED']; });
+  await page.click('#home-go');
+  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#home-go').dataset.state === 'talk');
+  assert.equal(await page.locator('#dump-error').count(), 0);
+  await settle(page);
+  assert.match(asks(claude)[1].body.messages[0].content, /only this much/);
+
+  await page.evaluate(() => { window.__say = ['BLOCKED']; });
+  await page.click('#home-go');
+  await page.waitForSelector('#dump-error');
+  assert.match(await page.locator('#dump-error').innerText(), /microphone is blocked/);
+  assert.equal(await page.locator('#home-go').getAttribute('data-state'), 'talk');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the first page asks only Làm gì?: typing needs no tap, and one tap listens and saves when the talking stops', async () => {
+  const api = fakeSheet();
+  const speech = `
+    window.__say = ['call the bank', ''];
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          const words = window.__say.shift();
+          if (words) this.onresult({ results: [[{ transcript: words }]] });
+          else this.onerror({ error: 'no-speech' });
+          this.onend();
+        }, 60);
+      }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
+  assert.equal((await page.locator('body').innerText()).trim(), '', 'no other words');
+  assert.equal(await page.locator('#dump').getAttribute('placeholder'), 'Làm gì?');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'ready to type');
+
+  // One tap, talk, stop talking: saved. There is no second tap.
+  await page.click('#home-go');
+  await page.waitForSelector('.home-note');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['call the bank']);
+
+  // Typing goes onto the page wherever the cursor was, with no letter lost, and the button turns into Save.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.type('buy soap');
+  assert.equal(await page.inputValue('#dump'), 'buy soap');
+  assert.equal(await page.locator('#home-go').innerText(), 'Save');
+  await page.click('#home-go');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['call the bank', 'buy soap']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+// A phone that lays its keyboard over the page, as an iPhone does, and brings it up only for a touch.
+const PHONE_KEYBOARD = `
+  const seen = new EventTarget();
+  Object.assign(seen, { height: 844, width: 390, offsetTop: 0, scale: 1 });
+  Object.defineProperty(window, 'visualViewport', { value: seen });
+  let touched = false;
+  const set = (h) => { if (seen.height !== h) { seen.height = h; seen.dispatchEvent(new Event('resize')); } };
+  addEventListener('pointerdown', () => { touched = true; setTimeout(() => { touched = false; }, 400); }, true);
+  addEventListener('focusin', (e) => { if (touched && e.target.id === 'dump') set(508); });
+  addEventListener('focusout', () => set(844));`;
+
+test('on a phone the first touch anywhere brings the keyboard, and the button sits right above it', async () => {
+  const api = fakeSheet();
+  const speech = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() { window.__starts = (window.__starts || 0) + 1; }
+    stop() { this.onend(); }
+    abort() {}
+  };`;
+  const { ctx, page, errors } = await open(api, { init: PHONE_KEYBOARD + speech, view: 'home', touch: true });
+  const focus = () => page.evaluate(() => document.activeElement.id);
+  const button = () => page.evaluate(() => Math.round(document.querySelector('#home-go').getBoundingClientRect().bottom));
+  const keyboard = () => page.evaluate(() => window.visualViewport.height === 508);
+  await page.reload(); // opened again: nothing has been touched yet
+  await page.waitForSelector('#dump');
+  assert.equal(await focus(), 'dump');
+  assert.equal(await keyboard(), false);
+  await page.touchscreen.tap(200, 420); // the empty middle of the page
+  assert.equal(await keyboard(), true);
+  assert.equal(await focus(), 'dump');
+  const at = await button();
+  assert.ok(at <= 508 && at > 470, `right above the keyboard: ${at}`);
+  await page.keyboard.type('buy soap');
+  await page.tap('#home-go');
+  await settle(page);
+  assert.deepEqual(api.items.map((t) => t.content), ['buy soap']);
+  assert.equal(await page.inputValue('#dump'), '');
+  assert.equal(await keyboard(), true, 'ready for the next one');
+  // The button listens, and the keyboard makes way.
+  await page.tap('#home-go');
+  assert.equal(await page.evaluate(() => window.__starts), 1);
+  assert.equal(await keyboard(), false);
+  assert.ok(await button() > 700);
+  await page.tap('#home-go');
+  await page.tap('#dump');
+  await page.tap('[data-act="claude-connect"]');
+  await page.waitForSelector('#overlay .sheet');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a long thought stays in sight above the button while it is written', async () => {
+  const api = fakeSheet();
+  const { ctx, page, errors } = await open(api, { init: PHONE_KEYBOARD, view: 'home', touch: true });
+  await page.tap('#dump');
+  await page.keyboard.type('one more thing about the retreat '.repeat(16));
+  const r = await page.evaluate(() => {
+    const box = document.querySelector('#dump').getBoundingClientRect();
+    const main = document.querySelector('.home main').getBoundingClientRect();
+    return { below: Math.round(box.bottom - main.bottom), scrolled: document.querySelector('.home main').scrollTop > 0, foot: Math.round(document.querySelector('#home-go').getBoundingClientRect().bottom) };
+  });
+  assert.ok(r.below <= 0, `the last line is in sight: ${r.below}`);
+  assert.equal(r.scrolled, true);
+  assert.ok(r.foot <= 508);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('where the browser cannot listen, there is no button until there is something to save', async () => {
+  const api = fakeSheet();
+  const refuses = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
+    start() { window.__starts = (window.__starts || 0) + 1; setTimeout(() => { this.onerror({ error: 'service-not-allowed' }); this.onend(); }, 30); }
+    stop() {}
+    abort() {}
+  };`;
+  for (const init of ['window.SpeechRecognition = window.webkitSpeechRecognition = undefined;', refuses]) {
+    const { ctx, page, errors } = await open(api, { init, view: 'home' });
+    if (init === refuses) {
+      await page.click('#home-go');
+      assert.match(await page.locator('#dump-error').innerText(), /not available in this browser/);
+    }
+    assert.equal(await page.locator('#home-go').isVisible(), false);
+    await page.reload();
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('#home-go').isVisible(), false, 'it is remembered');
+    await page.keyboard.type('x');
+    assert.equal(await page.locator('#home-go').innerText(), 'Save');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+});
+
+test('half a thought is still in the box after the app was closed', async () => {
+  const api = fakeSheet();
+  const { ctx, page, errors } = await open(api, { view: 'home' });
+  await page.fill('#dump', 'half a thou');
+  await page.reload();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.inputValue('#dump'), 'half a thou');
+  await page.press('#dump', 'Enter');
+  await settle(page);
+  await page.reload();
+  await page.waitForSelector('#dump');
+  assert.equal(await page.inputValue('#dump'), '', 'gone once it is saved');
+  assert.deepEqual(api.items.map((t) => t.content), ['half a thou']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('without a key a thought is saved as typed, and connecting Claude from Home sorts it', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Buy a lamp', work: 9 });
+  const { ctx, page, errors } = await open(api, { claude, view: 'home' });
+  await page.fill('#dump', 'lamp');
+  await page.press('#dump', 'Enter');
+  await settle(page);
+  assert.equal(api.items[0].content, 'lamp', 'safe in the sheet already');
+  await page.click('[data-act="claude-connect"]');
+  await page.fill('#claude-key', claude.key);
+  await page.click('#claude-key-form button[type="submit"]');
+  await page.waitForSelector('.receipt');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await settle(page);
+  assert.equal(api.items[0].content, 'Buy a lamp');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with no connection a thought is kept, survives a reload, and is sorted once back online', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Sorted at last' });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  api.offline = true;
+  claude.offline = true;
+  await page.fill('#dump', 'an offline thought');
+  await page.press('#dump', 'Enter');
+  await page.waitForFunction(() => /sorted when you are back online/.test(document.querySelector('#home-after').innerText), null, { timeout: 20000 });
+  await page.reload();
+  await page.waitForSelector('#dump');
+  api.offline = false;
+  claude.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => !document.querySelector('.home-note'), null, { timeout: 20000 });
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['Sorted at last']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a thought that is really a change to the list goes to Tell Claude, where nothing changes until it is approved', async () => {
+  const api = fakeSheet();
+  const survey = api.add('Fill in the survey', { day: day(0), labels: ['work'] });
+  const claude = fakeClaude();
+  claude.answer = (body, n) => (n === 1
+    ? sorted({ change: true, title: 'Mark the survey as done' })
+    : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'finished the survey');
+  await page.press('#dump', 'Enter');
+  await page.click('[data-act="sort-change"]');
+  await page.waitForSelector('#claude-apply');
+  assert.match(await page.locator('.claude-said').innerText(), /Mark the survey as done/);
+  assert.ok(!asks(claude)[1].body.system.some((b) => b.text.includes('finished the survey')), 'the words are not offered as a task to change');
+  // Closing without approving changes nothing, and the thought is still there.
+  await page.click('.sheet-x');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['Fill in the survey', 'finished the survey']);
+  await page.click('[data-act="sort-change"]');
+  await page.waitForSelector('#claude-apply');
+  assert.equal(survey.checked, false);
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(survey.checked, true);
+  assert.deepEqual(api.open(), [], 'the note about it is gone too');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a change said on a list screen is waiting on Home, one button for each', async () => {
+  const api = fakeSheet();
+  const survey = api.add('Fill in the survey', { day: day(0), labels: ['work'] });
+  api.add('See the dentist', { day: day(0), labels: ['personal'] });
+  const claude = fakeClaude();
+  claude.answer = (body, n) => (n === 1
+    ? sorted([{ change: true, title: 'Mark the survey as done' }, { change: true, title: 'Move the dentist to Friday' }])
+    : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey() });
+  await page.fill('#capture', 'finished the survey, dentist to friday');
+  await page.press('#capture', 'Enter');
+  await page.waitForFunction(() => /Open Home to see it/.test(document.querySelector('#toast').innerText));
+  await page.click('.tab[data-view="home"]');
+  assert.equal(await page.locator('[data-act="sort-change"]').count(), 2);
+  await page.click('[data-act="sort-change"] >> nth=0');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(survey.checked, true);
+  assert.equal(await page.locator('[data-act="sort-change"]').count(), 1, 'the second one still waits');
+  assert.match(await page.locator('#home-after').innerText(), /Move the dentist to Friday/);
+  await page.click('[data-act="sort-ignore"]');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.content), ['See the dentist']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('typing takes over from talking, and half-typed words survive a visit to Home', async () => {
+  const api = fakeSheet();
+  const speech = `
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() { window.__rec = this; setTimeout(() => this.onresult({ results: [[{ transcript: 'call lamb' }]] }), 30); }
+      stop() {}
+      abort() {}
+    };`;
+  const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
+  await page.click('#home-go');
+  await page.waitForFunction(() => document.querySelector('#dump').value === 'call lamb');
+  await page.fill('#dump', 'call Lan about the invoice');
+  await page.evaluate(() => window.__rec.onresult({ results: [[{ transcript: 'call lamb tonight' }]] }));
+  assert.equal(await page.inputValue('#dump'), 'call Lan about the invoice');
+  assert.equal(await page.locator('#home-go').innerText(), 'Save');
+
+  await page.click('.home-list');
+  await page.fill('#capture', 'half a thought');
+  await page.click('.tab[data-view="home"]');
+  await page.click('.home-list');
+  assert.equal(await page.inputValue('#capture'), 'half a thought');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a second window open on the same device does not file a thought again', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  claude.delay = 900;
+  claude.answer = () => sorted([{ title: 'Buy soap' }, { title: 'Call Dan' }]);
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  await page.fill('#dump', 'soap, dan');
+  await page.press('#dump', 'Enter');
+  const second = await ctx.newPage();
+  await second.goto(base);
+  await second.waitForSelector('#dump');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  await second.waitForTimeout(1200);
+  assert.equal(asks(claude).length, 1);
+  assert.deepEqual(api.open().map((t) => t.content), ['Buy soap', 'Call Dan']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a thought comes back on its day, one at a time, to become a task, wait longer or go', async () => {
+  const api = fakeSheet();
+  const a = api.add('Write a book', { day: day(0), labels: ['personal', 'thought'] });
+  const b = api.add('Learn the cello', { day: day(-1), labels: ['personal', 'thought'] });
+  const c = api.add('Paint the door', { day: day(-2), labels: ['personal', 'thought'] });
+  const { ctx, page, errors } = await open(api);
+  assert.equal(await page.locator('.hero').filter({ hasText: /book|cello|door/ }).count(), 0, 'a thought is not a task for now');
+  await page.click('[data-kind="thoughts"]');
+  await page.waitForTimeout(400); // a tap that lands the moment the page opens is ignored on purpose
+  for (const what of ['task', 'month', 'drop']) {
+    await page.click(`[data-act="sweep-do"][data-do="${what}"]`);
+    await page.waitForTimeout(350);
+  }
+  await settle(page);
+  const made = [a, b, c].filter((t) => !t.checked && !t.labels.includes('thought'));
+  const kept = [a, b, c].filter((t) => !t.checked && t.labels.includes('thought'));
+  assert.deepEqual(made.map((t) => t.due.date), [day(0)]);
+  assert.deepEqual(kept.map((t) => t.due.date), [day(30)]);
+  assert.equal([a, b, c].filter((t) => t.checked && t.labels.includes('dropped')).length, 1);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+for (const width of [320, 390, 1280]) {
+  test(`Home fits a ${width}px screen: nothing scrolls sideways and every button can be tapped`, async () => {
+    const api = fakeSheet();
+    const claude = fakeClaude();
+    claude.answer = (body, n) => (n === 1 ? sorted({ title: 'A rather long title for one small thing that has to wrap onto lines', why: 'A reason.' }) : sorted({ title: 'X' }, { question: { ask: 'Which one do you mean by that?', options: [{ label: 'The first of the two', means: '' }, { label: 'The second', means: '' }] } }));
+    const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', width });
+    const check = async (where) => {
+      const r = await page.evaluate(() => {
+        const small = [...document.querySelectorAll('.home button, .sheet button, .sheet label')].filter((b) => b.offsetParent && b.getBoundingClientRect().height < 24).map((b) => b.innerText);
+        return { wide: document.documentElement.scrollWidth - document.documentElement.clientWidth, small };
+      });
+      assert.deepEqual(r, { wide: 0, small: [] }, where);
+    };
+    await check('empty');
+    await page.fill('#dump', 'averyveryveryveryveryveryveryveryverylongwordwithoutanyspaces and more');
+    await check('typing');
+    await page.press('#dump', 'Enter');
+    await page.waitForSelector('.receipt');
+    await check('filed');
+    await page.click('[data-act="fix"]');
+    await check('change');
+    await page.click('.sheet-x');
+    await page.fill('#dump', 'x');
+    await page.press('#dump', 'Enter');
+    await page.waitForSelector('#ask-h');
+    await check('question');
+    await page.keyboard.press('Escape');
+    await page.click('.home-list');
+    await page.waitForSelector('.tabs');
+    await check('lists');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  });
+}

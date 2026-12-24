@@ -1,11 +1,25 @@
 /* Làm Gì. Calm by design: one thing in focus, no red, the side you are on colours the whole page. */
 
 @font-face {
-  font-family: 'Bricolage Grotesque';
-  src: url('../fonts/bricolage-latin.woff2') format('woff2');
-  font-weight: 400 700;
-  font-stretch: 75% 100%;
+  font-family: 'JetBrains Mono';
+  src: url('../fonts/jetbrains-mono-vietnamese.woff2') format('woff2');
+  font-weight: 100 800;
   font-display: swap;
+  unicode-range: U+0102-0103,U+0110-0111,U+0128-0129,U+0168-0169,U+01A0-01A1,U+01AF-01B0,U+0300-0301,U+0303-0304,U+0308-0309,U+0323,U+0329,U+1EA0-1EF9,U+20AB;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../fonts/jetbrains-mono-latin-ext.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../fonts/jetbrains-mono-latin.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
 }
 @font-face {
   font-family: 'Atkinson Hyperlegible Next';
@@ -23,7 +37,7 @@
 }
 
 :root {
-  --display: 'Bricolage Grotesque', 'Atkinson Hyperlegible Next', system-ui, sans-serif;
+  --display: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --text: 'Atkinson Hyperlegible Next', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --ochre: #7A5208;
   --radius: 10px;
@@ -310,8 +324,8 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
 
 .day { padding: 1.25rem 0 1rem; }
 .day h1 {
-  font: 600 1.75rem/1.15 var(--display);
-  letter-spacing: -0.015em;
+  font: 600 1.45rem/1.2 var(--display);
+  letter-spacing: -0.03em;
 }
 .view-now .day h1 {
   font: 400 0.98rem/1.4 var(--text);
@@ -420,8 +434,8 @@ section > p { max-width: 34rem; }
 .lead .rank { display: none; }
 .lead .check { width: 2rem; height: 2rem; margin-top: 0.35rem; border-width: 2px; }
 .lead .title {
-  font: 600 clamp(1.7rem, 6.4vw, 2.5rem) / 1.12 var(--display);
-  letter-spacing: -0.02em;
+  font: 600 clamp(1.4rem, 5.3vw, 2.05rem) / 1.2 var(--display);
+  letter-spacing: -0.03em;
   text-wrap: balance;
 }
 .lead .reason { font-size: 1.0625rem; margin-top: 0.6rem; color: var(--ink); }
@@ -478,7 +492,7 @@ section > p { max-width: 34rem; }
 .kids li { display: flex; gap: 0.6rem; align-items: center; padding: 0.3rem 0; font-size: 0.95rem; }
 
 .block-btn { flex: none; align-self: center; }
-.who { font: 600 1.15rem/1.3 var(--display); }
+.who { font: 600 1.05rem/1.35 var(--display); letter-spacing: -0.02em; }
 .wait .title { font-weight: 400; color: var(--ink); }
 
 /* ---------- now: the quieter parts under the three ---------- */
@@ -515,7 +529,7 @@ section > p { max-width: 34rem; }
 .burst-start span { color: var(--muted); font-size: 0.92rem; }
 
 .clear { padding: 1rem 0 0.5rem; }
-.clear h2 { font: 600 clamp(1.6rem, 6vw, 2.2rem) / 1.15 var(--display); letter-spacing: -0.02em; }
+.clear h2 { font: 600 clamp(1.35rem, 5vw, 1.85rem) / 1.2 var(--display); letter-spacing: -0.03em; }
 .clear p { margin-top: 0.6rem; color: var(--muted); max-width: 32rem; }
 
 /* ---------- ledger ---------- */
@@ -573,6 +587,8 @@ section > p { max-width: 34rem; }
 }
 .syncbox h4 { font-size: 0.95rem; font-weight: 600; }
 .syncbox .fine { overflow-wrap: anywhere; }
+.syncbox summary, .gate summary { cursor: pointer; padding: 0.7rem 0; font-weight: 600; font-size: 0.95rem; }
+.gate summary { font-weight: 400; color: var(--muted); }
 .nb { white-space: nowrap; }
 
 /* ---------- overlays ---------- */
@@ -589,8 +605,8 @@ section > p { max-width: 34rem; }
 .over-kicker { color: var(--muted); font-size: 0.95rem; }
 .over-title {
   margin: 0.5rem 0 0.9rem;
-  font: 600 clamp(1.8rem, 7vw, 2.6rem) / 1.12 var(--display);
-  letter-spacing: -0.02em;
+  font: 600 clamp(1.45rem, 5.6vw, 2.1rem) / 1.2 var(--display);
+  letter-spacing: -0.03em;
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
@@ -638,7 +654,7 @@ section > p { max-width: 34rem; }
   border-radius: 18px 18px 0 0;
   background: var(--bg);
 }
-.sheet h2 { font: 600 1.4rem/1.2 var(--display); }
+.sheet h2 { font: 600 1.2rem/1.3 var(--display); letter-spacing: -0.02em; }
 .sheet-title { margin-top: 0.3rem; color: var(--muted); }
 .sheet .stack { margin-top: 1.1rem; }
 .lengths { display: flex; flex-wrap: wrap; gap: 0.45rem; }
@@ -655,6 +671,143 @@ section > p { max-width: 34rem; }
 }
 .lengths input:checked + span { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .lengths input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Two scales with no steps on them: how much it matters, and how soon. */
+.slide {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 0.1rem 1rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.slide span, .slide input { grid-column: 1 / -1; }
+.slide input { width: 100%; height: 2.75rem; margin: 0; accent-color: var(--accent); }
+.slide small { font-size: 0.85rem; }
+
+/* ---------- Home: a blank page, and one button above the keyboard ---------- */
+
+body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
+.home {
+  position: fixed;
+  top: var(--seen-top, 0px);
+  right: 0;
+  bottom: var(--kb, 0px);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  max-width: 44rem;
+  margin: 0 auto;
+}
+.home-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  padding: calc(0.6rem + env(safe-area-inset-top)) 1.1rem 0 1.6rem;
+}
+.home-bar .pill { margin-right: auto; }
+.home-list {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  color: var(--muted);
+}
+.home main {
+  flex: 1;
+  min-height: 0;
+  padding: 0.75rem 1.6rem 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  cursor: text;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (pointer: coarse) {
+  .home main { cursor: pointer; } /* without this an iPhone does not report a touch on the empty page */
+}
+#dump {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  caret-color: var(--accent);
+  caret-shape: block; /* a terminal's cursor, where the browser can draw one */
+  font: 400 clamp(1.4rem, 6.4vw, 1.75rem)/1.45 var(--display);
+  letter-spacing: -0.02em;
+  resize: none;
+  overflow: hidden;
+}
+#dump.is-long { font-size: 1.2rem; }
+#dump:focus { outline: none; }
+#dump::placeholder { color: color-mix(in srgb, var(--muted) 78%, var(--bg)); opacity: 1; }
+.home-foot {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
+}
+.kb-up .home-foot { padding-bottom: 0.85rem; }
+#home-go {
+  display: grid;
+  place-items: center;
+  width: 6rem;
+  height: 6rem;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: 600 1.3rem/1.2 var(--display);
+  letter-spacing: -0.03em;
+}
+#home-go[hidden] { display: none; }
+#home-go .mic { width: 2.2rem; height: 2.2rem; }
+#home-go[data-state='listening'] { background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 3px var(--accent); }
+
+.home-after { margin-top: 1.75rem; font-family: var(--display); font-size: 0.92rem; line-height: 1.5; }
+.home-after button, .home-after input { font-family: inherit; }
+.home-note { display: flex; align-items: center; gap: 0.7rem; color: var(--muted); }
+.home-note .claude-mark { flex: none; width: 0.7rem; height: 0.7rem; }
+.home-after .line { width: 100%; margin-top: 0.75rem; }
+.receipt { margin-top: 0.75rem; border-top: 1px solid var(--line); }
+.filed { border-bottom: 1px solid var(--line); }
+.filed > button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 1rem;
+  row-gap: 0.1rem;
+  width: 100%;
+  padding: 0.8rem 0;
+  text-align: left;
+}
+.filed > .filed-title { padding-top: 0.8rem; }
+.filed > .filed-place:last-child, .filed > .choices { padding-bottom: 0.8rem; }
+.filed-title { font-weight: 600; overflow-wrap: anywhere; }
+.filed-place, .filed-why { grid-column: 1; color: var(--muted); font-size: 0.85rem; }
+.filed-go {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  align-self: center;
+  color: var(--accent);
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.receipt + .fine { margin-top: 0.6rem; }
+
+.ask-own { display: flex; gap: 0.5rem; margin-top: 1rem; }
+.ask-own .field { flex: 1; min-width: 0; margin: 0; }
+.ask-own .primary { flex: none; }
+.lessons { margin: 0.75rem 0; border-top: 1px solid var(--line); }
+.lessons li { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
+.lessons span { min-width: 0; overflow-wrap: anywhere; }
+.lessons .link { flex: none; }
+.next-step { overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .claude-mark.is-busy, #home-go[data-state='listening'] .mic { animation: breathe 1.4s ease-in-out infinite; }
+}
 
 /* ---------- Tell Claude ---------- */
 
@@ -762,10 +915,13 @@ section > p { max-width: 34rem; }
 }
 .toast button { color: var(--bg); font-weight: 700; text-decoration: underline; text-underline-offset: 0.18em; }
 
+/* On Home it stays clear of the button and the keyboard. */
+body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + env(safe-area-inset-bottom)); }
+
 /* ---------- first visit ---------- */
 
 .gate { max-width: 28rem; margin: 0 auto; padding: 16vh 1.5rem 3rem; }
-.gate-name { font: 700 clamp(3.5rem, 18vw, 5.5rem) / 0.95 var(--display); letter-spacing: -0.04em; }
+.gate-name { font: 700 clamp(2.9rem, 14.5vw, 4.6rem) / 1 var(--display); letter-spacing: -0.06em; }
 .gate-lede { margin-top: 1rem; font-size: 1.2rem; line-height: 1.4; max-width: 24rem; }
 .gate .stack { margin-top: 2.25rem; }
 

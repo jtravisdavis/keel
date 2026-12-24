@@ -1,1571 +1,1115 @@
-// The data layer against a stand-in for Todoist, with no browser.
-// These cover the moments where a change could go missing or the screen could say more than it knows:
-// a change made while a sync is running, a sync that fails, a key that stops working, and a double tap.
+// The saving code against a stand-in for GitHub, with no browser.
+// These cover the moments where a task could go missing, appear twice, or be finished twice, and where the
+// screen could say more than it knows: two devices at once, a lost answer, a dead token, a sheet broken by hand.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStore } from '../js/data.js';
+import { toCsv, fromCsv, project, shelvable } from '../js/sheet.js';
+import { fakeGitHub, fakeTodoist } from './fake-github.mjs';
+
+// Node has the Event class but no window to send events to. The store listens for the page being put
+// away and brought back, so give it a stand-in where there is none.
+if (typeof globalThis.dispatchEvent !== 'function') {
+  const page = new EventTarget();
+  for (const name of ['addEventListener', 'removeEventListener', 'dispatchEvent']) globalThis[name] = page[name].bind(page);
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const TODAY = '2026-12-22';
-const TOMORROW = '2026-12-23';
-const nextMonth = (date) => {
-  const [y, m, d] = date.slice(0, 10).split('-').map(Number);
-  const n = new Date(y, m, d);
-  return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
-};
+const TODAY = '2026-12-24';
+const TOMORROW = '2026-12-25';
 
 function fakeStorage() {
   const map = new Map();
-  return {
-    map,
-    getItem: (k) => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => map.set(k, String(v)),
-    removeItem: (k) => map.delete(k),
-  };
+  return { map, getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) };
 }
 
-const isPull = (path, body) => path === '/sync' && body && !body.commands;
-const wantsItems = (body) => (body.resource_types || []).includes('items');
-const isFullPull = (path, body) => isPull(path, body) && wantsItems(body) && body.sync_token === '*';
-const isQuickPull = (path, body) => isPull(path, body) && body.sync_token !== '*';
-const isSend = (path, body) => path === '/sync' && Boolean(body && body.commands);
-const isClose = (path) => path.endsWith('/close');
-
-// A small in-memory Todoist behind fetch. It records every request so tests can inspect them.
-function fakeTodoist() {
-  let n = 0;
-  let version = 0;
-  const items = [];
-  const seenUuids = new Set();
-  const tempMap = {};
-  const holds = [];
-  const api = { items, requests: [], token: 'good-key', userId: 'u1', offline: false, loseNextReply: false, refuse: null, failSync: 0, forbid: null };
-  const stamp = (t) => {
-    version += 1;
-    t._v = version;
+/** One device: its own storage, and a store that can be closed and opened again. */
+function device(gh, { td = null, storage = fakeStorage(), clock = { ms: new Date(`${TODAY}T12:00:00`).getTime() }, ...options } = {}) {
+  const d = { storage, clock, states: [] };
+  const fetch = (url, init) => (String(url).includes('todoist.com') ? td.fetch(url, init) : gh.fetch(url, init));
+  d.make = () => {
+    d.store = createStore({ onChange: () => d.store && d.states.push(d.store.status.state), settleMs: 5, away: () => false, now: () => new Date((clock.ms += 1)), fetch, storage, ...options });
+    return d.store;
   };
-  api.add = (content, o = {}) => {
-    const t = {
-      id: `id${(n += 1)}`,
-      content,
-      description: '',
-      labels: o.labels || [],
-      due: o.day === undefined ? null : { date: o.day, string: o.every || '', is_recurring: Boolean(o.every), lang: 'en' },
-      deadline: null,
-      duration: null,
-      priority: 1,
-      parent_id: null,
-      checked: false,
-      is_deleted: false,
-      added_at: '2026-12-15T03:00:00Z',
-      updated_at: '2026-12-15T03:00:00Z',
-    };
-    stamp(t);
-    items.push(t);
-    return t;
-  };
-  api.touch = (t, changes) => {
-    Object.assign(t, changes);
-    stamp(t);
-  };
-  api.open = () => items.filter((t) => !t.checked && !t.is_deleted);
-  api.closes = () => api.requests.filter((r) => r.path.endsWith('/close'));
-  api.sends = () => api.requests.filter((r) => isSend(r.path, r.body));
-  api.fullPulls = () => api.requests.filter((r) => isFullPull(r.path, r.body));
-  // Hold the next matching request at the door until release() is called. `arrived` resolves when it gets there.
-  api.hold = (match) => {
-    let release;
-    let seen;
-    const gate = new Promise((r) => {
-      release = r;
-    });
-    const arrived = new Promise((r) => {
-      seen = r;
-    });
-    holds.push({ match, gate, seen });
-    return { arrived, release };
-  };
-  const clean = (t) => {
-    const { _v, ...rest } = t;
-    return JSON.parse(JSON.stringify(rest));
-  };
-  const reply = (status, data) => ({
-    status,
-    ok: status >= 200 && status < 300,
-    json: async () => data,
-    text: async () => JSON.stringify(data),
-  });
-
-  api.fetch = async (url, init = {}) => {
-    const path = new URL(url).pathname.replace('/api/v1', '');
-    const body = init.body ? JSON.parse(init.body) : null;
-    const i = holds.findIndex((h) => h.match(path, body));
-    if (i >= 0) {
-      const [h] = holds.splice(i, 1);
-      h.seen();
-      await h.gate;
-    }
-    await sleep(1);
-    if (api.offline) throw new TypeError('Failed to fetch');
-    api.requests.push({ path, body, auth: init.headers.Authorization });
-    if (init.headers.Authorization !== `Bearer ${api.token}`) return reply(401, { error: 'bad token' });
-
-    if (path === '/sync') {
-      if (api.failSync) return reply(api.failSync, { error: 'Sync is broken' });
-      if (body.commands) {
-        const out = { sync_status: {}, temp_id_mapping: {} };
-        for (const cmd of body.commands) {
-          if (api.refuse && api.refuse(cmd)) {
-            out.sync_status[cmd.uuid] = { error: 'Invalid argument value', error_code: 20, http_code: 400 };
-            continue;
-          }
-          if (!seenUuids.has(cmd.uuid)) {
-            seenUuids.add(cmd.uuid);
-            if (cmd.type === 'item_add') {
-              const t = api.add(cmd.args.content, { labels: cmd.args.labels, day: cmd.args.due ? cmd.args.due.date : undefined });
-              tempMap[cmd.temp_id] = t.id;
-            } else if (cmd.type === 'item_update') {
-              const t = items.find((x) => x.id === cmd.args.id);
-              if (t) {
-                const { id, ...changes } = cmd.args;
-                if (changes.due) changes.due = { string: '', is_recurring: false, lang: 'en', ...changes.due };
-                api.touch(t, changes);
-              }
-            }
-          }
-          if (cmd.temp_id && tempMap[cmd.temp_id]) out.temp_id_mapping[cmd.temp_id] = tempMap[cmd.temp_id];
-          out.sync_status[cmd.uuid] = 'ok';
-        }
-        return reply(200, out);
-      }
-      const full = body.sync_token === '*';
-      const since = full ? 0 : Number(body.sync_token);
-      const changed = !wantsItems(body) ? [] : full ? api.open() : items.filter((t) => t._v > since);
-      const out = { full_sync: full, sync_token: String(version), items: changed.map(clean), notes: [] };
-      if (full && (body.resource_types || []).includes('user')) out.user = { id: api.userId };
-      return reply(200, out);
-    }
-    const m = path.match(/^\/tasks\/([^/]+)\/(close|reopen)$/);
-    if (m) {
-      const t = items.find((x) => x.id === m[1]);
-      if (!t) return reply(404, { error: 'not found' });
-      if (api.forbid === t.id) return reply(403, { error: 'Forbidden' });
-      if (m[2] === 'close') {
-        if (t.due && t.due.is_recurring) t.due = { ...t.due, date: nextMonth(t.due.date) };
-        else t.checked = true;
-      } else t.checked = false;
-      stamp(t);
-      if (api.loseNextReply) {
-        // Todoist did the work but the answer never arrived.
-        api.loseNextReply = false;
-        throw new TypeError('Failed to fetch');
-      }
-      return reply(204, {});
-    }
-    return reply(404, { error: 'unknown' });
-  };
-  return api;
+  d.join = (token = gh.token) => d.store.signIn(token);
+  d.sync = (o) => d.store.refresh(o);
+  d.has = (content) => d.store.items.some((x) => x.content === content);
+  d.get = (content) => d.store.items.find((x) => x.content === content);
+  d.make();
+  return d;
 }
+const quiet = async (d) => {
+  for (let i = 0; i < 400 && (d.store.outboxCount || d.store.status.state === 'syncing'); i += 1) await sleep(5);
+};
+const isWrite = ({ method }) => method === 'PUT';
+const isRead = ({ method, path }) => method === 'GET' && path.endsWith('/tasks.csv');
 
-// One signed-in device. `views` records what the screen would have shown at every redraw.
-// The store is signed out when the test ends, pass or fail, so its 150 ms send timer cannot
-// reach into the next test's Todoist.
-async function device(t, api, { watch = () => null, options = {} } = {}) {
-  const storage = fakeStorage();
-  globalThis.localStorage = storage;
-  globalThis.fetch = api.fetch;
-  const views = [];
-  let store = null;
-  store = createStore({
-    onChange: () => {
-      if (store) views.push(watch(store));
-    },
-    ...options,
-  });
-  t.after(() => store.signOut());
-  const res = await store.signIn(api.token);
-  assert.equal(res.ok, true, 'signed in');
-  views.length = 0;
-  // Let the 150 ms send timer run out and finish whatever it started.
-  const done = async () => {
-    await sleep(220);
-    await store.refresh();
-  };
-  return { store, storage, views, done };
-}
+// ---------- the ordinary day ----------
 
-const has = (store, content) => store.items.some((t) => t.content === content);
-
-test('a change made while a sync is running is sent by that same sync', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, done } = await device(t, api);
-  const door = api.hold(isPull);
-  const running = store.refresh();
-  await door.arrived;
-  store.add({ content: 'Typed mid-sync', labels: ['work'], day: TODAY });
-  door.release();
-  await running;
-  assert.equal(api.items.filter((t) => t.content === 'Typed mid-sync').length, 1, 'Todoist has it once, with no second trigger');
-  assert.equal(store.outboxCount, 0);
-  assert.equal(store.status.state, 'ok');
-  assert.equal(store.items.find((t) => t.content === 'Typed mid-sync')._pending, undefined, 'and the local copy is the one from Todoist');
-  await done();
-  assert.equal(api.items.filter((t) => t.content === 'Typed mid-sync').length, 1, 'still once after the send timer ran');
+test('the first device starts the sheet, and what is typed becomes a row anyone can read', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  assert.equal((await d.join()).ok, true);
+  assert.equal(d.store.status.state, 'ok');
+  assert.equal(gh.files.size, 0, 'nothing is written before there is something to say');
+  d.store.add({ content: 'Book flights, "cheap" ones', description: 'Two\nlines', labels: ['work'], day: TODAY, time: '09:00', minutes: 20, at: { urgent: 81, impact: 64, focus: 30, act: 95, work: 88, weight: 20, sure: 75, on: TODAY }, why: 'The price goes up tonight.' });
+  await quiet(d);
+  const row = gh.find('Book flights, "cheap" ones');
+  assert.equal(row.description, 'Two\nlines');
+  assert.equal(row.due.date, `${TODAY}T09:00:00`);
+  const [head, first] = gh.files.get('tasks.csv').text.split('\n');
+  assert.match(head, /^Task,Status,Side,Due,Time,Repeats.*,Urgent,Impact,Focus,Action,Work,Weight,Sure,Placed,/);
+  assert.match(first, /^"Book flights, ""cheap"" ones",open,work,2026-12-24,09:00,,,20,,The price goes up tonight\./);
+  assert.match(gh.writes()[0].body.message, /^app: 1 change \([0-9a-f]{8}\)$/, 'the note on the save says nothing about the task');
+  assert.ok(![...gh.files.values()].some((f) => f.text.includes(gh.token)), 'the token is never written to the repository');
 });
 
-test('a task typed during a full recount never leaves the screen', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, views, done } = await device(t, api, { watch: (s) => has(s, 'Typed during the recount') });
-  const door = api.hold(isFullPull);
-  const running = store.refresh({ full: true });
-  await door.arrived;
-  store.add({ content: 'Typed during the recount', labels: ['personal'], day: TODAY });
-  views.length = 0;
-  door.release();
-  await running;
-  assert.ok(views.length > 0, 'the screen was redrawn');
-  assert.ok(views.every(Boolean), 'it was on the screen at every redraw');
-  assert.equal(api.items.filter((t) => t.content === 'Typed during the recount').length, 1);
-  assert.equal(store.meta.lastRecount.total, 1, 'the recount reports what Todoist held, without the unsent task');
-  assert.equal(store.meta.lastRecount.missing + store.meta.lastRecount.extra, 0, 'and does not count the unsent task as a correction');
-  await done();
+test('a bundle keeps its steps in order, and quick taps go out as one save', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  const id = d.store.add({ content: 'Plan the trip', labels: ['personal'], day: TODAY });
+  d.store.add({ content: 'Book', labels: ['personal'], parentId: id, order: 1 });
+  d.store.add({ content: 'Pack', labels: ['personal'], parentId: id, order: 2 });
+  d.store.update(id, { at: { impact: 73 } });
+  await quiet(d);
+  assert.equal(gh.writes().length, 1);
+  assert.deepEqual(gh.items.map((x) => [x.content, x.parent_id, x.child_order]), [['Plan the trip', null, 0], ['Book', id, 1], ['Pack', id, 2]]);
+  assert.equal(gh.find('Plan the trip').at.impact, 73);
 });
 
-test('a waiting change is laid back over what Todoist returns', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Call the bank', { day: TODAY });
-  const { store, views, done } = await device(t, api, { watch: (s) => (s.item(a.id) ? s.item(a.id).due.date : 'gone') });
-  const door = api.hold(isPull);
-  const running = store.refresh();
-  await door.arrived;
-  api.touch(a, { content: 'Call the bank about the card' }); // edited on another device
-  store.update(a.id, { due: { date: TOMORROW } }, 'Move');
-  views.length = 0;
-  door.release();
-  await running;
-  assert.ok(views.every((d) => d === TOMORROW), `the move never flickers back (${views.join(', ')})`);
-  assert.equal(a.due.date, TOMORROW, 'Todoist has the move');
-  assert.equal(store.item(a.id).content, 'Call the bank about the card', 'and the other edit arrived too');
-  await done();
+test('finishing keeps the row as history, with its steps, and Undo brings all of it back as it was', async () => {
+  const gh = fakeGitHub();
+  const p = gh.add('Party', { day: TODAY, labels: ['personal'] });
+  gh.add('Cake', { parent: p.id });
+  gh.add('Music', { parent: p.id });
+  const d = device(gh);
+  await d.join();
+  d.store.close(d.get('Music').id);
+  await quiet(d);
+  const snap = d.store.close(p.id);
+  await quiet(d);
+  assert.deepEqual(d.store.items, []);
+  assert.deepEqual(gh.items.map((x) => x.status), ['done', 'done', 'done']);
+  assert.ok(gh.find('Party').finished_at);
+  d.store.restore(snap);
+  await quiet(d);
+  assert.deepEqual(gh.open().map((x) => x.content).sort(), ['Cake', 'Party'], 'the step that was done before stays done');
+  assert.equal(gh.find('Party').finished_at, null);
 });
 
-test('a second tap on Done sends nothing more', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const once = api.add('One-off', { day: TODAY });
-  const { store, done } = await device(t, api);
-  assert.ok(store.close(rent.id), 'the first tap returns what Undo needs');
-  assert.equal(store.close(rent.id), null, 'the second tap has nothing to finish');
-  assert.ok(store.close(once.id));
-  assert.equal(store.close(once.id), null);
-  assert.equal(store.close('no-such-task'), null);
-  assert.equal(store.outboxCount, 2);
-  await store.refresh();
-  assert.equal(api.closes().length, 2, 'one close each');
-  assert.equal(rent.due.date, nextMonth(TODAY), 'the repeating task moved one month, not two');
-  await done();
+test('a dropped task says so in the sheet, and Undo takes that back', async () => {
+  const gh = fakeGitHub();
+  const a = gh.add('Old idea', { day: TODAY, labels: ['work'] });
+  const d = device(gh);
+  await d.join();
+  const snap = d.store.snapshot(a.id);
+  d.store.update(a.id, { labels: ['work', 'dropped'] });
+  d.store.close(a.id);
+  await quiet(d);
+  assert.equal(gh.find('Old idea').status, 'dropped');
+  d.store.restore(snap);
+  await quiet(d);
+  assert.deepEqual([gh.find('Old idea').status, gh.find('Old idea').labels], ['open', ['work']]);
 });
 
-test('a repeating task is not finished twice when the answer is lost, and shows on its next date', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store, done } = await device(t, api);
-  api.loseNextReply = true;
-  store.close(rent.id);
-  await store.refresh();
-  assert.equal(store.trouble.state, 'offline');
-  assert.equal(store.outboxCount, 1);
-  await store.refresh();
-  assert.equal(api.closes().length, 1, 'the retry looked first and did not close again');
-  assert.equal(rent.due.date, nextMonth(TODAY));
-  assert.equal(store.outboxCount, 0);
-  assert.equal(store.item(rent.id).due.date, nextMonth(TODAY), 'it is back on the screen on its next date');
-  await done();
+test('a repeating task moves to its next date, its steps start again, and Undo puts it back', async () => {
+  const gh = fakeGitHub();
+  const rent = gh.add('Pay rent', { day: '2026-12-22', time: '08:00', every: 'every 22nd', labels: ['personal'] });
+  gh.add('Send the receipt', { parent: rent.id });
+  const d = device(gh);
+  await d.join();
+  d.store.close(d.get('Send the receipt').id);
+  await quiet(d);
+  const snap = d.store.close(rent.id);
+  await quiet(d);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22T08:00:00');
+  assert.equal(gh.find('Pay rent').status, 'open');
+  assert.equal(gh.find('Send the receipt').status, 'open');
+  d.store.restore(snap);
+  await quiet(d);
+  assert.equal(gh.find('Pay rent').due.date, '2026-12-22T08:00:00');
+  assert.equal(gh.find('Send the receipt').status, 'done');
 });
 
-test('Undo after a lost answer puts a repeating task back on its date', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store, done } = await device(t, api);
-  api.loseNextReply = true;
-  const snap = store.close(rent.id);
-  await store.refresh();
-  store.restore(snap);
-  await store.refresh();
-  assert.equal(api.closes().length, 1);
-  assert.equal(rent.due.date, TODAY, 'Todoist has it back on today');
-  assert.equal(rent.due.is_recurring, true);
-  assert.equal(store.item(rent.id).due.date, TODAY);
-  assert.equal(store.outboxCount, 0);
-  await done();
+test('a repeating rule the app cannot read never loses the task: it stays open and asks for a date', async () => {
+  const gh = fakeGitHub();
+  const a = gh.add('Water the plants', { day: TODAY, every: 'every full moon' });
+  const d = device(gh);
+  await d.join();
+  d.store.close(a.id);
+  await quiet(d);
+  const row = d.get('Water the plants');
+  assert.equal(row.due.date, null);
+  assert.equal(gh.find('Water the plants').due.string, 'every full moon', 'the rule is kept');
+  d.store.update(a.id, { due: { ...row.due, date: TOMORROW } });
+  await quiet(d);
+  assert.equal(gh.find('Water the plants').due.date, TOMORROW);
 });
 
-test('a sync that fails is reported, and stays reported while the next try runs', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, done } = await device(t, api);
-  assert.equal(store.trouble, null);
-  api.failSync = 400;
-  await store.refresh();
-  assert.equal(store.status.state, 'error');
-  assert.equal(store.trouble.state, 'error');
-  assert.match(store.trouble.message, /400/);
-  assert.equal(store.items.length, 1, 'the saved copy is still shown');
-
-  const door = api.hold(isPull);
-  const running = store.refresh();
-  await door.arrived;
-  assert.equal(store.status.state, 'syncing');
-  assert.equal(store.trouble.state, 'error', 'no "all in place" between two failed tries');
-  api.failSync = 0;
-  door.release();
-  await running;
-  assert.equal(store.trouble, null, 'cleared by the first sync that works');
-  await done();
+test('a second tap on Done changes nothing more', async () => {
+  const gh = fakeGitHub();
+  const rent = gh.add('Pay rent', { day: '2026-12-22', every: 'every 22nd' });
+  const plain = gh.add('Call Sam', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  assert.ok(d.store.close(plain.id));
+  assert.equal(d.store.close(plain.id), null);
+  await quiet(d);
+  assert.equal(gh.find('Pay rent').due.date, '2026-12-22');
+  assert.equal(gh.find('Call Sam').status, 'done');
+  assert.ok(rent);
 });
 
-test('a dead key is replaced without losing the changes waiting on the device', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  const { store, storage, done } = await device(t, api);
-  api.token = 'new-key'; // the old key was revoked
-  store.add({ content: 'Typed with a dead key', labels: ['work'], day: TODAY });
-  store.close(a.id);
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal(store.outboxCount, 2);
-
-  const bad = await store.replaceToken('  wrong-key ');
-  assert.equal(bad.ok, false);
-  assert.equal(bad.state, 'auth');
-  assert.equal(store.outboxCount, 2, 'a wrong key costs nothing');
-  assert.equal(storage.getItem('keel.token'), 'good-key', 'and is not kept');
-  assert.equal((await store.replaceToken('')).ok, false);
-
-  const good = await store.replaceToken('new-key');
-  assert.equal(good.ok, true);
-  assert.equal(store.trouble, null);
-  assert.equal(store.outboxCount, 0);
-  assert.equal(api.items.filter((t) => t.content === 'Typed with a dead key').length, 1, 'the waiting task was sent with the new key');
-  assert.equal(a.checked, true, 'and so was the finish');
-  assert.equal(storage.getItem('keel.token'), 'new-key');
-  assert.ok(has(store, 'Typed with a dead key'));
-  assert.equal(store.items.length, 1);
-  await done();
+test('lessons are rows of their own: shared between devices, never counted as tasks, and gone when forgotten', async () => {
+  const gh = fakeGitHub();
+  const a = device(gh);
+  await a.join();
+  const first = a.store.learn('Kim is my sister.');
+  a.store.learn('Fridays are for rest.');
+  assert.equal(a.store.learn('kim is my sister.'), first, 'the same thing is not learned twice');
+  await quiet(a);
+  const b = device(gh);
+  await b.join();
+  assert.deepEqual(b.store.lessons.map((l) => l.text), ['Kim is my sister.', 'Fridays are for rest.']);
+  assert.deepEqual(b.store.items, []);
+  b.store.forget(b.store.lessons[0].id);
+  await quiet(b);
+  await a.sync();
+  assert.deepEqual(a.store.lessons.map((l) => l.text), ['Fridays are for rest.']);
 });
 
-test('a new key entered with no connection changes nothing, and works once online', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  api.offline = true;
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.ok, false);
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'offline');
-  assert.equal(storage.getItem('keel.token'), 'good-key', 'the old key is still the one on the device');
-  assert.equal(store.trouble.state, 'auth', 'so the screen still asks for a new key');
-  api.offline = false;
-  assert.equal((await store.replaceToken('new-key')).ok, true);
-  assert.equal(store.trouble, null);
+// ---------- two devices ----------
+
+test('two devices change the sheet at the same moment and both changes are kept', async () => {
+  const gh = fakeGitHub();
+  gh.add('Shared', { day: TODAY, labels: ['work'] });
+  const a = device(gh);
+  await a.join();
+  const b = device(gh);
+  await b.join();
+  b.store.add({ content: 'From the laptop', labels: ['work'], day: TODAY });
+  await quiet(b);
+  a.store.add({ content: 'From the phone', labels: ['work'], day: TODAY });
+  a.store.update(a.get('Shared').id, { at: { impact: 90 } });
+  await quiet(a);
+  assert.deepEqual(gh.open().map((x) => x.content).sort(), ['From the laptop', 'From the phone', 'Shared']);
+  assert.equal(gh.find('Shared').at.impact, 90);
+  assert.ok(a.has('From the laptop'), 'and the phone shows the task from the laptop');
+  assert.equal(a.store.trouble, null);
 });
 
-test('a key from another Todoist account is refused before anything is sent with it', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'other-key'; // a working key, but for someone else's account
-  api.userId = 'u2';
-  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const res = await store.replaceToken('other-key');
-  assert.equal(res.ok, false);
-  assert.equal(res.state, 'auth');
-  assert.match(res.message, /different Todoist account/);
-  assert.ok(api.sends().every((r) => r.auth === 'Bearer good-key'), 'no change was sent with the other key');
-  assert.equal(api.items.some((x) => x.content === 'Private thought'), false, 'the other account did not get the task');
-  assert.equal(store.outboxCount, 1, 'it is still waiting here');
-  assert.equal(store.failed.length, 0);
-  assert.equal(storage.getItem('keel.token'), 'good-key');
+test('the same repeating task finished on two devices moves one step, not two', async () => {
+  const gh = fakeGitHub();
+  const rent = gh.add('Pay rent', { day: '2026-12-22', every: 'every 22nd' });
+  const a = device(gh);
+  await a.join();
+  const b = device(gh);
+  await b.join();
+  b.store.close(rent.id);
+  await quiet(b);
+  a.store.close(rent.id);
+  await quiet(a);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22');
 });
 
-test('a pasted key with a character that cannot be sent is refused at the door', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  const asked = api.requests.length;
-  for (const pasted of ['\u200bnew-key', 'new\u2026key', '\u201cnew-key\u201d', 'new key']) {
-    const res = await store.replaceToken(pasted);
-    assert.equal(res.ok, false);
-    assert.equal(res.state, 'auth', 'the form stays, with a reason');
-    assert.match(res.message, /does not look like/);
-  }
-  assert.equal(api.requests.length, asked, 'nothing was sent');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal(store.outboxCount, 1);
-  assert.equal((await store.replaceToken('new-key')).ok, true);
-
-  globalThis.localStorage = fakeStorage();
-  const fresh = createStore({ onChange: () => {} });
-  const first = await fresh.signIn('\u200bnew-key');
-  assert.equal(first.ok, false);
-  assert.match(first.message, /does not look like/);
-  assert.equal(globalThis.localStorage.getItem('keel.token'), null, 'and a first sign-in stores nothing either');
+test('an old answer right after a save does not bring the old list back', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  d.store.add({ content: 'Two', day: TODAY });
+  await quiet(d);
+  gh.slow = 2;
+  await d.sync();
+  assert.ok(d.has('Two'));
+  d.store.add({ content: 'Three', day: TODAY });
+  await quiet(d);
+  assert.deepEqual(gh.open().map((x) => x.content), ['One', 'Two', 'Three']);
 });
 
-test('a new key pasted while a sync with the old key is still running is judged on its own', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  const door = api.hold(isPull);
-  const running = store.refresh(); // still using the dead key
-  await door.arrived;
-  const swap = store.replaceToken('new-key');
-  await sleep(20);
-  door.release();
-  const res = await swap;
-  await running;
-  assert.equal(res.ok, true, 'the old sync failing is not read as a verdict on the new key');
-  assert.equal(storage.getItem('keel.token'), 'new-key');
-  assert.equal(store.trouble, null);
+test('an older version brought back by hand on GitHub is taken', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const before = gh.files.get('tasks.csv');
+  const d = device(gh);
+  await d.join();
+  d.store.close(d.get('One').id);
+  await quiet(d);
+  gh.files.set('tasks.csv', before); // the same text has the same version name
+  d.clock.ms += 5 * 60000;
+  await d.sync();
+  assert.ok(d.has('One'));
 });
 
-test('403 from the sync itself is about the key, and keeps every waiting change in line', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  api.failSync = 403;
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal(store.outboxCount, 1);
-  assert.equal(store.failed.length, 0, 'nothing was filed as refused');
-});
-
-test('a change Todoist forbids on one task is set aside and does not block the rest', async (t) => {
-  const api = fakeTodoist();
-  const locked = api.add('In a project I cannot edit', { day: TODAY });
-  const { store, done } = await device(t, api);
-  api.forbid = locked.id;
-  store.close(locked.id);
-  store.add({ content: 'Later change', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble, null, 'the key is fine');
-  assert.equal(store.failed.length, 1);
-  assert.match(store.failed[0].label, /In a project I cannot edit/);
-  assert.equal(api.items.filter((t) => t.content === 'Later change').length, 1, 'the change behind it went through');
-  assert.equal(store.outboxCount, 0);
-  await done();
-});
-
-test('a refused new task that is tried again shows on the screen again', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, done } = await device(t, api);
-  api.refuse = (cmd) => cmd.type === 'item_add';
-  store.add({ content: 'Refused thought', labels: ['work'], day: TODAY });
-  await store.refresh({ full: true });
-  assert.equal(store.failed.length, 1);
-  assert.equal(has(store, 'Refused thought'), false, 'the recount shows what Todoist holds');
-  api.refuse = null;
-  store.retryFailed(store.failed[0].uuid);
-  assert.equal(has(store, 'Refused thought'), true, 'shown again at once');
-  await store.refresh();
-  assert.equal(api.items.filter((t) => t.content === 'Refused thought').length, 1);
-  assert.equal(store.failed.length, 0);
-  await done();
-});
-
-test('disconnecting while a sync is on its way leaves nothing behind', async (t) => {
-  const api = fakeTodoist();
-  api.add('Private task', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  const door = api.hold(isFullPull);
-  const running = store.refresh({ full: true });
-  await door.arrived;
-  store.signOut();
-  door.release();
-  await running;
-  await sleep(20);
-  assert.equal(store.status.state, 'signedout');
-  assert.equal(store.items.length, 0);
-  assert.equal(storage.getItem('keel.cache.v1'), null, 'the late answer was not written back to the device');
-  assert.equal(storage.getItem('keel.token'), null);
-});
-
-test('a task typed during a recount is on the screen in the gap before it is sent', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  const list = api.hold(isFullPull);
-  const running = store.refresh({ full: true });
-  await list.arrived;
-  store.add({ content: 'Typed in the gap', labels: ['work'], day: TODAY });
-  const send = api.hold(isSend);
-  list.release();
-  await send.arrived; // Todoist's list has replaced the local copy; the new task has not been sent yet
-  assert.equal(has(store, 'Typed in the gap'), true, 'still on the screen');
-  assert.equal(api.items.some((x) => x.content === 'Typed in the gap'), false);
-  send.release();
-  await running;
-  assert.equal(api.items.filter((x) => x.content === 'Typed in the gap').length, 1);
-});
-
-test('a move made during a sync does not snap back in the gap before it is sent', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api);
-  const list = api.hold(isQuickPull);
-  const running = store.refresh();
-  await list.arrived;
-  api.touch(a, { content: 'Call the bank about the card' }); // so the list coming back carries this task
-  store.update(a.id, { due: { date: TOMORROW } }, 'Move');
-  const send = api.hold(isSend);
-  list.release();
-  await send.arrived;
-  assert.equal(store.item(a.id).due.date, TOMORROW, 'the move is still shown');
-  assert.equal(store.item(a.id).content, 'Call the bank about the card');
-  send.release();
-  await running;
-  assert.equal(a.due.date, TOMORROW);
-});
-
-test('Undo on a repeating task during a sync keeps the task on the screen', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store, storage } = await device(t, api);
-  const list = api.hold(isQuickPull);
-  const running = store.refresh();
-  await list.arrived;
-  const snap = store.close(rent.id);
-  store.restore(snap);
-  const closing = api.hold(isClose);
-  list.release();
-  await closing.arrived; // the list has been merged; neither the finish nor the Undo has been sent
-  assert.ok(store.item(rent.id), 'the task is on the screen');
-  assert.equal(store.item(rent.id).due.date, TODAY);
-  assert.ok(JSON.parse(storage.getItem('keel.cache.v1')).items[rent.id], 'and in the saved copy, so a reload shows it too');
-  closing.release();
-  await running;
-  assert.equal(api.closes().length, 1);
-  assert.equal(rent.due.date, TODAY, 'Todoist ends with it back on today');
-  assert.equal(rent.due.is_recurring, true);
-  assert.equal(store.outboxCount, 0);
-});
-
-test('a recount does not call a change that is still waiting a correction', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  api.add('Other', { day: TODAY });
-  const { store } = await device(t, api);
-  for (const act of [() => store.add({ content: 'Typed early', labels: ['work'], day: TODAY }), () => store.close(a.id)]) {
-    const quick = api.hold(isQuickPull); // the quick update that opens a recount
-    const running = store.refresh({ full: true });
-    await quick.arrived;
-    act();
-    quick.release();
-    await running;
-    assert.equal(store.meta.lastRecount.missing + store.meta.lastRecount.extra, 0);
-  }
-  assert.equal(store.log.some((l) => /Corrected/.test(l.text)), false);
-  assert.equal(store.outboxCount, 0);
-});
-
-test('a recount asked for while a sync is running happens in that same sync', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  const quick = api.hold(isQuickPull);
-  const first = store.refresh();
-  await quick.arrived;
-  const before = api.fullPulls().length;
-  const second = store.refresh({ full: true });
-  quick.release();
-  await Promise.all([first, second]);
-  assert.equal(api.fullPulls().length, before + 1, 'the full list was fetched before the caller was told it finished');
-});
-
-test('a task can be finished by the temporary id it had when it was typed', async (t) => {
-  const api = fakeTodoist();
-  const { store } = await device(t, api);
-  const tmp = store.add({ content: 'Typed then ticked', labels: ['work'], day: TODAY });
-  await store.refresh(); // Todoist has given it a real id by now
-  assert.equal(store.item(tmp), null);
-  assert.ok(store.close(tmp), 'the tick still finds it');
-  await store.refresh();
-  assert.equal(api.items.find((x) => x.content === 'Typed then ticked').checked, true);
-});
-
-test('disconnecting while a change is being sent leaves nothing behind', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  const send = api.hold(isSend);
-  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
-  await send.arrived;
-  store.signOut();
-  send.release();
+test('two windows on one device do not drop each other\'s waiting changes', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const a = device(gh);
+  await a.join();
+  const b = device(gh, { storage: a.storage });
+  gh.offline = true;
+  a.store.add({ content: 'From window A', day: TODAY });
+  b.store.add({ content: 'From window B', day: TODAY });
   await sleep(40);
-  assert.deepEqual([...storage.map.keys()], [], 'nothing was written back to the device');
-  assert.equal(store.failed.length, 0, 'and the change was not filed as refused');
-  assert.equal(store.log.length, 0);
-  assert.ok(api.requests.every((r) => r.auth === 'Bearer good-key'), 'no request went out without a key');
+  gh.offline = false;
+  const later = device(gh, { storage: a.storage }); // both windows are closed, the app is opened again
+  await later.sync();
+  assert.deepEqual(gh.open().map((x) => x.content).sort(), ['From window A', 'From window B', 'One']);
 });
 
-test('a sync problem is still shown after a reload, until a sync works', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  api.failSync = 400;
-  await store.refresh();
-  assert.equal(store.trouble.state, 'error');
+// ---------- when the line is bad ----------
 
-  const reloaded = createStore({ onChange: () => {} }); // the same device, opened again
-  t.after(() => reloaded.signOut());
-  assert.equal(reloaded.trouble.state, 'error', 'known before the first sync has even started');
-  const door = api.hold(isPull);
-  const running = reloaded.refresh();
-  await door.arrived;
-  assert.equal(reloaded.trouble.state, 'error', 'and while it runs');
-  api.failSync = 0;
-  door.release();
+test('with no connection changes wait on the device, survive a restart, and are saved exactly once', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.offline = true;
+  d.store.add({ content: 'Typed on the train', day: TODAY });
+  await sleep(30);
+  assert.equal(d.store.trouble.state, 'offline');
+  assert.equal(d.store.outboxCount, 1);
+  d.make();
+  assert.ok(d.has('Typed on the train'));
+  assert.equal(d.store.trouble.state, 'offline', 'a restart does not turn trouble into "all in place"');
+  gh.offline = false;
+  await d.sync();
+  await d.sync();
+  assert.equal(gh.items.filter((x) => x.content === 'Typed on the train').length, 1);
+  assert.equal(d.store.trouble, null);
+});
+
+test('when the answer to a save is lost, nothing is added, finished or moved twice', async () => {
+  const gh = fakeGitHub();
+  const rent = gh.add('Pay rent', { day: '2026-12-22', every: 'every 22nd' });
+  const call = gh.add('Call Sam', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.loseNextReply = true;
+  d.store.close(rent.id);
+  d.store.close(call.id);
+  d.store.add({ content: 'New one', day: TODAY });
+  await sleep(40);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22', 'it did arrive');
+  assert.equal(d.store.outboxCount, 3, 'but the device cannot know that');
+  d.make();
+  await d.sync();
+  assert.equal(d.store.outboxCount, 0);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22');
+  assert.equal(gh.items.filter((x) => x.content === 'New one').length, 1);
+  assert.equal(gh.find('Call Sam').status, 'done');
+});
+
+test('a change made while a sync is running stays on the screen and goes out with that sync', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  const hold = gh.hold(isRead);
+  const running = d.sync({ full: true });
+  await hold.arrived;
+  d.store.add({ content: 'Typed mid-sync', day: TODAY });
+  gh.add('From elsewhere', { day: TODAY });
+  hold.release();
   await running;
-  assert.equal(reloaded.trouble, null);
-  assert.equal(createStore({ onChange: () => {} }).trouble, null, 'a good sync clears it for the next visit too');
+  await quiet(d);
+  assert.ok(d.has('Typed mid-sync') && d.has('From elsewhere'));
+  assert.ok(gh.find('Typed mid-sync') && gh.find('From elsewhere'));
 });
 
-test('after a new key, the first count does not report corrections that never were', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store } = await device(t, api);
-  api.token = 'new-key';
-  store.update(a.id, { labels: ['work'] }, 'Sort'); // tried once with the dead key
-  await store.refresh();
-  store.close(rent.id); // queued behind it, never tried
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal((await store.replaceToken('new-key')).ok, true);
-  assert.equal(rent.due.date, nextMonth(TODAY), 'the finish arrived once');
-  assert.equal(store.meta.lastRecount.missing + store.meta.lastRecount.extra, 0);
-  assert.equal(store.log.some((l) => /Corrected/.test(l.text)), false);
-  assert.equal(store.item(rent.id).due.date, nextMonth(TODAY));
+test('a change made while a save is on its way is not lost', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  const hold = gh.hold(isWrite);
+  const id = d.store.add({ content: 'First words', day: TODAY });
+  await hold.arrived;
+  d.store.update(id, { content: 'Better words' });
+  hold.release();
+  await quiet(d);
+  assert.deepEqual(gh.items.map((x) => x.content), ['Better words']);
+  assert.equal(d.store.items.length, 1);
 });
 
-// ---------- a new key: disconnects, padded keys, and whose account it is ----------
-
-test('disconnecting while a new key waits for the running sync leaves the device disconnected', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  const door = api.hold(isPull);
-  const running = store.refresh(); // still using the dead key
-  await door.arrived;
-  const swap = store.replaceToken('new-key');
-  await sleep(20); // Todoist has said yes to the new key; the swap now waits for the old sync
-  store.signOut();
-  door.release();
-  const res = await swap;
-  await running;
-  assert.equal(res.ok, false);
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'signedout', 'nothing to say about a key on a device that was disconnected');
-  assert.equal(store.signedIn, false, 'the new key did not sign the device back in');
-  assert.equal(storage.getItem('keel.token'), null, 'and was not stored');
-  await sleep(220);
-  assert.equal(api.requests.filter((r) => r.auth === 'Bearer new-key').length, 1, 'the only request with the new key was the check');
+test('an answer that was cut off is a lost connection, never an empty list', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.add('Two', { day: TODAY });
+  gh.cutNextAnswer = true;
+  await d.sync();
+  assert.equal(d.store.trouble.state, 'offline');
+  assert.ok(d.has('One'));
+  await d.sync();
+  assert.ok(d.has('Two'));
 });
 
-test('disconnecting while Todoist is still checking a new key says nothing and stores nothing', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const door = api.hold(isPull); // the check of the new key
-  const swap = store.replaceToken('new-key');
-  await door.arrived;
-  store.signOut();
-  door.release();
-  const res = await swap;
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'signedout');
-  assert.equal(res.message, '', 'no error text is left behind for the next visit to the form');
-  assert.equal(storage.getItem('keel.token'), null);
-  assert.equal(store.signedIn, false);
+test('a request that gets no answer is given up on, and the change goes out on the next try', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh, { timeoutMs: 60 });
+  await d.join();
+  const hold = gh.hold(isWrite);
+  d.store.add({ content: 'Slow line', day: TODAY });
+  await hold.arrived;
+  await sleep(100);
+  assert.equal(d.store.trouble.state, 'offline');
+  assert.match(d.store.trouble.message, /too long/);
+  hold.release();
+  await sleep(10);
+  await d.sync();
+  assert.equal(gh.items.filter((x) => x.content === 'Slow line').length, 1);
 });
 
-test('a key pasted with a space or a line break around it is accepted, at sign-in and as a new key', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const storage = fakeStorage();
-  globalThis.localStorage = storage;
-  globalThis.fetch = api.fetch;
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  assert.equal((await store.signIn('  good-key\n')).ok, true);
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal((await store.replaceToken('\tnew-key \n')).ok, true);
-  assert.equal(storage.getItem('keel.token'), 'new-key');
-  assert.equal(api.requests.at(-1).auth, 'Bearer new-key');
+test('after a failed sync the app tries again by itself, and stops once one works', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh, { retryDelays: [10, 20, 30] });
+  await d.join();
+  gh.offline = true;
+  d.store.add({ content: 'Waiting for signal', day: TODAY });
+  await sleep(80);
+  assert.equal(gh.find('Waiting for signal'), undefined);
+  gh.offline = false;
+  await quiet(d);
+  assert.ok(gh.find('Waiting for signal'));
+  const n = gh.requests.length;
+  await sleep(80);
+  assert.equal(gh.requests.length, n);
 });
 
-test('a new key accepted just before the connection drops is kept, and is not reported as done', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage, done } = await device(t, api);
-  api.token = 'new-key';
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const door = api.hold(isSend); // the first change sent with the new key
-  const swap = store.replaceToken('new-key');
-  await door.arrived;
-  api.offline = true;
-  door.release();
-  const res = await swap;
-  assert.equal(res.ok, false, 'the sync after the swap did not finish');
-  assert.equal(res.swapped, true, 'but the key was accepted and is the one in use');
-  assert.equal(res.state, 'offline');
-  assert.equal(storage.getItem('keel.token'), 'new-key');
-  assert.equal(store.outboxCount, 1, 'the change is still waiting');
-  assert.equal(store.trouble.state, 'offline', 'the screen no longer asks for a key');
-  api.offline = false;
-  await done();
-  assert.equal(store.trouble, null);
-  assert.equal(store.outboxCount, 0);
-  assert.equal(api.items.filter((x) => x.content === 'Waiting').length, 1, 'sent once, with the new key');
+test('a busy GitHub is a passing problem', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  gh.fail = 403;
+  gh.failMessage = 'You have exceeded a secondary rate limit';
+  await d.sync();
+  assert.equal(d.store.trouble.state, 'offline');
+  gh.fail = 503;
+  await d.sync();
+  assert.equal(d.store.trouble.state, 'offline');
+  gh.fail = 0;
+  await d.sync();
+  assert.equal(d.store.trouble, null);
 });
 
-test('signing in again while the last session\'s sync is still on its way starts from a clean, full list', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  const door = api.hold(isPull);
-  const running = store.refresh();
-  await door.arrived;
-  store.signOut();
-  const again = store.signIn('good-key');
-  await sleep(20);
-  door.release();
-  const res = await again;
-  await running;
-  assert.equal(res.ok, true);
-  assert.equal(store.status.state, 'ok', 'the new session ran its own sync');
-  assert.ok(has(store, 'Existing'), 'and has the tasks');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  assert.equal(JSON.parse(storage.getItem('keel.cache.v1')).userId, 'u1');
+test('putting the app away sends what is waiting at once, in a way that outlives the page', async () => {
+  const gh = fakeGitHub();
+  let away = false;
+  const d = device(gh, { settleMs: 5000, away: () => away });
+  await d.join();
+  d.store.add({ content: 'Last thing before the lock screen', day: TODAY });
+  assert.equal(gh.writes().length, 0);
+  away = true;
+  await d.store.sendNow();
+  assert.ok(gh.find('Last thing before the lock screen'));
+  assert.equal(gh.writes()[0].keepalive, true);
+  away = false;
+  d.store.add({ content: 'In plain sight', day: TODAY });
+  await d.store.sendNow();
+  assert.equal(gh.writes()[1].keepalive, false);
 });
 
-test('a device that never recorded whose it is asks before taking a key for an account with none of its tasks', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  const first = await device(t, api);
-  // The copy on this device was saved by the version before this one: it does not say whose account it is.
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  // The key on the device is dead, so no sync can tell it. A change is waiting.
-  api.token = 'other-key';
-  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
-  store.update(a.id, { labels: ['work'] }, 'Sort "Existing"');
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  // The pasted key works, but it is for someone else's Todoist: other tasks, another user.
-  api.userId = 'u2';
-  api.items.length = 0;
-  api.add('Somebody else task', { day: TODAY });
-  const res = await store.replaceToken('other-key');
-  assert.equal(res.ok, false);
-  assert.equal(res.swapped, false, 'the key is not taken on a guess');
-  assert.equal(res.state, 'unsure');
-  assert.equal(first.storage.getItem('keel.token'), 'good-key');
-  assert.ok(api.sends().every((r) => r.auth === 'Bearer good-key'), 'nothing waiting here was sent with the other key');
-  assert.equal(api.items.some((x) => x.content === 'Private thought'), false, 'the other account did not get the task');
-  assert.equal(store.outboxCount, 2);
-  assert.equal(store.failed.length, 0);
-  assert.ok(has(store, 'Existing'), 'the saved copy is still on the screen');
-  // Saying "use it anyway" is still possible, so nobody is locked out when every saved task has gone from Todoist.
-  const forced = await store.replaceToken('other-key', { sure: true });
-  assert.equal(forced.swapped, true);
+test('nothing new means nothing is downloaded again', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  await d.sync();
+  assert.ok(gh.reads().at(-1).etag, 'the device says which version it has');
+  assert.equal(d.store.trouble, null);
+  gh.add('Two', { day: TODAY });
+  await d.sync();
+  assert.ok(d.has('Two'));
 });
 
-test('a device that never recorded whose it is takes its own new key without asking', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const first = await device(t, api);
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  api.token = 'new-key';
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.ok, true, 'the saved tasks are in this account, so there is nothing to ask');
-  assert.equal(api.items.filter((x) => x.content === 'Waiting').length, 1);
-  assert.equal(JSON.parse(first.storage.getItem('keel.cache.v1')).userId, 'u1', 'and now the device knows whose it is');
+// ---------- the sheet itself ----------
+
+test('a sheet broken by hand is never written over, and works again once it is mended', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  const good = gh.files.get('tasks.csv').text;
+  const broken = `${good}"never closed,open,,,,\n`;
+  gh.put('tasks.csv', broken);
+  d.store.add({ content: 'Typed meanwhile', day: TODAY });
+  await sleep(60);
+  assert.equal(gh.files.get('tasks.csv').text, broken);
+  assert.equal(d.store.trouble.state, 'error');
+  assert.match(d.store.trouble.message, /cannot be read: a quotation mark is never closed\. Nothing is written over it/);
+  assert.ok(d.has('One') && d.has('Typed meanwhile'), 'the device still shows its copy');
+  gh.put('tasks.csv', good);
+  await d.sync();
+  assert.deepEqual(gh.open().map((x) => x.content), ['One', 'Typed meanwhile']);
 });
 
-test('the account is compared after the running sync has ended, not before', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const first = await device(t, api);
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  // A second, working key that belongs to another account, next to the device's own working key.
-  const mine = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    if (init.headers.Authorization !== 'Bearer other-key') return mine(url, init);
-    const data = { full_sync: true, sync_token: 'x', items: [], notes: [], user: { id: 'u2' } };
-    return { status: 200, ok: true, json: async () => data, text: async () => JSON.stringify(data) };
-  };
-  const door = api.hold(isFullPull);
-  const running = store.refresh({ full: true }); // this sync is the one that learns whose device it is
-  await door.arrived;
-  const swap = store.replaceToken('other-key');
-  await sleep(20);
-  door.release();
-  const res = await swap;
-  await running;
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'auth');
-  assert.match(res.message, /different Todoist account/);
-  assert.equal(first.storage.getItem('keel.token'), 'good-key');
-  assert.ok(has(store, 'Existing'));
+test('a sheet without its columns, or with a short row, is refused with the row that is wrong', () => {
+  assert.throws(() => fromCsv('hello\nworld\n'), /the column "Task" is missing/);
+  assert.throws(() => fromCsv('Task,Status,Id\nOne,open,a\nTwo,open\n'), /row 3 has 2 cells and needs 3/);
 });
 
-test('an answer that does not say whose key it is does not replace the key', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  api.userId = null; // Todoist answers 200, with no user in it
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.ok, false);
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'error');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  api.userId = 'u1';
-  assert.equal((await store.replaceToken('new-key')).ok, true);
+test('a row typed into the sheet by hand becomes a task, and every device calls it the same', async () => {
+  const gh = fakeGitHub();
+  gh.put('tasks.csv', 'Task,Status,Side,Impact,Due,Id,Colour\nBuy milk,,personal,80,2026-12-24,,blue\nBuy milk,open,personal,,,,\n,,,,,,\n');
+  const a = device(gh);
+  await a.join();
+  const b = device(gh);
+  await b.join();
+  assert.deepEqual(a.store.items.map((x) => x.id), b.store.items.map((x) => x.id));
+  assert.equal(new Set(a.store.items.map((x) => x.id)).size, 2);
+  const [milk] = a.store.items;
+  assert.deepEqual([milk.at, milk.due.date, milk.labels], [{ impact: 80 }, TODAY, ['personal']]);
+  a.store.close(milk.id);
+  await quiet(a);
+  assert.match(gh.files.get('tasks.csv').text, /blue/, 'a column added by hand is kept');
+  await b.sync();
+  assert.equal(b.store.items.length, 1);
 });
 
-test('disconnecting while the first sync with a new key runs is not reported as a key that was accepted', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const door = api.hold(isSend); // the first change sent with the new key
-  const swap = store.replaceToken('new-key');
-  await door.arrived;
-  store.signOut();
-  door.release();
-  const res = await swap;
-  assert.equal(res.state, 'signedout');
-  assert.equal(res.swapped, false, 'the device holds no key now, so the form has nothing to announce');
-  assert.equal(storage.getItem('keel.token'), null);
-  assert.equal(store.signedIn, false);
+test('a sheet deleted by hand is put back from the device', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.files.delete('tasks.csv');
+  await d.sync();
+  assert.ok(gh.find('One'));
+  assert.ok(d.has('One'));
+  assert.match(d.store.log[0].text, /put its copy back/);
 });
 
-test('a read that fails while checking a repeating finish does not file the finish as refused', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store } = await device(t, api);
-  api.offline = true;
-  store.close(rent.id);
-  await sleep(220);
-  await store.refresh(); // tried once, with no connection
-  assert.equal(store.outboxCount, 1);
-  api.offline = false;
-  api.failSync = 400; // the look-before-sending read now answers with an error
-  await store.refresh();
-  assert.equal(store.trouble.state, 'error');
-  assert.equal(store.failed.length, 0, 'the finish was never sent, so Todoist cannot have refused it');
-  assert.equal(store.outboxCount, 1, 'it is still waiting');
-  api.failSync = 0;
-  await store.refresh();
-  assert.equal(store.outboxCount, 0);
-  assert.equal(rent.due.date, nextMonth(TODAY), 'and goes through once the read works');
-  assert.equal(api.closes().length, 1);
+test('a token that has lost the repository is not mistaken for an empty list', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.visible = false;
+  await d.sync({ full: true });
+  assert.equal(d.store.trouble.state, 'auth');
+  assert.ok(d.has('One'));
+  gh.visible = true;
+  await d.sync();
+  assert.equal(d.store.trouble, null);
 });
 
-test('a device that never recorded whose it is also asks when its saved tasks were all finished here and are waiting', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  const first = await device(t, api);
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  api.token = 'other-key';
-  store.close(a.id); // the only saved task is finished here, so the saved copy has no task left in it
-  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  api.userId = 'u2'; // the pasted key works, but it is for someone else's Todoist
-  api.items.length = 0;
-  api.add('Somebody else task', { day: TODAY });
-  const res = await store.replaceToken('other-key');
-  assert.equal(res.swapped, false, 'the key is not taken on a guess');
-  assert.equal(res.state, 'unsure');
-  assert.equal(first.storage.getItem('keel.token'), 'good-key');
-  assert.equal(api.requests.filter((r) => r.auth === 'Bearer other-key' && (isSend(r.path, r.body) || isClose(r.path))).length, 0, 'nothing waiting here was sent with the other key');
-  assert.equal(api.items.some((x) => x.content === 'Private thought'), false);
-  assert.equal(store.outboxCount, 2);
-  assert.equal(store.failed.length, 0);
-});
-
-test('a device that never recorded whose it is takes its own key without asking when its only saved task is waiting to be finished', async (t) => {
-  const api = fakeTodoist();
-  const a = api.add('Existing', { day: TODAY });
-  const first = await device(t, api);
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  api.token = 'new-key';
-  store.close(a.id);
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.ok, true, 'the task the waiting finish is about is in this account, so there is nothing to ask');
-  assert.equal(a.checked, true, 'and the finish went through');
-  assert.equal(store.outboxCount, 0);
-});
-
-// ---------- late answers, a page closed mid-finish, and Undo of a task deleted elsewhere ----------
-
-test('disconnecting leaves nothing behind, whatever answer was on its way', async (t) => {
-  // slow: the answer has started to arrive and is still being read when the device is disconnected.
-  // held: the request itself is still on its way.
-  const sort = (store, a) => store.update(a.id, { labels: ['work'] }, 'Sort "Private task"');
-  const cases = [
-    { name: 'a list still being read', slow: isPull },
-    { name: 'the answer to a new task still being read', slow: isSend, change: (store) => store.add({ content: 'Private thought', labels: ['personal'], day: TODAY }) },
-    { name: 'a 403 on one task still being read', slow: isClose, set: (api, a) => { api.forbid = a.id; }, change: (store, a) => store.close(a.id) },
-    { name: 'a 400 still being read', slow: isSend, set: (api) => { api.failSync = 400; }, change: sort },
-    { name: 'a finish on its way', held: isClose, change: (store, a) => store.close(a.id) },
-    { name: 'a change on its way when the connection drops', held: isSend, then: (api) => { api.offline = true; }, change: sort },
-  ];
-  for (const c of cases) {
-    const api = fakeTodoist();
-    const a = api.add('Private task', { day: TODAY });
-    const { store, storage } = await device(t, api);
-    if (c.set) c.set(api, a);
-    let reading;
-    let finish;
-    const started = new Promise((r) => { reading = r; });
-    const rest = new Promise((r) => { finish = r; });
-    if (c.slow) {
-      globalThis.fetch = async (url, init) => {
-        const res = await api.fetch(url, init);
-        const path = new URL(url).pathname.replace('/api/v1', '');
-        if (!c.slow(path, init.body ? JSON.parse(init.body) : null)) return res;
-        const wait = (readBody) => async () => {
-          reading();
-          await rest;
-          return readBody();
-        };
-        return { ...res, json: wait(res.json), text: wait(res.text) };
-      };
+test('finished tasks move to the file of their year, and none is lost on the way', async () => {
+  const gh = fakeGitHub();
+  gh.add('Open one', { day: TODAY });
+  gh.edit((rows) => {
+    for (let i = 0; i < 30; i += 1) {
+      const at = i < 5 ? '2025-12-30T10:00:00.000Z' : i < 28 ? '2026-10-01T10:00:00.000Z' : '2026-12-20T10:00:00.000Z';
+      rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], added_at: at, updated_at: at, finished_at: at });
     }
-    const door = c.held ? api.hold(c.held) : null;
-    if (c.change) c.change(store, a);
-    const running = store.refresh();
-    await (door ? door.arrived : started);
-    store.signOut();
-    if (c.then) c.then(api);
-    if (door) door.release();
-    finish();
-    await running;
-    await sleep(40);
-    assert.deepEqual([...storage.map.keys()], [], `${c.name}: nothing was written back to the device`);
-    assert.equal(store.failed.length, 0, `${c.name}: nothing was filed as refused`);
-    assert.equal(store.log.length, 0, `${c.name}: nothing was added to the log`);
-    assert.equal(store.items.length, 0, `${c.name}: nothing is shown`);
-    assert.equal(store.status.state, 'signedout', c.name);
+  });
+  const d = device(gh);
+  await d.join();
+  await quiet(d);
+  assert.deepEqual(gh.items.map((x) => x.content), ['Open one', 'Finished 28', 'Finished 29'], 'recent ones stay');
+  assert.equal(gh.rows('finished-2025.csv').size, 5);
+  assert.equal(gh.rows('finished-2026.csv').size, 23);
+  const n = gh.requests.length;
+  await d.sync();
+  assert.ok(gh.requests.length - n <= 2, 'and it does not happen again and again');
+});
+
+test('when writing the year file fails, nothing leaves the sheet', async () => {
+  const gh = fakeGitHub();
+  gh.edit((rows) => {
+    for (let i = 0; i < 26; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], finished_at: '2026-10-01T10:00:00.000Z' });
+  });
+  gh.readOnly = true;
+  const d = device(gh);
+  await d.join();
+  assert.equal(gh.items.length, 26);
+  assert.equal(d.store.trouble.state, 'auth');
+});
+
+// ---------- tokens ----------
+
+test('a wrong token, a public repository and a missing one are refused, and nothing is kept', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  assert.match((await d.join('github_pat_wrong')).message, /did not accept that token/);
+  assert.match((await d.join('has a space')).message, /does not look like/);
+  assert.match((await d.join('')).message, /Paste the access token/);
+  assert.match((await d.store.signIn(gh.token, 'other')).message, /cannot see someone\/other/);
+  gh.isPrivate = false;
+  assert.match((await d.join()).message, /public repository/);
+  gh.offline = true;
+  assert.match((await d.join()).message, /No connection/);
+  assert.equal(d.store.signedIn, false);
+  assert.equal(d.storage.map.size, 0);
+});
+
+test('a token that stopped working is replaced without losing what was waiting', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.token = 'github_pat_new';
+  d.store.add({ content: 'Typed with a dead token', day: TODAY });
+  await sleep(40);
+  assert.equal(d.store.trouble.state, 'auth');
+  const no = await d.store.replaceToken('github_pat_mistyped');
+  assert.deepEqual([no.ok, no.swapped], [false, false]);
+  assert.equal(d.store.outboxCount, 1);
+  const yes = await d.store.replaceToken('  github_pat_new\n');
+  assert.equal(yes.ok, true);
+  assert.ok(gh.find('Typed with a dead token'));
+  assert.equal(JSON.parse(d.storage.getItem('keel.gh.v1')).token, 'github_pat_new');
+});
+
+test('a token that may only read is reported, and the change is kept', async () => {
+  const gh = fakeGitHub();
+  gh.readOnly = true;
+  const d = device(gh);
+  await d.join();
+  d.store.add({ content: 'Cannot be written', day: TODAY });
+  await sleep(40);
+  assert.equal(d.store.trouble.state, 'auth');
+  assert.match(d.store.trouble.message, /may not change/);
+  assert.equal(d.store.outboxCount, 1);
+});
+
+test('disconnecting in the middle of a save or a read leaves nothing behind', async () => {
+  for (const match of [isWrite, isRead]) {
+    const gh = fakeGitHub();
+    gh.add('One', { day: TODAY });
+    const d = device(gh);
+    await d.join();
+    const hold = gh.hold(match);
+    if (match === isWrite) d.store.add({ content: 'Half way', day: TODAY });
+    else d.sync({ full: true });
+    await hold.arrived;
+    d.store.signOut();
+    hold.release();
+    await sleep(30);
+    assert.equal(d.store.signedIn, false);
+    assert.equal(d.store.status.state, 'signedout');
+    assert.deepEqual(d.store.items, []);
+    assert.equal(d.storage.map.size, 0);
   }
 });
 
-test('an Undo waiting behind a finish that had already arrived stays on the screen', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store, done } = await device(t, api);
-  api.loseNextReply = true;
-  const snap = store.close(rent.id);
-  await store.refresh(); // Todoist moved it on; the answer was lost
-  store.restore(snap); // Undo
-  const send = api.hold(isSend); // the Undo, held at the door
-  const running = store.refresh();
-  await send.arrived; // the retry has looked, seen that the finish arrived, and not sent it again
-  assert.equal(api.closes().length, 1);
-  assert.equal(store.item(rent.id).due.date, TODAY, 'the Undo is still shown while it waits');
-  send.release();
-  await running;
-  assert.equal(rent.due.date, TODAY);
-  assert.equal(store.item(rent.id).due.date, TODAY);
-  await done();
+test('the sample tasks stay in memory and never reach the network', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.store.startDemo();
+  assert.ok(d.store.items.length > 20);
+  d.store.close(d.get('Pay rent').id);
+  await quiet(d);
+  assert.ok(d.get('Pay rent').due.date > TODAY);
+  assert.equal(gh.requests.length, 0);
+  d.make();
+  assert.equal(d.store.isDemo, true);
+  d.store.signOut();
+  assert.equal(d.storage.map.size, 0);
 });
 
-test('a repeating task is not finished twice when the page is closed before the answer arrives', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store } = await device(t, api);
-  // Todoist does the work, but the page is closed before the answer gets back to it.
-  let reached;
-  const arrived = new Promise((r) => { reached = r; });
-  globalThis.fetch = async (url, init) => {
-    const res = await api.fetch(url, init);
-    if (!isClose(new URL(url).pathname)) return res;
-    reached();
-    return new Promise(() => {});
+// ---------- a save that arrived without its answer, and what others did since ----------
+
+test('a save whose answer was lost is found again, so nothing the other device did since is undone', async () => {
+  const gh = fakeGitHub();
+  const report = gh.add('Report', { day: TODAY });
+  const phone = device(gh);
+  await phone.join();
+  const laptop = device(gh);
+  await laptop.join();
+  gh.loseNextReply = true;
+  phone.store.update(report.id, { due: { date: TOMORROW } });
+  await sleep(40);
+  assert.equal(phone.store.outboxCount, 1);
+  await laptop.sync();
+  laptop.store.update(report.id, { due: { date: '2026-12-31' } });
+  await quiet(laptop);
+  phone.make(); // the phone was put away and is opened again
+  const before = gh.writes().length;
+  await phone.sync();
+  assert.equal(gh.find('Report').due.date, '2026-12-31');
+  assert.equal(phone.get('Report').due.date, '2026-12-31');
+  assert.equal(phone.store.outboxCount, 0);
+  assert.equal(gh.writes().length, before, 'and nothing is saved a second time');
+});
+
+test('a save that never arrived is not taken for one that did', async () => {
+  const gh = fakeGitHub();
+  const report = gh.add('Report', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.offline = true;
+  d.store.update(report.id, { due: { date: TOMORROW } });
+  await sleep(40);
+  gh.offline = false;
+  await d.sync();
+  assert.equal(gh.find('Report').due.date, TOMORROW);
+});
+
+/** The changes of one save laid over the sheet, then something else happens, then the same changes come again. */
+function again(start, ops, meanwhile = []) {
+  return [...project(project(project(fromCsv(start), ops), meanwhile), ops).values()];
+}
+const T = (n) => `2026-12-24T10:0${n}:00.000Z`;
+
+test('the same change laid on twice never undoes what came between, even when the first try cannot be found', () => {
+  const start = 'Task,Status,Due,Repeats,Step of,Id\nReport,open,2026-12-24,,,a\nPay rent,open,2026-12-22,every 22nd,,r\nSend the receipt,open,,,r,s\nWater plants,open,,every 3 days,,w\n';
+  const [report, rent] = [...fromCsv(start).values()];
+  const close = (id, n, more = {}) => ({ kind: 'close', id, uuid: `c${id}${n}`, createdAt: T(n), today: TODAY, dueBefore: null, ...more });
+  const undo = (row, n) => ({ kind: 'back', id: row.id, uuid: `b${n}`, createdAt: T(n), rows: [row] });
+  const row = (rows, id) => rows.find((t) => t.id === id);
+
+  let rows = again(start, [close('a', 1), undo(report, 2), close('r', 1, { dueBefore: '2026-12-22' }), undo(rent, 2)], [close('a', 5), close('r', 5, { dueBefore: '2026-12-22' })]);
+  assert.equal(row(rows, 'a').status, 'done', 'an old Undo does not reopen a task that was finished later');
+  assert.equal(row(rows, 'r').due.date, '2027-01-22', 'nor bring back an old date');
+
+  rows = again(start, [close('s', 1), close('r', 2, { dueBefore: '2026-12-22' })]);
+  assert.deepEqual([row(rows, 'r').due.date, row(rows, 's').status], ['2027-01-22', 'open'], 'a step does not start the next round finished');
+
+  rows = again(start, [close('w', 1)]);
+  assert.equal(row(rows, 'w').due.date, '2026-12-27', 'a repeating task without a date is not finished twice');
+});
+
+test('an Undo still works when the task was changed elsewhere in between', () => {
+  const start = 'Task,Status,Due,Id\nReport,open,2026-12-24,a\n';
+  const [report] = [...fromCsv(start).values()];
+  const rows = project(fromCsv(start), [
+    { kind: 'close', id: 'a', uuid: '1', createdAt: T(1), today: TODAY, dueBefore: null },
+    { kind: 'update', id: 'a', uuid: '2', createdAt: T(4), args: { content: 'Report, final' } },
+    { kind: 'back', id: 'a', uuid: '3', createdAt: T(2), rows: [report] },
+  ]);
+  assert.deepEqual([rows.get('a').status, rows.get('a').content], ['open', 'Report, final']);
+});
+
+test('a finish still counts when another device only moved the date', async () => {
+  const gh = fakeGitHub();
+  const rent = gh.add('Pay rent', { day: '2026-12-22', every: 'every 22nd' });
+  const a = device(gh);
+  await a.join();
+  const b = device(gh);
+  await b.join();
+  b.store.update(rent.id, { due: { ...b.get('Pay rent').due, date: TODAY } });
+  await quiet(b);
+  a.store.close(rent.id);
+  await quiet(a);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22');
+});
+
+test('one old answer does not make the newest sheet look old', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const d = device(gh);
+  await d.join();
+  gh.add('Two', { day: TODAY });
+  gh.add('Three', { day: TODAY });
+  await d.sync();
+  gh.slow = 1;
+  await d.sync({ full: true });
+  await d.sync();
+  assert.ok(d.has('Three'));
+});
+
+// ---------- two windows on one device ----------
+
+test('what was typed in a window that is closed goes out from the window that stays', async () => {
+  const gh = fakeGitHub();
+  const a = device(gh, { settleMs: 5000 });
+  await a.join();
+  const b = device(gh, { storage: a.storage });
+  await b.sync();
+  a.store.add({ content: 'Typed in A', day: TODAY }); // and A is closed
+  await b.sync();
+  assert.ok(gh.find('Typed in A'));
+  assert.ok(b.has('Typed in A'));
+});
+
+test('a window that wakes up does not send again what another window has sent', async () => {
+  const gh = fakeGitHub();
+  const report = gh.add('Report', { day: TODAY });
+  const a = device(gh);
+  await a.join();
+  gh.offline = true;
+  a.store.update(report.id, { due: { date: TOMORROW } });
+  await sleep(40);
+  gh.offline = false;
+  const c = device(gh, { storage: a.storage });
+  await c.sync();
+  c.store.update(report.id, { due: { date: '2026-12-31' } });
+  await quiet(c);
+  await a.sync();
+  assert.equal(gh.find('Report').due.date, '2026-12-31');
+  assert.deepEqual([a.store.outboxCount, a.get('Report').due.date], [0, '2026-12-31']);
+});
+
+test('disconnecting in one window disconnects the other, and nothing comes back on the device', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  const a = oldDevice(gh, td);
+  await a.sync();
+  const b = device(gh, { td, storage: a.storage });
+  await b.sync();
+  a.store.stopCopying();
+  await quiet(a);
+  b.clock.ms += 3600000;
+  await b.sync({ full: true });
+  assert.equal(b.store.todoist, null);
+  assert.equal([...a.storage.map.values()].some((v) => v.includes(td.token)), false);
+  a.store.signOut();
+  b.store.add({ content: 'Too late', day: TODAY });
+  await b.sync();
+  assert.equal(b.store.signedIn, false);
+  assert.equal(a.storage.map.size, 0);
+});
+
+test('a window with an older copy does not put it in place of the newer one', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY });
+  const a = device(gh);
+  await a.join();
+  const b = device(gh, { storage: a.storage, clock: a.clock });
+  await b.sync();
+  a.store.add({ content: 'Two', day: TODAY });
+  await quiet(a);
+  gh.offline = true;
+  await b.sync();
+  assert.ok(device(gh, { storage: a.storage }).has('Two'));
+});
+
+test('a device with no room left still shows and sends what is typed', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  d.storage.setItem = () => {
+    throw new Error('QuotaExceededError');
   };
-  store.close(rent.id);
-  store.refresh();
-  await arrived;
-  assert.equal(rent.due.date, nextMonth(TODAY));
-
-  globalThis.fetch = api.fetch;
-  const reopened = createStore({ onChange: () => {} }); // the same device, opened again
-  t.after(() => reopened.signOut());
-  await reopened.refresh();
-  assert.equal(api.closes().length, 1, 'the finish was not sent a second time');
-  assert.equal(rent.due.date, nextMonth(TODAY), 'no date was skipped');
-  assert.equal(reopened.outboxCount, 0);
-  assert.equal(reopened.item(rent.id).due.date, nextMonth(TODAY), 'and it shows on its next date');
+  d.store.add({ content: 'No room', day: TODAY });
+  assert.ok(d.has('No room'));
+  await quiet(d);
+  assert.ok(gh.find('No room'));
 });
 
-test('an Undo does not put a task that was deleted elsewhere back on the screen', async (t) => {
-  for (const todoist of ['refuses the Undo', 'accepts the Undo and says nothing more']) {
-    const api = fakeTodoist();
-    api.add('Existing', { day: TODAY });
-    const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-    const { store, done } = await device(t, api);
-    api.offline = true;
-    const snap = store.close(rent.id);
-    await store.refresh(); // tried once, no connection
-    store.restore(snap); // Undo, still offline
-    assert.ok(store.item(rent.id));
-    // Meanwhile the task is deleted on another device, so Todoist refuses the finish.
-    api.touch(rent, { is_deleted: true });
-    api.forbid = rent.id;
-    if (todoist === 'refuses the Undo') api.refuse = (cmd) => cmd.type === 'item_update' && cmd.args.id === rent.id;
+test('a device the older version left looking at the samples can be connected for good', async () => {
+  const gh = fakeGitHub();
+  gh.add('Real task', { day: TODAY });
+  const storage = fakeStorage();
+  storage.setItem('keel.token', 'demo');
+  const d = device(gh, { storage });
+  assert.equal(d.store.isDemo, true);
+  await d.join();
+  d.make();
+  assert.equal(d.store.isDemo, false);
+  assert.ok(d.has('Real task'));
+});
+
+// ---------- cells typed by hand ----------
+
+test('dates, times and words typed by hand are understood, and what is not goes to the notes', () => {
+  const rows = [...fromCsv([
+    'Task,Status,Impact,Due,Time,Deadline,Minutes,Notes,Id',
+    'A,,,2027-1-5,9:00,1/9/2027,30 min,,a',
+    'B,To do,72,12/31/2026 2:30 PM,,,1.5 hours,,b',
+    'C,Complete,,,,,,,c',
+    'D,waiting,soon,next week,9am,31/12/2026,a while,Mine,d',
+    ',,,2026-12-30,,,,only a note,',
+    ',,,,,,,,',
+  ].join('\n')).values()];
+  assert.equal(rows.length, 5);
+  const [a, b, c, d, e] = rows;
+  assert.deepEqual([a.due.date, a.deadline.date, a.duration.amount, a.description], ['2027-01-05T09:00:00', '2027-01-09', 30, '']);
+  assert.deepEqual([b.status, b.at, b.due.date, b.duration.amount], ['open', { impact: 72 }, '2026-12-31T14:30:00', 90]);
+  assert.equal(c.status, 'done');
+  assert.deepEqual([d.status, d.due], ['open', null]);
+  assert.equal(d.description, 'Mine\nStatus: waiting\nDue: next week\nTime: 9am\nDeadline: 31/12/2026\nMinutes: a while\nImpact: soon');
+  assert.deepEqual([e.content, e.due.date, e.description], ['Untitled', '2026-12-30', 'only a note']);
+  const text = toCsv(new Map(rows.map((t) => [t.id, t])));
+  assert.equal(toCsv(fromCsv(text)), text, 'and it is said once, not again at every save');
+});
+
+// ---------- the files beside the sheet ----------
+
+test('steps of a finished step stay in the sheet while the task above them is open', () => {
+  const at = '2026-10-01T10:00:00.000Z';
+  const rows = fromCsv(`Task,Status,Step of,Finished,Id\nMonthly report,open,,,top\nNumbers,done,top,${at},mid\nAsk Kim,done,mid,${at},low\nOther,done,,${at},x\n`);
+  assert.deepEqual(shelvable(rows, '2026-12-01').map((t) => t.id), ['x']);
+});
+
+test('a year file broken by hand holds up nothing, and one over 1 MB is still read', async () => {
+  for (const big of [false, true]) {
+    const gh = fakeGitHub();
+    gh.edit((rows) => {
+      for (let i = 0; i < 30; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], finished_at: '2026-10-01T10:00:00.000Z' });
+    });
+    if (big) {
+      gh.put('finished-2026.csv', toCsv(new Map([['old', { id: 'old', content: 'x'.repeat(9000), status: 'done', checked: true, finished_at: '2026-09-01T10:00:00.000Z' }]])));
+      gh.bigFrom = 8000;
+    } else gh.put('finished-2026.csv', 'Task,Status,Id\n"broken');
+    const d = device(gh);
+    await d.join();
+    await quiet(d);
+    assert.equal(d.store.trouble, null);
+    if (big) assert.equal(gh.rows('finished-2026.csv').size, 31);
     else {
-      globalThis.fetch = async (url, init) => {
-        const cmd = init.body ? (JSON.parse(init.body).commands || [])[0] : null;
-        if (cmd && cmd.type === 'item_update') return { status: 200, ok: true, json: async () => ({ sync_status: { [cmd.uuid]: 'ok' } }), text: async () => '' };
-        return api.fetch(url, init);
-      };
+      assert.equal(gh.items.length, 30);
+      assert.match(d.store.log[0].text, /finished-2026\.csv on GitHub cannot be read/);
     }
-    api.offline = false;
-    await store.refresh();
-    assert.equal(store.item(rent.id), null, `Todoist ${todoist}: the deleted task is not shown`);
-    assert.equal(store.items.length, api.open().length);
-    assert.equal(store.outboxCount, 0);
-    await done();
   }
 });
 
-test('Try again on a refused Undo does not put a deleted task back on the screen', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const once = api.add('One-off', { day: TODAY });
-  const { store, done } = await device(t, api);
-  api.offline = true;
-  store.restore(store.close(once.id)); // Done, then Undo, with no connection
-  api.touch(once, { is_deleted: true }); // deleted on another device meanwhile
-  api.forbid = once.id;
-  api.refuse = (cmd) => cmd.type === 'item_update' && cmd.args.id === once.id;
-  api.offline = false;
-  await store.refresh();
-  assert.equal(store.failed.length, 3, 'the finish and both halves of the Undo are kept in the Ledger');
-  assert.equal(store.item(once.id), null);
-  for (const f of [...store.failed]) store.retryFailed(f.uuid); // "Try again" on each
-  await done();
-  assert.equal(store.failed.length, 3, 'refused again');
-  assert.equal(store.item(once.id), null, 'the deleted task is not shown');
-  assert.equal(store.items.length, api.open().length);
-});
+// ---------- moving out of Todoist ----------
 
-test('leaving the sample tasks in the middle of a sync leaves nothing behind and sends nothing', async (t) => {
+/** A device as the version before this one left it. */
+function oldDevice(gh, td, { outbox = [], failed = [], idmap = {}, connected = true } = {}) {
   const storage = fakeStorage();
-  globalThis.localStorage = storage;
-  const sent = [];
-  globalThis.fetch = async (url) => {
-    sent.push(url);
-    return { status: 401, ok: false, json: async () => ({}), text: async () => '' };
-  };
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  assert.equal((await store.signIn('demo')).ok, true);
-  for (const full of [false, true]) {
-    if (!store.signedIn) await store.signIn('demo');
-    const running = store.refresh({ full });
-    await sleep(20); // the sample backend takes 60 ms to answer
-    store.signOut(); // "Leave the sample tasks"
-    await running;
-    await sleep(100);
-    assert.deepEqual([...storage.map.keys()], [], 'nothing was written back to the device');
-    assert.equal(store.items.length, 0);
-    assert.equal(store.status.state, 'signedout');
-    assert.deepEqual(sent, [], 'nothing was sent to Todoist');
-  }
-});
-
-test('signing in starts a fresh activity list', async (t) => {
-  const storage = fakeStorage();
-  // What a second tab that was still open can leave behind after this device was disconnected.
-  storage.setItem('keel.log.v1', JSON.stringify([{ at: '2026-12-20T03:00:00Z', text: 'Recount: 412 open tasks in Todoist, 412 here. They match.' }]));
-  globalThis.localStorage = storage;
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  globalThis.fetch = api.fetch;
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  assert.equal((await store.signIn(api.token)).ok, true);
-  assert.deepEqual(store.log.map((l) => l.text), ['First count: 1 open tasks in Todoist.']);
-  assert.equal(JSON.parse(storage.getItem('keel.log.v1')).length, 1, 'and the saved list holds nothing from before');
-});
-
-test('a new key is not swapped in when Todoist answers the check with an error', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  api.token = 'new-key';
-  store.add({ content: 'Waiting', labels: ['work'], day: TODAY });
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  api.failSync = 400;
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.ok, false);
-  assert.equal(res.swapped, false);
-  assert.equal(res.state, 'error');
-  assert.match(res.message, /answered with an error \(400\)/, 'a failed read is not called a refused change');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  assert.equal(store.trouble.state, 'auth', 'the screen still asks for a new key');
-  assert.equal(store.outboxCount, 1);
-  assert.equal(store.failed.length, 0);
-});
-
-test('a failed read of the list is worded as an error from Todoist, not as a refused change', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  api.failSync = 400;
-  await store.refresh();
-  assert.match(store.trouble.message, /^Todoist answered with an error \(400\)/);
-  assert.doesNotMatch(store.trouble.message, /refused the change/);
-});
-
-// ---------- pieces of the fixes that nothing else holds in place ----------
-
-// ---------- pieces of the last round that no test held in place ----------
-
-// The copy on this device was saved by the version before this one: it does not say whose account it is.
-async function deviceWithNoAccountOnRecord(t, api) {
-  const first = await device(t, api);
-  const saved = JSON.parse(first.storage.getItem('keel.cache.v1'));
-  delete saved.userId;
-  first.storage.setItem('keel.cache.v1', JSON.stringify(saved));
-  const store = createStore({ onChange: () => {} });
-  t.after(() => store.signOut());
-  return { store, storage: first.storage };
+  storage.setItem('keel.token', td.token);
+  storage.setItem('keel.cache.v1', JSON.stringify({ items: {}, syncToken: 'v3' }));
+  storage.setItem('keel.outbox.v1', JSON.stringify(outbox));
+  storage.setItem('keel.failed.v1', JSON.stringify(failed));
+  storage.setItem('keel.idmap.v1', JSON.stringify(idmap));
+  if (connected) storage.setItem('keel.gh.v1', JSON.stringify({ token: gh.token, owner: 'someone', repo: 'lam-gi-data', branch: 'main' }));
+  return device(gh, { td, storage });
 }
 
-test('a device that never recorded whose it is asks before taking another account\'s key even when no change is waiting', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
-  api.token = 'other-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal(store.outboxCount, 0, 'nothing is waiting');
-  api.userId = 'u2'; // the pasted key works, but it is for someone else's Todoist
-  api.items.length = 0;
-  api.add('Somebody else task', { day: TODAY });
-  const res = await store.replaceToken('other-key');
-  assert.equal(res.swapped, false, 'the key is not taken on a guess');
-  assert.equal(res.state, 'unsure');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  assert.ok(has(store, 'Existing'), 'the saved copy is still on the screen');
-  assert.equal(has(store, 'Somebody else task'), false, 'and the other account is not shown in its place');
+test('the first start copies every open task from Todoist, whole, and changes nothing there', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  const trip = td.add('Plan the trip', { day: TODAY, time: '09:00', labels: ['personal', 'deep'], priority: 4, minutes: 45, deadline: '2027-01-10', description: 'Line one\nLine two', comment: 'Why now: flights go up.' });
+  td.add('Pack', { parent: trip.id, order: 1 });
+  td.add('Pay rent', { day: '2027-01-22', every: 'every month on the 22nd starting Jan 22 2027', comment: 'Ask about the heating' });
+  td.add('No date');
+  td.add('Already done').checked = true;
+  const d = oldDevice(gh, td);
+  await d.sync();
+  assert.deepEqual(gh.items.map((x) => x.content), ['Plan the trip', 'Pack', 'Pay rent', 'No date']);
+  const row = gh.find('Plan the trip');
+  assert.deepEqual([row.id, row.due.date, row.labels, row.at, row.duration.amount, row.deadline.date, row.description, row.why], [trip.id, `${TODAY}T09:00:00`, ['personal', 'deep'], { urgent: 80, impact: 85, sure: 30 }, 45, '2027-01-10', 'Line one\nLine two', 'flights go up.']);
+  assert.equal(gh.find('Pack').parent_id, trip.id);
+  assert.equal(gh.find('Pay rent').comments, 'Ask about the heating');
+  assert.match(d.store.log.map((l) => l.text).join(), /Copied 4 tasks from Todoist/);
+  d.store.close('td3');
+  await quiet(d);
+  assert.equal(gh.find('Pay rent').due.date, '2027-02-22');
+  assert.ok(!gh.files.get('tasks.csv').text.includes(td.token) && !gh.files.get('copied-from-todoist.json').text.includes(td.token));
+  assert.equal(d.storage.getItem('keel.outbox.v1'), null, 'what the older version left is cleared');
 });
 
-test('a device that never recorded whose it is asks before sending a task typed here to an account it cannot recognise', async (t) => {
-  const api = fakeTodoist(); // nothing open in Todoist when the copy was saved
-  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
-  api.token = 'other-key';
-  store.add({ content: 'Private thought', labels: ['personal'], day: TODAY });
-  await store.refresh();
-  await sleep(220);
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  assert.equal(store.outboxCount, 1);
-  api.userId = 'u2';
-  api.add('Somebody else task', { day: TODAY });
-  const res = await store.replaceToken('other-key');
-  assert.equal(res.swapped, false, 'the key is not taken on a guess');
-  assert.equal(res.state, 'unsure');
-  assert.equal(storage.getItem('keel.token'), 'good-key');
-  assert.equal(api.items.some((x) => x.content === 'Private thought'), false, 'the other account did not get the task');
-  assert.equal(store.outboxCount, 1, 'it is still waiting here');
+test('tasks are copied once: not again after a restart, by a second device, or after they were finished', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  td.add('Two', { day: TODAY });
+  const a = oldDevice(gh, td);
+  await a.sync();
+  a.store.close('td1');
+  await quiet(a);
+  a.make();
+  a.clock.ms += 3600000;
+  await a.sync({ full: true });
+  const b = oldDevice(gh, td);
+  await b.sync();
+  assert.deepEqual(gh.items.map((x) => [x.content, x.status]), [['Two', 'open'], ['One', 'done']]);
+  assert.deepEqual(b.store.items.map((x) => x.content), ['Two']);
 });
 
-test('a device with nothing saved and nothing waiting takes a new key without asking', async (t) => {
-  const api = fakeTodoist();
-  const { store, storage } = await deviceWithNoAccountOnRecord(t, api);
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const res = await store.replaceToken('new-key');
-  assert.equal(res.state, 'ok', 'there is nothing here that could go to the wrong account, so there is nothing to ask');
-  assert.equal(res.swapped, true);
-  assert.equal(storage.getItem('keel.token'), 'new-key');
+test('a task another helper adds to Todoist later still arrives, once, until that is switched off', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  const d = oldDevice(gh, td);
+  await d.sync();
+  td.add('From a call', { day: TODAY, added_at: '2026-12-24T17:00:00.000000Z' });
+  await d.sync();
+  assert.equal(d.has('From a call'), false, 'Todoist is not asked every minute');
+  d.clock.ms += 11 * 60000;
+  await d.sync();
+  assert.ok(gh.find('From a call'));
+  d.clock.ms += 11 * 60000;
+  await d.sync();
+  assert.equal(gh.items.length, 2);
+  d.store.stopCopying();
+  await quiet(d);
+  const n = td.requests.length;
+  td.add('Too late', { day: TODAY, added_at: '2026-12-24T19:00:00.000000Z' });
+  await d.sync({ full: true });
+  assert.equal(td.requests.length, n);
+  assert.equal([...d.storage.map.values()].some((v) => v.includes(td.token)), false, 'the Todoist key is off the device');
 });
 
-test('a new key that was accepted is not asked for again when the page is reopened before its first sync has finished', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api);
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const door = api.hold(isFullPull); // the first list asked for with the new key
-  const swap = store.replaceToken('new-key');
-  await door.arrived;
-  // The page is closed here and opened again: the same device, with what it had saved.
-  const reopened = createStore({ onChange: () => {} });
-  t.after(() => reopened.signOut());
-  assert.equal(reopened.signedIn, true);
-  assert.equal(reopened.trouble, null, 'the saved verdict was about the old key, so no key is asked for');
-  door.release();
-  assert.equal((await swap).ok, true);
+test('changes the older version was still waiting to send are made in the sheet', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  const at = '2026-12-24T10:00:00.000Z';
+  const rent = td.add('Pay rent', { day: '2026-12-22', every: 'every 22nd' });
+  td.add('Call Sam', { day: TODAY });
+  td.add('Arrived but the answer was lost', { day: TODAY, added_at: '2026-12-24T10:00:01.000000Z' });
+  const known = td.add('Had its id already', { day: TODAY });
+  const add = (n, content) => ({ kind: 'add', uuid: `u${n}`, createdAt: at, tempId: `tmp-${n}`, id: `tmp-${n}`, args: { content, labels: ['work'], due: { date: TODAY } } });
+  const d = oldDevice(gh, td, {
+    idmap: { 'tmp-9': known.id },
+    failed: [{ kind: 'update', uuid: 'u6', createdAt: '2026-12-24T09:00:00.000Z', id: 'td2', args: { priority: 4 }, error: 'refused' }],
+    outbox: [
+      add(1, 'Typed offline'),
+      add(2, 'Arrived but the answer was lost'),
+      { kind: 'update', uuid: 'u3', createdAt: at, id: 'tmp-1', args: { priority: 3 } },
+      { kind: 'close', uuid: 'u4', createdAt: at, id: rent.id, recurring: true, dueBefore: '2026-12-22' },
+      { kind: 'update', uuid: 'u5', createdAt: at, id: 'tmp-9', args: { content: 'Renamed' } },
+    ],
+  });
+  await d.sync();
+  assert.equal(d.store.outboxCount, 0);
+  assert.deepEqual(gh.items.map((x) => x.content).sort(), ['Arrived but the answer was lost', 'Call Sam', 'Pay rent', 'Renamed', 'Typed offline']);
+  assert.equal(gh.find('Typed offline').at.impact, 75);
+  assert.equal(gh.find('Pay rent').due.date, '2027-01-22');
+  assert.equal(gh.find('Call Sam').at.impact, 85);
 });
 
-test('a refused Undo of a task deleted elsewhere is gone at the next visit, even when the page was closed before the full list arrived', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const once = api.add('One-off', { day: TODAY });
-  const { store, done } = await device(t, api);
-  const snap = store.close(once.id);
-  await done(); // the finish has reached Todoist
-  assert.equal(once.checked, true);
-  api.touch(once, { is_deleted: true }); // deleted on another device, and this device has heard of it
-  await store.refresh();
-  api.forbid = once.id;
-  api.refuse = (cmd) => cmd.type === 'item_update' && cmd.args.id === once.id;
-  // The page is closed while the full list that follows the refusal is still on its way.
-  let reached;
-  const arrived = new Promise((r) => { reached = r; });
-  globalThis.fetch = async (url, init) => {
-    const body = init.body ? JSON.parse(init.body) : null;
-    if (isFullPull(new URL(url).pathname.replace('/api/v1', ''), body)) {
-      reached();
-      return new Promise(() => {});
-    }
-    return api.fetch(url, init);
-  };
-  store.restore(snap); // Undo: the task is painted back from its picture
-  assert.ok(store.item(once.id));
-  store.refresh();
-  await arrived;
-  assert.equal(store.failed.length, 2, 'both halves of the Undo were refused');
-
-  globalThis.fetch = api.fetch;
-  const reopened = createStore({ onChange: () => {} }); // the same device, opened again
-  t.after(() => reopened.signOut());
-  await reopened.refresh();
-  assert.equal(reopened.item(once.id), null, 'the deleted task is not shown');
-  assert.equal(reopened.items.length, api.open().length);
+test('a device with only a Todoist key keeps what is waiting until it is connected', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  const d = oldDevice(gh, td, { connected: false, outbox: [{ kind: 'add', uuid: 'u1', createdAt: '2026-12-24T10:00:00.000Z', tempId: 'tmp-1', id: 'tmp-1', args: { content: 'Typed before', labels: [], due: null } }] });
+  assert.equal(d.store.signedIn, false);
+  assert.deepEqual(d.store.leftover, { waiting: 1 });
+  await d.join('github_pat_wrong');
+  assert.deepEqual(d.store.leftover, { waiting: 1 });
+  assert.equal((await d.join()).ok, true);
+  await quiet(d);
+  assert.deepEqual(gh.items.map((x) => x.content), ['One', 'Typed before']);
 });
 
-test('a finish that Todoist answers with "not found" is set aside in the Ledger and does not hold up the next change', async (t) => {
-  const api = fakeTodoist();
-  const gone = api.add('Gone', { day: TODAY });
-  api.add('Existing', { day: TODAY });
-  const { store, done } = await device(t, api);
-  api.items.splice(api.items.indexOf(gone), 1); // removed from Todoist for good; this device has not heard yet
-  store.close(gone.id);
-  store.add({ content: 'After', labels: ['work'], day: TODAY });
-  await done();
-  assert.equal(store.failed.length, 1, 'the finish is kept in the Ledger as refused');
-  assert.equal(store.outboxCount, 0, 'and nothing waits behind it');
-  assert.equal(store.trouble, null);
-  assert.equal(api.items.filter((x) => x.content === 'After').length, 1);
+test('until the first copy has worked the app does not pass an empty list off as the list', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  td.offline = true;
+  const d = oldDevice(gh, td);
+  await d.sync();
+  assert.equal(d.store.meta.lastSyncAt, null);
+  assert.equal(d.store.trouble.state, 'error');
+  assert.match(d.store.todoist.problem, /No connection to Todoist/);
+  td.offline = false;
+  await d.sync({ full: true });
+  assert.ok(d.has('One'));
+  assert.equal(d.store.trouble, null);
 });
 
-test('an Undo of a task deleted elsewhere is not painted back when the page is closed while the finish is on its way', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store } = await device(t, api);
-  api.offline = true;
-  const snap = store.close(rent.id);
-  await store.refresh(); // tried once, no connection
-  store.restore(snap); // Undo, still offline
-  api.touch(rent, { is_deleted: true }); // deleted on another device meanwhile
-  api.offline = false;
-  // The look-before-sending read reports the task deleted. The page is closed while the finish is on its way.
-  let reached;
-  const arrived = new Promise((r) => { reached = r; });
-  globalThis.fetch = async (url, init) => {
-    if (!isClose(new URL(url).pathname)) return api.fetch(url, init);
-    reached();
-    return new Promise(() => {});
-  };
-  store.refresh();
-  await arrived;
-  assert.equal(store.item(rent.id), null);
-  // Opened again. Todoist refuses the finish and takes the Undo without saying more.
-  api.forbid = rent.id;
-  globalThis.fetch = async (url, init) => {
-    const cmd = init.body ? (JSON.parse(init.body).commands || [])[0] : null;
-    if (cmd && cmd.type === 'item_update') return { status: 200, ok: true, json: async () => ({ sync_status: { [cmd.uuid]: 'ok' } }), text: async () => '' };
-    return api.fetch(url, init);
-  };
-  const reopened = createStore({ onChange: () => {} });
-  t.after(() => reopened.signOut());
-  assert.equal(reopened.item(rent.id), null);
-  await reopened.refresh();
-  assert.equal(reopened.outboxCount, 0);
-  assert.equal(reopened.item(rent.id), null, 'the deleted task is not shown');
-  assert.equal(reopened.items.length, api.open().length);
+test('when the save during the copy fails, the copy is finished later without doubles', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  td.add('Two', { day: TODAY });
+  const d = oldDevice(gh, td, { outbox: [{ kind: 'add', uuid: 'u1', createdAt: '2026-12-24T10:00:00.000Z', tempId: 'tmp-1', id: 'tmp-1', args: { content: 'Typed before', labels: [], due: null } }] });
+  gh.loseNextReply = true;
+  await d.sync();
+  assert.equal(d.store.trouble.state, 'offline');
+  d.make();
+  d.clock.ms += 11 * 60000;
+  await d.sync();
+  await quiet(d);
+  assert.deepEqual(gh.items.map((x) => x.content), ['One', 'Two', 'Typed before']);
+  assert.ok(gh.files.has('copied-from-todoist.json'));
 });
 
-test('a sync verdict is kept again once the page has come back after being put away', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store, storage } = await device(t, api);
-  const saved = () => (JSON.parse(storage.getItem('keel.cache.v1')).lastEnd || {}).state;
-  t.after(() => dispatchEvent(new Event('pageshow')));
-  dispatchEvent(new Event('pagehide'));
-  api.offline = true;
-  await store.refresh();
-  assert.equal(saved(), 'ok', 'a failure while the page is going away is not kept');
-  dispatchEvent(new Event('pageshow')); // brought back, as from the back/forward cache
-  await store.refresh();
-  assert.equal(saved(), 'offline', 'a failure after it came back is kept');
+test('a dead Todoist key does not hold up a device whose tasks are in the sheet already', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  const a = oldDevice(gh, td);
+  await a.sync();
+  const b = oldDevice(gh, { ...td, token: 'dead' }, { outbox: [{ kind: 'close', uuid: 'u1', createdAt: '2026-12-24T10:00:00.000Z', id: 'td1' }] });
+  await b.sync();
+  assert.equal(b.store.trouble, null);
+  assert.match(b.store.todoist.problem, /did not accept the key/);
+  assert.equal(gh.find('One').status, 'done', 'and what was waiting there still counts');
 });
 
-test('a repeating finish that is not sent again, because Todoist already shows the task on another date, is noted in the activity list', async (t) => {
-  const api = fakeTodoist();
-  const rent = api.add('Pay rent', { day: TODAY, every: 'every month' });
-  const { store } = await device(t, api);
-  // The page is closed while the finish is on its way, and the request never reaches Todoist.
-  let reached;
-  const arrived = new Promise((r) => { reached = r; });
-  globalThis.fetch = async (url, init) => {
-    if (!isClose(new URL(url).pathname)) return api.fetch(url, init);
-    reached();
-    return new Promise(() => {});
-  };
-  store.close(rent.id);
-  store.refresh();
-  await arrived;
-  globalThis.fetch = api.fetch;
-  api.touch(rent, { due: { ...rent.due, date: TOMORROW } }); // meanwhile moved by a day on another device
-  const reopened = createStore({ onChange: () => {} });
-  t.after(() => reopened.signOut());
-  await reopened.refresh();
-  assert.equal(api.closes().length, 0, 'the finish is not sent: Todoist may already have moved the task on');
-  assert.equal(reopened.outboxCount, 0);
-  assert.equal(reopened.item(rent.id).due.date, TOMORROW, 'the task is still shown, on the date Todoist has');
-  assert.ok(reopened.log.some((l) => /Pay rent/.test(l.text) && /not sent again/.test(l.text)), 'and the activity list says the finish was not sent again');
+test('a new device can bring the tasks over with a Todoist key, and a wrong key changes nothing', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  const d = device(gh, { td });
+  await d.join();
+  const no = await d.store.copyWith('wrong');
+  assert.equal(no.ok, false);
+  assert.equal(d.store.todoist, null);
+  const yes = await d.store.copyWith(td.token);
+  assert.equal(yes.ok, true);
+  assert.ok(gh.find('One'));
 });
 
-// ----- keeping in step without being asked -----
-
-test('a change made with no connection is sent by itself once the connection is back', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api, { options: { retryDelays: [40, 80] } });
-  api.offline = true;
-  store.update(call.id, { due: { date: TOMORROW } });
-  await sleep(200); // the 150 ms send pause, and the first try
-  assert.equal(store.trouble.state, 'offline');
-  assert.equal(store.outboxCount, 1, 'the change waits on the device');
-  api.offline = false;
-  // Nothing is tapped and nothing is opened from here on.
-  await sleep(200);
-  assert.equal(store.outboxCount, 0, 'it went out on a later try');
-  assert.equal(store.trouble, null);
-  assert.equal(call.due.date, TOMORROW, 'and Todoist has it');
+test('the same sheet always gives the same text, so an unchanged list is never saved again', async () => {
+  const gh = fakeGitHub();
+  gh.add('One', { day: TODAY, labels: ['work', 'deep'], minutes: 30 });
+  const text = gh.files.get('tasks.csv').text;
+  assert.equal(toCsv(fromCsv(text)), text);
+  const d = device(gh);
+  await d.join();
+  const lesson = d.store.learn('Something');
+  d.store.forget(lesson);
+  await quiet(d);
+  assert.equal(gh.writes().length, 0);
 });
 
-test('the tries keep coming while the connection stays away, and stop once one works', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api, { options: { retryDelays: [20, 40] } });
-  let tries = 0;
-  globalThis.fetch = async (url, init) => {
-    tries += 1;
-    return api.fetch(url, init);
-  };
-  api.offline = true;
-  store.update(call.id, { due: { date: TOMORROW } });
-  await sleep(420);
-  assert.ok(tries >= 4, `tried again and again (${tries} tries)`);
-  api.offline = false;
-  await sleep(150);
-  assert.equal(store.outboxCount, 0);
-  const after = tries;
-  await sleep(200);
-  assert.equal(tries, after, 'no more tries once everything is in place');
+test('a task finished here long ago does not come back when another device is opened for the first time', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  for (let i = 0; i < 30; i += 1) td.add(`Task ${i}`, { day: TODAY, added_at: `2026-12-24T09:${10 + i}:00.000000Z` });
+  const a = oldDevice(gh, td);
+  await a.sync();
+  for (let i = 0; i < 28; i += 1) a.store.close(`td${i + 1}`);
+  await quiet(a);
+  a.clock.ms += 20 * 86400000;
+  await a.sync();
+  await quiet(a);
+  assert.equal(gh.items.length, 2, 'the finished ones have moved out of the sheet');
+  const b = oldDevice(gh, td);
+  await b.sync();
+  assert.deepEqual(b.store.items.map((x) => x.content), ['Task 28', 'Task 29']);
 });
 
-test('a key that stopped working is not tried again and again', async (t) => {
-  const api = fakeTodoist();
-  api.add('Existing', { day: TODAY });
-  const { store } = await device(t, api, { options: { retryDelays: [20, 40] } });
-  api.token = 'new-key';
-  await store.refresh();
-  assert.equal(store.trouble.state, 'auth');
-  const asked = api.requests.length;
-  await sleep(200);
-  assert.equal(api.requests.length, asked, 'only a new key can fix this, so nothing is sent until there is one');
+test('a first copy that failed is tried again at the next sync, not ten minutes later', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  td.add('One', { day: TODAY });
+  td.offline = true;
+  const d = oldDevice(gh, td);
+  await d.sync();
+  d.store.add({ content: 'Typed meanwhile', day: TODAY });
+  await quiet(d);
+  assert.equal(d.store.trouble.state, 'error', 'a list without the tasks is not passed off as the list');
+  td.offline = false;
+  await d.sync();
+  assert.ok(d.has('One') && d.has('Typed meanwhile'));
+  assert.equal(d.store.trouble, null);
 });
 
-test('without a list of waits the store never tries by itself', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api);
-  api.offline = true;
-  store.update(call.id, { due: { date: TOMORROW } });
-  await sleep(200);
-  api.offline = false;
-  await sleep(200);
-  assert.equal(store.outboxCount, 1, 'still waiting');
-  await store.refresh();
-  assert.equal(store.outboxCount, 0);
+test('a task finished in Todoist after the copy is finished here too, unless it was changed here later', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  const one = td.add('One', { day: TODAY });
+  const two = td.add('Two', { day: TODAY });
+  const d = oldDevice(gh, td);
+  await d.sync();
+  d.store.update('td2', { at: { impact: 85 } });
+  await quiet(d);
+  td.finish(one, '2026-12-24T18:00:00.000000Z');
+  td.finish(two, '2026-12-17T18:00:00.000000Z');
+  d.clock.ms += 11 * 60000;
+  await d.sync();
+  assert.deepEqual([gh.find('One').status, gh.find('Two').status], ['done', 'open']);
 });
 
-test('a request that gets no answer is given up on, and the change goes out on the next try', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api, { options: { retryDelays: [40], timeoutMs: 60 } });
-  // The first send reaches nobody: no answer, no error, nothing.
-  let hung = 0;
-  globalThis.fetch = async (url, init) => {
-    const body = init.body ? JSON.parse(init.body) : null;
-    if (!hung && isSend(new URL(url).pathname.replace('/api/v1', ''), body)) {
-      hung += 1;
-      return new Promise(() => {});
-    }
-    return api.fetch(url, init);
-  };
-  store.update(call.id, { due: { date: TOMORROW } });
-  await sleep(150 + 60 + 30);
-  assert.equal(hung, 1);
-  assert.equal(store.trouble.state, 'offline', 'a request with no answer counts as no connection');
-  assert.match(store.trouble.message, /too long/);
-  assert.equal(store.outboxCount, 1, 'the change is still on the device');
-  await sleep(150);
-  assert.equal(store.outboxCount, 0, 'and it went out on the next try');
-  assert.equal(call.due.date, TOMORROW);
-  assert.equal(api.sends().length, 1, 'once');
-});
-
-test('an answer that stops arriving halfway is not read as an empty answer', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store } = await device(t, api, { options: { timeoutMs: 50 } });
-  // Todoist says 200 and then the body never finishes. The request is cut off by the time limit.
-  let cut = 0;
-  globalThis.fetch = async (url, init) => {
-    const body = init.body ? JSON.parse(init.body) : null;
-    if (!cut && isSend(new URL(url).pathname.replace('/api/v1', ''), body)) {
-      cut += 1;
-      return {
-        status: 200,
-        ok: true,
-        text: async () => '',
-        json: () => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')))),
-      };
-    }
-    return api.fetch(url, init);
-  };
-  store.update(call.id, { due: { date: TOMORROW } });
-  await sleep(150 + 50 + 40);
-  assert.equal(store.outboxCount, 1, 'the change is not counted as sent');
-  assert.equal(store.trouble.state, 'offline');
-  await store.refresh();
-  assert.equal(store.outboxCount, 0);
-  assert.equal(call.due.date, TOMORROW);
-});
-
-test('a change sent while the app is put away outlives the page; in plain sight nothing is different', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const rent = api.add('Pay rent', { day: TODAY });
-  let outOfSight = false;
-  const { store, done } = await device(t, api, { options: { away: () => outOfSight } });
-  const seen = [];
-  globalThis.fetch = async (url, init) => {
-    const path = new URL(url).pathname.replace('/api/v1', '');
-    seen.push({ path, body: init.body ? JSON.parse(init.body) : null, keepalive: init.keepalive });
-    return api.fetch(url, init);
-  };
-  const writes = () => seen.filter((r) => isSend(r.path, r.body) || isClose(r.path));
-  const reads = () => seen.filter((r) => isPull(r.path, r.body));
-
-  store.update(call.id, { due: { date: TOMORROW } });
-  await done();
-  assert.equal(writes().length, 1);
-  assert.ok(seen.every((r) => r.keepalive === false), 'in plain sight every request is an ordinary one');
-
-  seen.length = 0;
-  outOfSight = true;
-  store.close(rent.id);
-  store.add({ content: 'Buy stamps', day: TODAY });
-  store.sendNow();
-  await done();
-  assert.equal(writes().length, 2);
-  assert.ok(writes().every((r) => r.keepalive === true), 'out of sight, every change is sent with keepalive');
-  assert.ok(reads().length > 0 && reads().every((r) => r.keepalive === false), 'a read is not: its answer is of no use to a closed page');
-  assert.equal(rent.checked, true);
-});
-
-test('putting the app away sends what is waiting at once, without the short pause', async (t) => {
-  const api = fakeTodoist();
-  const call = api.add('Call the bank', { day: TODAY });
-  const { store, done } = await device(t, api);
-  store.update(call.id, { due: { date: TOMORROW } });
-  assert.equal(api.sends().length, 0);
-  store.sendNow(); // what the app calls when the page is hidden
-  await sleep(40); // far less than the 150 ms pause
-  assert.equal(api.sends().length, 1, 'already sent');
-  assert.equal(call.due.date, TOMORROW);
-  await done();
-  assert.equal(api.sends().length, 1, 'and not sent a second time when the pause would have ended');
-  assert.equal(store.sendNow(), null, 'with nothing waiting there is nothing to do');
+test('a task typed again is not taken for the one with the same words that was there before', async () => {
+  const gh = fakeGitHub();
+  const td = fakeTodoist();
+  const milk = td.add('Buy milk', { day: TODAY, added_at: '2026-12-23T10:00:00.000000Z' });
+  const a = oldDevice(gh, td);
+  await a.sync();
+  a.store.close(milk.id);
+  await quiet(a);
+  const phone = oldDevice(gh, td, { outbox: [{ kind: 'add', uuid: 'u1', createdAt: '2026-12-24T10:00:00.000Z', tempId: 'tmp-1', id: 'tmp-1', args: { content: 'Buy milk', labels: [], due: { date: TODAY } } }] });
+  await phone.sync();
+  await quiet(phone);
+  assert.deepEqual(gh.open().map((x) => x.content), ['Buy milk']);
 });

@@ -1,6 +1,8 @@
 // Pure logic: dates, sorting tasks into places, ranking, and the ledger audit.
 // No DOM and no network here, so every rule can be tested on its own.
 
+import { pointOf, pullOf, urgentNow, onBothSides } from './space.js';
+
 export const LABEL = {
   work: 'work',
   personal: 'personal',
@@ -8,6 +10,7 @@ export const LABEL = {
   deep: 'deep',
   claude: 'claude',
   dropped: 'dropped',
+  thought: 'thought', // kept for later: not a task yet, looked at again on its date
 };
 
 export const DEFAULT_SETTINGS = {
@@ -42,7 +45,7 @@ export function diffDays(a, b) {
   return Math.round((parseDay(a) - parseDay(b)) / 86400000);
 }
 
-// Todoist sends a date ("2026-12-22"), a floating time ("2026-12-22T09:00:00")
+// A due date is a day ("2026-12-22"), a floating time ("2026-12-22T09:00:00")
 // or a fixed moment ("2026-12-22T02:00:00Z"). Floating values are read as written,
 // so "9am" stays 9am in whatever time zone the device is in.
 export function parseDue(due) {
@@ -57,13 +60,12 @@ export function parseDue(due) {
   return { day: raw.slice(0, 10), time: raw.slice(11, 16) };
 }
 
-// The due value to send to Todoist for a day and an optional time. A repeating task keeps its rule.
-export function dueFor(item, day, time = null) {
+// The due value for a day and an optional time. A repeating task keeps its rule,
+// unless another one is given ('' stops it repeating).
+export function dueFor(item, day, time = null, repeat = null) {
+  const string = repeat != null ? repeat : item && item.due && item.due.is_recurring ? item.due.string : '';
   const date = time ? `${day}T${time}:00` : day;
-  if (item && item.due && item.due.is_recurring) {
-    return { date, string: item.due.string, is_recurring: true, lang: item.due.lang || 'en' };
-  }
-  return { date };
+  return string ? { date, string, is_recurring: true } : { date };
 }
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -195,25 +197,16 @@ const REPLY_WORDS = /^(reply|rsvp|respond|answer|get back to|confirm with)\b/i;
 const MONEY_WORDS = /\b(pay|invoice|rent|reimburse|wire|bill|refund|downgrade|cancel)\b/i;
 const OUTREACH_WORDS = /^(message|text|email|call|send|tell|ask|nudge|follow up|schedule|book)\b/i;
 
-// ---------- derive: one flat task from Todoist becomes one row the app understands ----------
+// ---------- derive: one task from the sheet becomes one row the screens understand ----------
 
 export function durationMinutes(duration) {
   if (!duration || !duration.amount) return 0;
   return duration.unit === 'day' ? duration.amount * 480 : duration.amount;
 }
 
-export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
-  const open = items.filter((t) => !t.checked && !t.is_deleted);
+export function derive(items, today, settings = DEFAULT_SETTINGS) {
+  const open = items.filter((t) => !t.checked);
   const byId = new Map(open.map((t) => [t.id, t]));
-
-  const whyByTask = new Map();
-  const sortedNotes = [...(notes || [])]
-    .filter((n) => !n.is_deleted && n.item_id)
-    .sort((a, b) => String(a.posted_at).localeCompare(String(b.posted_at)));
-  for (const n of sortedNotes) {
-    const m = String(n.content || '').match(/^\s*why now:\s*(.+)/i);
-    if (m) whyByTask.set(n.item_id, m[1].trim());
-  }
 
   const rows = new Map();
   for (const t of open) {
@@ -230,7 +223,6 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
       description: t.description || '',
       labels,
       parentId: t.parent_id && byId.has(t.parent_id) ? t.parent_id : null,
-      priority: t.priority || 1,
       day: due ? due.day : null,
       time: due ? due.time : null,
       recurring: Boolean(t.due && t.due.is_recurring),
@@ -247,11 +239,14 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
       areaGuessed: !hasArea,
       waiting: waitingTagged || waitingGuess,
       waitingGuessed: waitingGuess,
+      thought: labels.includes(LABEL.thought),
+      order: t.child_order || 0,
       deep: labels.includes(LABEL.deep) || minutes >= settings.deepMinutes,
       claude: labels.includes(LABEL.claude)
         ? claudeSession(t.content, t.description) || { url: null, project: null, phrase: null }
         : claudeSession(t.content, t.description),
-      why: whyByTask.get(t.id) || null,
+      why: t.why || null,
+      placed: t.at || null,
       children: [],
       pending: Boolean(t._pending),
     });
@@ -273,13 +268,16 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
     row.effectiveDay = effectiveDay(row);
     if (parent) parent.children.push(row.id);
   }
+  // Steps show in the order they were written.
+  for (const row of rows.values()) {
+    if (row.children.length > 1) row.children.sort((a, b) => rows.get(a).order - rows.get(b).order);
+  }
 
   for (const row of rows.values()) {
     row.rolled = row.day && row.day < today ? diffDays(today, row.day) : 0;
     row.bucket = bucketOf(row, rows, today);
-    const ranked = rank(row, today);
-    row.score = ranked.score;
-    row.reason = ranked.reason;
+    place(row, today);
+    row.reason = reasonFor(row, today);
   }
   return rows;
 }
@@ -305,13 +303,29 @@ function bucketOf(row, rows, today) {
 
 // ---------- ranking, with the reason shown to the user ----------
 
-export function rank(row, today) {
+// Works out where the task sits today and how hard it pulls. See space.js.
+function place(row, today) {
+  row.point = pointOf(row.placed, {
+    area: row.area,
+    thought: row.thought,
+    deep: row.deep,
+    steps: row.children.length > 0,
+    reply: REPLY_WORDS.test(row.content),
+    money: MONEY_WORDS.test(row.content),
+    message: OUTREACH_WORDS.test(row.content),
+  });
+  const on = row.placed && row.placed.on;
+  const deadline = row.deadline ? diffDays(row.deadline, today) : null;
+  row.urgent = Math.round(urgentNow(row.point, { since: on ? diffDays(today, on) : 0, deadline, timed: row.day === today && Boolean(row.time), carried: row.rolled }));
+  row.score = pullOf(row.point, { urgent: row.urgent, lastDay: deadline !== null && deadline <= 0 });
+  row.both = onBothSides(row.point);
+}
+
+/** The line under a task: what Claude wrote, or else the plainest thing that is true about it. */
+export function reasonFor(row, today) {
+  if (row.why) return row.why;
   const reasons = [];
   const add = (weight, text) => reasons.push({ weight, text });
-
-  if (row.priority === 4) add(1000, 'Marked as a top priority');
-  else if (row.priority === 3) add(400, 'Marked as important');
-  else if (row.priority === 2) add(150, 'Marked as worth doing soon');
 
   if (row.deadline) {
     const d = diffDays(row.deadline, today);
@@ -333,9 +347,8 @@ export function rank(row, today) {
   if (row.minutes && row.minutes <= 15) add(30, `Quick: ${formatMinutes(row.minutes)}`);
 
   reasons.sort((a, b) => b.weight - a.weight);
-  const score = reasons.reduce((sum, r) => sum + r.weight, 0);
-  const fallback = row.day === today ? 'Due today' : row.day ? `Due ${relativeDay(row.day, today)}` : 'No date yet';
-  return { score, reason: row.why || (reasons[0] ? reasons[0].text : fallback) };
+  if (reasons[0]) return reasons[0].text;
+  return row.day === today ? 'Due today' : row.day ? `Due ${relativeDay(row.day, today)}` : 'No date yet';
 }
 
 export function byRank(a, b) {
@@ -347,11 +360,15 @@ export function byRank(a, b) {
 
 // ---------- the lists each screen shows ----------
 
-const inMode = (row, mode) => mode === 'all' || row.area === mode;
+// Something that truly belongs to both sides shows on both.
+const inMode = (row, mode) => mode === 'all' || row.area === mode || row.both;
 const shown = (row) => !row.ridesWithParent;
 
+// A thought kept for later is never ranked against tasks, so it cannot take a place among them.
+const isThought = (row) => row.thought && (row.bucket === 'now' || row.bucket === 'ahead');
+
 export function selectNow(rows, mode) {
-  const all = [...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && inMode(r, mode));
+  const all = [...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && !isThought(r) && inMode(r, mode));
   const quick = all.filter((r) => !r.deep).sort(byRank);
   const deep = all.filter((r) => r.deep).sort(byRank);
   return { top: quick.slice(0, 3), rest: quick.slice(3), deep };
@@ -364,8 +381,16 @@ export function selectWaiting(rows, mode, today) {
     .map((r) => ({ ...r, nudgeDue: r.day <= today }));
 }
 
+/** Thoughts kept for later: the ones whose day has come, and the ones still resting. */
+export function selectThoughts(rows, mode, today) {
+  const all = [...rows.values()]
+    .filter((r) => isThought(r) && shown(r) && inMode(r, mode))
+    .sort((a, b) => a.day.localeCompare(b.day) || String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
+  return { due: all.filter((r) => r.day <= today), resting: all.filter((r) => r.day > today) };
+}
+
 export function selectDeep(rows, mode, today) {
-  const all = [...rows.values()].filter((r) => r.deep && shown(r) && r.bucket !== 'unclear' && r.bucket !== 'waiting' && inMode(r, mode));
+  const all = [...rows.values()].filter((r) => r.deep && !r.thought && shown(r) && r.bucket !== 'unclear' && r.bucket !== 'waiting' && inMode(r, mode));
   const sort = (a, b) => (a.day || '').localeCompare(b.day || '') || byRank(a, b);
   return {
     needsBlock: all.filter((r) => r.day <= today && !(r.day === today && r.time)).sort(sort),
@@ -376,7 +401,7 @@ export function selectDeep(rows, mode, today) {
 
 export function selectAhead(rows, mode, today) {
   const all = [...rows.values()]
-    .filter((r) => r.bucket === 'ahead' && shown(r) && inMode(r, mode))
+    .filter((r) => r.bucket === 'ahead' && shown(r) && !isThought(r) && inMode(r, mode))
     .sort((a, b) => a.day.localeCompare(b.day) || byRank(a, b));
   const groups = [];
   const push = (label, row) => {
@@ -403,13 +428,13 @@ export function selectUnclear(rows) {
 
 export function selectCarried(rows, mode = 'all') {
   return [...rows.values()]
-    .filter((r) => r.bucket === 'now' && r.rolled > 0 && shown(r) && inMode(r, mode))
+    .filter((r) => r.bucket === 'now' && r.rolled > 0 && shown(r) && !isThought(r) && inMode(r, mode))
     .sort((a, b) => b.rolled - a.rolled);
 }
 
 // ---------- the ledger: proof that nothing is lost ----------
 
-// Counts every open task Todoist holds and checks that each one has a place on a screen.
+// Counts every open task in the sheet and checks that each one has a place on a screen.
 // "homeless" must always be empty. If it is not, the Ledger shows those tasks by name.
 export function audit(rows, today) {
   const counts = { unclear: 0, waiting: 0, now: 0, ahead: 0 };
@@ -425,6 +450,9 @@ export function audit(rows, today) {
   collect(selectWaiting(rows, 'all', today));
   selectAhead(rows, 'all', today).forEach((g) => collect(g.rows));
   collect(selectUnclear(rows));
+  const thoughts = selectThoughts(rows, 'all', today);
+  collect(thoughts.due);
+  collect(thoughts.resting);
 
   for (const r of rows.values()) {
     if (!BUCKETS.includes(r.bucket)) {
@@ -459,15 +487,14 @@ export function audit(rows, today) {
 
 // ---------- the status line at the top ----------
 
-// Trouble comes first, so "all in place" is only ever said after a sync with Todoist that worked.
+// Trouble comes first, so "all in place" is only ever said after a sync that worked.
 // state: 'auth', 'offline' or 'error' when the last sync ended that way, otherwise anything else.
-export function pillFor({ state = 'ok', failed = 0, outbox = 0, homeless = 0, total = 0, counting = false, loaded = true } = {}) {
+export function pillFor({ state = 'ok', outbox = 0, homeless = 0, total = 0, counting = false, loaded = true } = {}) {
   const n = (count) => `${count} ${count === 1 ? 'change' : 'changes'}`;
   // Before the first list has ever arrived there is no saved copy to speak of.
   const copy = loaded ? 'Showing your saved copy.' : 'Nothing loaded yet.';
-  if (state === 'auth') return { tone: 'warn', text: 'Todoist key stopped working' };
+  if (state === 'auth') return { tone: 'warn', text: 'GitHub token stopped working' };
   if (state === 'error') return { tone: 'warn', text: outbox ? `Sync problem. ${n(outbox)} saved here.` : `Sync problem. ${copy}` };
-  if (failed) return { tone: 'warn', text: `${n(failed)} refused` };
   if (state === 'offline') return { tone: 'plain', text: `Offline. ${outbox ? `${n(outbox)} saved here.` : copy}` };
   if (homeless) return { tone: 'warn', text: `${homeless} without a place` };
   if (counting) return { tone: 'plain', text: 'Counting your tasks', still: true };
@@ -482,7 +509,7 @@ export function reentry(rows, lastOpenIso, today, now = new Date()) {
   if (hoursAway < 36) return null;
   const all = [...rows.values()].filter((r) => !r.ridesWithParent);
   const added = all.filter((r) => r.addedAt && r.addedAt > lastOpenIso);
-  const carried = all.filter((r) => r.bucket === 'now' && r.rolled > 0);
+  const carried = all.filter((r) => r.bucket === 'now' && r.rolled > 0 && !r.thought);
   const deadlines = all
     .filter((r) => r.deadline && diffDays(r.deadline, today) >= 0 && diffDays(r.deadline, today) <= 7)
     .sort((a, b) => a.deadline.localeCompare(b.deadline));

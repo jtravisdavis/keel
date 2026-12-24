@@ -1,18 +1,19 @@
 # Làm Gì
 
-A calm front end for Todoist (formerly Keel). One screen says what to do now, and a ledger proves that nothing on the list is lost.
+A task app that sorts itself (formerly Keel). Put down whatever is on your mind and it gets filed. One screen says what to do now, and a ledger proves that nothing on the list is lost.
 
-Làm Gì is a static web app. It has no server of its own. Tasks stay in Todoist; the app reads and writes them from the browser with your Todoist API token, which is stored on your device only. Settings can sync between devices through a private GitHub repository that you own. Tell Claude, which is optional, sends your open tasks to Anthropic with your own API key. This repository holds code only: no tasks, no names, no token.
+Làm Gì is a static web app. It has no server of its own. Tasks, settings and what it has learned about you live in a private GitHub repository that you own, as a table you can open and read. The app reads and writes it from the browser with an access token that is stored on your device only. Sorting and Tell Claude, which are optional, send your open tasks to Anthropic with your own API key. This repository holds code only: no tasks, no names, no token.
 
 ## What it does
 
 | Screen | What it is for |
 |---|---|
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. |
 | Now | The top 3 tasks for today, ranked, each with the reason it ranks there. Deep work is listed apart. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |
-| Ahead | Tasks with a future date. They move to Now on their day. |
-| Ledger | The count of every open task in Todoist against what the app shows, with a full recount. |
+| Ahead | Tasks with a future date, and thoughts kept for later. They come back on their day. |
+| Ledger | The count of every open task and where each one is shown, what is in the saved sheet, and the settings. |
 
 Other parts:
 
@@ -21,60 +22,97 @@ Other parts:
 - **Burst.** One task at a time with a countdown, for days when a lot gets done at once.
 - **Welcome back.** After 36 hours away, a short summary of what moved, then the carried tasks one at a time.
 - **Claude sessions.** A task written as `open Planning and say "weekly review"` gets a button that copies the phrase and opens the thread.
-- **Capture.** Type and press Enter. End the line with `tomorrow`, `next week`, `#w` or `#p` to set the day or the side. Works offline.
+- **Capture.** The Add box on the lists takes the same thoughts as Home. Without a Claude key, end the line with `tomorrow`, `next week`, `#w` or `#p` to set the day or the side. Works offline.
 - **Tell Claude.** Type or say what to change, in your own words, and approve the result with one tap. See below.
 
 ## How nothing gets lost
 
-1. Every change waits in an outbox on the device until Todoist confirms it. It survives reloads and being offline, and it is sent once.
-2. A change Todoist refuses is kept in the Ledger with Try again and Discard. It is never dropped silently.
-   If the key stops working, the Ledger asks for a new one and sends what was waiting with it.
+1. A thought is saved to the list the moment it is put down, before Claude is asked anything. If Claude cannot be reached, or gives an answer that cannot be used, the words stay as they were typed.
+2. Every change waits in an outbox on the device until it is in the sheet on GitHub. It survives reloads and being offline. A change whose answer was lost is sent again without being made twice.
+3. If the token stops working, the Ledger asks for a new one and sends what was waiting with it.
    If a sync fails for any other reason, the status line says so and keeps saying so, across reloads, until a sync works.
-3. Every open task is placed in exactly one of four places: due now, waiting, ahead, or no date yet. The Ledger shows the four counts and the total, and lists by name any task without a place.
-4. A full recount runs at least every 12 hours and on request. It compares Todoist's complete list with the local copy and corrects any difference.
-5. Nothing is deleted. Dropping a task labels it `dropped` and completes it, so it stays in Todoist's history.
+4. Every open task is placed in exactly one of four places: due now, waiting, ahead, or no date yet. The Ledger shows the four counts and the total, and lists by name any task without a place.
+5. The sheet is only ever replaced by a newer version of itself. When two devices change it at the same moment, the second one reads what the first wrote and adds its own change to that. A sheet the app cannot read is never written over.
+6. Nothing is deleted. A dropped task stays in the sheet, marked `dropped`. Every version of the sheet is kept in the repository's history, so an older one can be brought back.
 
-## Keeping in step with Todoist
+## Keeping in step with the sheet
 
 The app syncs by itself. There is nothing to tap.
 
-- **Sending.** A change is sent a moment after it is made. If that fails for a passing reason (no signal, Todoist busy, no answer within 25 seconds), the app tries again by itself after 5, 15 and 30 seconds and then once a minute until it works. A key Todoist rejects is not retried: the Ledger asks for a new one.
+- **Sending.** A change is sent a moment after it is made. If that fails for a passing reason (no signal, GitHub busy, no answer within 25 seconds), the app tries again by itself after 5, 15 and 30 seconds and then once a minute until it works. A token GitHub rejects is not retried: the Ledger asks for a new one.
 - **Putting the app away.** When the app is hidden or closed, anything still waiting is sent at that moment, without the usual short pause, and in a way the browser lets finish after the page is gone (`keepalive`).
-- **Fetching.** While the app is open and in sight it asks Todoist for changes once a minute, and again whenever it comes back into sight, regains focus or the connection returns. A check that finds nothing new does not redraw the page.
+- **Fetching.** While the app is open and in sight it asks GitHub for changes once a minute, and again whenever it comes back into sight, regains focus or the connection returns. A check that finds nothing new does not redraw the page.
 - **The limit.** A web app cannot run while it is closed. A change made with no connection, with the app closed before the connection returns, waits in the outbox on that device and is sent the next time the app is opened there. Until then it is on that device only; the Ledger shows what is waiting.
+
+## Where it is saved
+
+The app needs a private repository named `lam-gi-data` and a fine-grained access token that can reach only that repository.
+
+1. Create a private repository named `lam-gi-data`. It can be empty.
+2. On the first screen follow "Create a token on GitHub". Give the token access to `lam-gi-data` only, with Contents set to read and write.
+3. Paste the token and press Connect. Do this once on each device. The app refuses a public repository.
+
+| File | What is in it |
+|---|---|
+| `tasks.csv` | One row for each task: open ones first, then what the app has learned about you, then finished ones. GitHub shows it as a table. |
+| `finished-2026.csv` and so on | Tasks finished more than two weeks ago, moved out in batches so the sheet stays quick. |
+| `settings.json` | Work hours, work days, the extra words that mean personal, and the burst and deep-work lengths. |
+| `copied-from-todoist.json` | When the tasks were copied out of Todoist, and which ones, so none is copied twice. |
+
+The files can be edited by hand on GitHub. A row typed in needs only a title; the app gives it an id. Dates like 12/31/2026 and times like 9am are understood, and words the app cannot use in a cell are moved to the notes of that task. Columns you add are kept. When a settings change is made on two devices, the later one wins. Tokens and keys are never written to the repository.
+
+## Moving out of Todoist
+
+Earlier versions kept the tasks in Todoist. A device that still has its Todoist key copies every open task over the first time it connects to the sheet, with notes, comments, steps, repeats and any change that was still waiting to be sent. After that it looks every ten minutes for tasks that were newly added to Todoist and copies those too, until you press "Stop checking Todoist" in the Ledger. A task you finish in Todoist is finished here too; any other edit made there to a task that was already copied does not come over. The app never writes to Todoist. A device without the key can copy from Ledger, then "Copy tasks from Todoist".
 
 ## How tasks are marked
 
-Làm Gì uses plain Todoist features, so Claude and the Todoist apps can read and write the same marks. See [docs/claude-protocol.md](docs/claude-protocol.md).
+A Claude session that adds or reviews tasks uses the same marks. See [docs/claude-protocol.md](docs/claude-protocol.md).
 
 | Mark | Meaning |
 |---|---|
-| label `work` or `personal` | Which side the task belongs to. Without one the app guesses and shows a question mark. |
+| side `work` or `personal` | Which side the task belongs to. Without one the app guesses and shows a question mark. |
 | label `waiting` | Waiting on someone. The due date is the day to check. |
-| label `deep` or a duration of 45 min or more | Deep work that needs a block. |
+| label `deep` or a length of 45 min or more | Deep work that needs a block. |
 | label `claude` | A task done inside a Claude session. |
 | label `dropped` | Decided against. Completed, kept in history. |
-| priority p1, p2, p3 | Ranking set by the nightly Claude review. |
-| comment starting `Why now:` | The reason shown under the task. |
+| label `thought` | An idea kept for later, not a task. The due date is the day to look at it again. |
+| six scores from 0 to 100 | Where the task sits: how urgent, how much it matters, how much focus it takes, how ready it is to be done, home or work, and how much it weighs on the mind. They are in the sheet, not on the screen. See "Where a thought sits". |
+| why | The reason shown under the task. |
 
 ## Run and test
 
 ```
 npm start          # serves the app at http://localhost:8765
-npm run test:all   # 103 rule and data tests and 56 browser tests against stand-ins for Todoist, GitHub and the Claude API
+npm run test:all   # rule and data tests, then browser tests, against stand-ins for GitHub, the Claude API and Todoist
 ```
 
 The browser tests need Playwright with Chromium. There is no build step: the files in this repository are the app. One of them is made elsewhere: `js/vendor/anthropic-sdk.js` is the official Anthropic SDK (`@anthropic-ai/sdk`, Apache-2.0) bundled into a single file, and `npm run vendor:claude` rebuilds it.
 
-## Settings on every device
+## Home: how a thought gets sorted
 
-Work hours, work days, the extra words that mean personal, and the burst and deep-work lengths sync through a second, private repository (`lam-gi-data`), using a fine-grained access token that can reach only that repository.
+1. The words are saved to the list at once, as an ordinary task.
+2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; where it sits on six scales, by comparing it with what is there; whether it takes several steps; the day it should come up, given how full the days are; whether it repeats; and whether it is on the list already.
+3. The app checks the answer, files it, and shows one line for each thing: where it went and why. "Change" puts it right and "Undo the sorting" puts back what you typed.
+4. When two readings would send it to clearly different places, a question pops up with two to four answers to tap. "You decide" files the best guess.
 
-1. Create a private repository named `lam-gi-data`. It can be empty.
-2. In the app open Ledger, then Settings, and follow "Create the access token on GitHub". Give the token access to `lam-gi-data` only, with Contents set to read and write.
-3. Paste the token and press Connect. Do this once on each device.
+### Where a thought sits
 
-The app keeps one file there, `settings.json`, which is plain JSON and can be edited by hand. A device that has not changed its settings takes the file. When two devices both changed, the later change wins, and the repository history keeps every earlier version. A change made offline uploads when the connection returns. Tasks and tokens are never written to the repository.
+Nothing goes into a box. Each thought is a point on six scales from 0 to 100, so fifty of them lie scattered, and no two pull quite alike.
+
+- **Urgent** is a clock: every 10 points halves the time left. It runs by itself, so a task drifts closer as the days pass, and all the way when it has a deadline.
+- **Impact** is mass: how different a year from now would be. The order follows mass first and closeness second, so what matters stays in front, and something small does not win by being loud.
+- **Focus** says whether it needs a block of its own, **action** whether it is a task or still a thought, **work** which side it belongs to (what sits in the middle shows on both), and **weight** how much it nags. A quick thing that nags moves up a little, so it can be let go of.
+
+The first three on Now are the three that pull hardest today. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, up to 40 in one request. The arithmetic is in `js/space.js`.
+
+Your answers and corrections become short lessons. They are kept in the sheet as rows of their own, so they reach every device, and they are read each time a thought is sorted. Ledger, then Settings, lists them; each can be forgotten, and you can add your own.
+
+A request to change something already on the list is never carried out from Home. It opens Tell Claude, where you approve it.
+
+What you change by hand while Claude is still reading stands. A thought Claude cannot get through is left as typed after two tries, with a button to try again. With the app open in two windows, each sorts only what was put down in it.
+
+It uses the same key as Tell Claude (below), at medium effort, and costs a few cents for each thought. The rules it follows are in `js/triage.js`. Talking keeps listening through pauses, until you tap again or go quiet, and then saves by itself.
 
 ## Tell Claude
 
@@ -86,8 +124,8 @@ The diamond button next to Add opens a sheet where you type or say a change: "mo
 How it works:
 
 - The app calls the Claude API from the browser with the official SDK. The model is Claude Sonnet (`claude-sonnet-5-6`) at low effort. A request costs about a cent or two.
-- Each request sends the open tasks (title, note, dates and marks) and your words to Anthropic. Todoist ids and both tokens stay on the device. The API key is kept on the device only and is never written to the settings repository.
-- Claude can change a title, day, time, side, waiting, deep, length, deadline, note and top rank, and can finish, drop or add a task. It cannot delete anything, change a repeat rule or move a task under another. A change the app cannot check against the real task is left out and says why.
+- Each request sends the open tasks (title, note, dates and marks) and your words to Anthropic. Task ids and tokens stay on the device. The API key is kept on the device only and is never written to the data repository.
+- Claude can change a title, day, time, repeat rule, side, waiting, deep, length, deadline, note, and how urgent it is and how much it matters, and can finish, drop or add a task. It cannot delete anything or move a task under another. A change the app cannot check against the real task is left out and says why.
 - Approved changes go through the same outbox as every other change, so they survive a lost connection. Asking Claude needs a connection.
 - Talking uses the browser's speech recognition, where the browser has it. In Chrome the speech is turned into text by Google's service. The keyboard's own microphone works everywhere.
 - If a safety check declines a request, the API may answer from another Claude model (server-side fallback). It is on by default and switches itself off for a key that may not use it.
@@ -102,4 +140,4 @@ git push origin main:gh-pages
 
 ## Fonts
 
-Bricolage Grotesque and Atkinson Hyperlegible Next, both under the SIL Open Font License.
+JetBrains Mono for Home, titles and the clock, and Atkinson Hyperlegible Next for the lists. Both are under the SIL Open Font License (`fonts/JetBrainsMono-OFL.txt`).

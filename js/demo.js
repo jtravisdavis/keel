@@ -1,7 +1,9 @@
-// Sample data for trying the app without a Todoist key. Every name and task here is invented.
-// The backend answers the same calls Todoist would, in memory only.
+// Sample data for trying the app without connecting anything. Every name and task here is invented.
 
 import { dayString, addDays } from './core.js';
+import { toCsv } from './sheet.js';
+
+const SHEET_FILE = 'tasks.csv';
 
 let n = 0;
 const id = () => `demo${(n += 1)}`;
@@ -11,30 +13,29 @@ function fixtures() {
   const d = (offset) => addDays(today, offset);
   const iso = (offset) => new Date(Date.now() + offset * 86400000).toISOString();
   const items = [];
-  const notes = [];
   const task = (content, o = {}) => {
     const t = {
       id: id(),
       content,
       description: o.description || '',
       labels: o.labels || [],
-      due: o.day === undefined ? null : { date: o.time ? `${d(o.day)}T${o.time}:00` : d(o.day), string: o.every || '', is_recurring: Boolean(o.every), lang: 'en' },
-      deadline: o.deadline === undefined ? null : { date: d(o.deadline), lang: 'en' },
+      due: o.day === undefined ? null : { date: o.time ? `${d(o.day)}T${o.time}:00` : d(o.day), string: o.every || '', is_recurring: Boolean(o.every) },
+      deadline: o.deadline === undefined ? null : { date: d(o.deadline) },
       duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-      priority: o.priority || 1,
+      at: o.at ? { focus: 25, act: 95, work: 90, weight: 40, sure: 80, ...o.at, on: d(o.added || 0) } : null,
       parent_id: o.parent || null,
+      why: o.why || '',
+      status: 'open',
       checked: false,
-      is_deleted: false,
       added_at: iso(o.added === undefined ? -6 : o.added),
       updated_at: iso(o.updated === undefined ? (o.added === undefined ? -6 : o.added) : o.updated),
     };
     items.push(t);
-    if (o.why) notes.push({ id: id(), item_id: t.id, content: `Why now: ${o.why}`, posted_at: iso(-0.2), is_deleted: false });
     return t;
   };
 
   // work, due now
-  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.' , priority: 4});
+  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.', at: { urgent: 84, impact: 72 } });
   task('Fill in the mid-year survey', { day: 0, deadline: 2, labels: ['work'], minutes: 15, added: -2 });
   task('Message Priya to confirm the start date for the new hire', { day: -1, labels: ['work'], added: -4 });
   task('Send the venue shortlist to the planning team', { day: -4, labels: ['work'], added: -9 });
@@ -77,7 +78,11 @@ function fixtures() {
   task('Nadia', { added: -1 });
   task('Idea: short video update', { added: -8 });
 
-  return { items, notes };
+  // thoughts kept for later, each with a day to look at it again
+  task('What if the team day had a quiet hour', { day: 0, labels: ['work', 'thought'], added: -16 });
+  task('Learn to bake sourdough', { day: 18, labels: ['personal', 'thought'], added: -3 });
+
+  return items;
 }
 
 function monthDay(offset) {
@@ -85,60 +90,22 @@ function monthDay(offset) {
   return `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][dt.getMonth()]} ${dt.getDate()}`;
 }
 
-export function createDemoBackend() {
-  const state = fixtures();
-  const find = (taskId) => state.items.find((t) => t.id === taskId);
+/** Stands in for the data repository: the sample tasks as a sheet, kept in memory only. */
+export function createDemoFiles() {
   let version = 1;
-
+  // Named after the visit, so a sheet from the last one is never taken for this one.
+  const visit = `demo-${Date.now()}`;
+  const files = new Map([[SHEET_FILE, { text: toCsv(new Map(fixtures().map((t) => [t.id, t]))), sha: `${visit}-1` }]]);
   return {
-    async request(path, body) {
+    async read(path) {
       await new Promise((r) => setTimeout(r, 60));
-      if (path === '/sync') {
-        const out = { sync_status: {}, temp_id_mapping: {} };
-        for (const cmd of (body && body.commands) || []) {
-          if (cmd.type === 'item_add') {
-            const t = {
-              id: id(),
-              content: cmd.args.content,
-              description: cmd.args.description || '',
-              labels: cmd.args.labels || [],
-              due: cmd.args.due ? { string: '', is_recurring: false, lang: 'en', ...cmd.args.due } : null,
-              deadline: null,
-              duration: null,
-              priority: 1,
-              parent_id: null,
-              checked: false,
-              is_deleted: false,
-              added_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
-            state.items.push(t);
-            out.temp_id_mapping[cmd.temp_id] = t.id;
-          } else if (cmd.type === 'item_update') {
-            const t = find(cmd.args.id);
-            if (t) Object.assign(t, cmd.args, { updated_at: new Date().toISOString() });
-          }
-          out.sync_status[cmd.uuid] = 'ok';
-        }
-        if (body && body.commands) return out;
-        version += 1;
-        return {
-          full_sync: true,
-          sync_token: `demo-${version}`,
-          items: state.items.filter((t) => !t.checked).map((t) => JSON.parse(JSON.stringify(t))),
-          notes: state.notes,
-        };
-      }
-      const m = path.match(/^\/tasks\/([^/]+)\/(close|reopen)$/);
-      if (m) {
-        const t = find(decodeURIComponent(m[1]));
-        if (t && m[2] === 'close') {
-          if (t.due && t.due.is_recurring) t.due = { ...t.due, date: addDays(t.due.date.slice(0, 10), 30) };
-          else t.checked = true;
-        } else if (t) t.checked = false;
-        return {};
-      }
-      return {};
+      return files.get(path) || null;
+    },
+    async write(path, text) {
+      await new Promise((r) => setTimeout(r, 60));
+      version += 1;
+      files.set(path, { text, sha: `${visit}-${version}` });
+      return `${visit}-${version}`;
     },
   };
 }

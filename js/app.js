@@ -1,20 +1,24 @@
 import {
   LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
-  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, parseCapture, waitingWho, waitingSince, dueFor,
-  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried, pillFor,
+  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, waitingWho, waitingSince, dueFor,
+  selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
-import { createSync, cleanSettings, DEFAULT_REPO, TOKEN_URL } from './sync.js';
+import { createSync, cleanSettings } from './sync.js';
+import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
+import { createSorter, placeText } from './triage.js';
 
 // ---------- small helpers ----------
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
+const coarse = () => window.matchMedia('(pointer: coarse)').matches; // a finger, so a keyboard on the screen
+const NO_VOICE = 'keel.novoice';
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-// Todoist task text can hold links and bold. Everything else is shown as plain text.
+// Task text can hold links and bold. Everything else is shown as plain text.
 function inline(text) {
   let out = esc(text);
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -65,7 +69,18 @@ const sync = createSync({
 });
 
 const ui = {
-  view: 'now',
+  view: 'home',
+  dump: '', // the words in the box on Home, kept here so that no redraw can lose them
+  dumpError: '',
+  talking: false,
+  since: Date.now(), // when this visit began: Home speaks only of what happened since
+  ask: null, // the question on screen
+  asked: new Set(), // questions that already popped up once
+  told: new Set(), // thoughts whose place was already said in a short message
+  addDraft: '', // the words in the Add box on the lists
+  noVoice: Date.now() - Number(localStorage.getItem(NO_VOICE) || 0) < 7 * 86400000, // this browser has said that it cannot listen
+  fix: null, // the filed thing being put right
+  allLessons: false,
   restOpen: false,
   open: new Set(),
   sheet: null,
@@ -77,7 +92,7 @@ const ui = {
   captureArea: null,
   claude: null,
   signInError: '',
-  syncError: '',
+  todoistError: '',
   rekeyError: '',
   rekeyBusy: false,
   leaving: new Set(),
@@ -101,6 +116,23 @@ const store = createStore({
 // Tell Claude: the official SDK is large, so it is fetched the first time it is needed.
 const assistant = createAssistant({ loadSdk: () => import('./vendor/anthropic-sdk.js').then((m) => m.default) });
 
+// Home: every thought is saved first and sorted right after (see triage.js).
+const sorter = createSorter({
+  assistant,
+  store,
+  view: () => {
+    compute();
+    return { rows: model.rows, lessons: store.lessons, today: model.today, settings, zone: timeZone() };
+  },
+  side: () => (currentMode() === 'all' ? autoMode(new Date(), settings) : currentMode()),
+  onChange: () => {
+    if (!started || !store.signedIn) return;
+    popQuestion();
+    render({ background: true });
+    sayFiled();
+  },
+});
+
 function currentMode() {
   const o = local.get('keel.mode', null);
   if (o && new Date(o.until) > new Date()) return o.mode;
@@ -117,7 +149,7 @@ function setMode(mode) {
 let model = null;
 function compute() {
   const today = dayString(new Date());
-  const rows = derive(store.items, store.notes, today, settings);
+  const rows = derive(store.items, today, settings);
   model = { today, rows, audit: audit(rows, today), mode: currentMode() };
   return model;
 }
@@ -179,7 +211,9 @@ const actions = {
       const snap = store.close(id);
       if (!snap) return;
       bump('done');
-      toast(row.recurring ? 'Done. It will come back on its next date.' : 'Done.', () => store.restore(snap));
+      const next = store.item(id);
+      const comesBack = next && next.due && next.due.date;
+      toast(!next ? 'Done.' : comesBack ? 'Done. It will come back on its next date.' : 'Done. Give it its next date, because the app cannot read how it repeats.', () => store.restore(snap));
     });
   },
   move(id, day, label) {
@@ -222,6 +256,8 @@ const actions = {
   area(id, area) {
     const item = store.item(id);
     if (!item) return;
+    const row = model.rows.get(id);
+    if (row) sorter.noticeSide(id, row.area, area);
     const labels = (item.labels || []).filter((l) => l !== LABEL.work && l !== LABEL.personal);
     labels.push(area);
     store.update(id, { labels }, `Sort "${item.content}" as ${area}`);
@@ -241,7 +277,7 @@ const actions = {
     leave(id, () => {
       if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
       store.close(id, `Drop "${item.content}"`);
-      toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your Todoist history.', () => store.restore(snap));
+      toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your history.', () => store.restore(snap));
     });
   },
   block(id, day, time, minutes) {
@@ -250,14 +286,35 @@ const actions = {
     store.update(id, { due: dueFor(item, day, time), duration: { amount: minutes, unit: 'minute' } }, `Block time for "${item.content}"`);
   },
   capture(text) {
-    const mode = model.mode;
-    const fallback = ui.captureArea || (mode === 'all' ? autoMode(new Date(), settings) : mode);
-    const parsed = parseCapture(text, model.today, fallback);
-    if (!parsed.content) return;
-    store.add({ content: parsed.content, labels: [parsed.area], day: parsed.day });
-    toast(`Added to ${parsed.area}, ${relativeDay(parsed.day, model.today)}.`);
+    const entry = sorter.capture(text, { marked: ui.captureArea });
+    if (!entry) return;
+    const row = model.rows.get(entry.taskId);
+    if (ui.view === 'home') render();
+    else if (assistant.hasKey) toast('Saved. Claude is sorting it.');
+    else if (row) toast(`Added to ${row.area}, ${relativeDay(row.day, model.today)}.`);
+  },
+  // A thought kept for later has become something to do.
+  makeTask(id) {
+    const item = store.item(id);
+    if (!item) return;
+    const before = store.snapshot(id);
+    store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today) }, `Make "${item.content}" a task`);
+    toast('Now a task for today.', () => store.update(id, { labels: before.labels, due: before.due }, 'Undo making it a task'));
   },
 };
+
+// Away from Home there is no receipt to read, so a short message says where the thought went.
+function sayFiled() {
+  if (ui.view === 'home') return;
+  const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && e.at >= ui.since && !ui.told.has(e.id));
+  if (!entry) return;
+  ui.told.add(entry.id);
+  const line = entry.lines[0];
+  const item = line && sorter.taskNow(line.id);
+  const row = item && model.rows.get(item.id);
+  if (line && line.type === 'change') toast('That changes something already on your list. Open Home to see it.');
+  else if (row) toast(`${line.type === 'already' ? 'Already on your list' : 'Sorted'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
+}
 
 // A small local tally so a burst day shows what got done. Resets each day.
 function bump(kind) {
@@ -288,7 +345,11 @@ function metaBits(row, { showDay = false } = {}) {
   if (row.minutes) bits.push(`<span>${formatMinutes(row.minutes)}</span>`);
   if (row.deadline) bits.push(`<span class="deadline">Deadline ${esc(relativeDay(row.deadline, model.today))}</span>`);
   if (row.recurring) bits.push('<span>Repeats</span>');
-  if (row.children.length) bits.push(`<span>${plural(row.children.length, 'item')} inside</span>`);
+  if (row.children.length) {
+    const next = model.rows.get(row.children[0]);
+    bits.push(`<span>${plural(row.children.length, 'item')} inside</span>`);
+    if (next && next.ridesWithParent) bits.push(`<span class="next-step">Next: ${esc(clipped(next.content, 60))}</span>`);
+  }
   if (row.pending) bits.push('<span class="saving">Saving</span>');
   return bits.join('');
 }
@@ -305,6 +366,7 @@ function detail(row) {
   return `
     <div class="detail">
       ${row.description ? `<p class="desc">${block(row.description)}</p>` : ''}
+      ${row.recurring ? `<p class="fine">Repeats ${esc(row.dueString)}.</p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span></li>`).join('')}</ul>` : ''}
       <div class="choices">
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
@@ -313,11 +375,11 @@ function detail(row) {
         <button data-act="sheet-later" data-id="${esc(row.id)}">Other</button>
       </div>
       <div class="choices quiet">
+        ${row.thought ? `<button data-act="make-task" data-id="${esc(row.id)}">Make it a task for today</button>` : ''}
         ${row.waiting && !row.waitingGuessed ? `<button data-act="not-waiting" data-id="${esc(row.id)}">Stop waiting</button>` : `<button data-act="waiting" data-id="${esc(row.id)}">Waiting on someone</button>`}
         <button data-act="deep" data-id="${esc(row.id)}" data-on="${row.labels.includes(LABEL.deep) ? '0' : '1'}">${row.labels.includes(LABEL.deep) ? 'Not deep work' : 'Needs a block of time'}</button>
         <button data-act="sheet-area" data-id="${esc(row.id)}">${row.area === 'work' ? 'Work' : 'Personal'}</button>
         <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop'}</button>
-        <a href="https://app.todoist.com/app/task/${esc(row.id)}" target="_blank" rel="noopener">Todoist</a>
       </div>
     </div>`;
 }
@@ -350,6 +412,7 @@ function viewNow() {
   const nudges = waiting.filter((w) => w.nudgeDue);
   const unclear = selectUnclear(rows);
   const carried = selectCarried(rows, mode);
+  const thoughts = selectThoughts(rows, mode, today).due;
   const burstPool = [...now.top, ...now.rest];
   const burstMinutes = burstPool.reduce((sum, r) => sum + (r.minutes || settings.burstMinutes), 0);
   const finished = doneToday();
@@ -383,6 +446,13 @@ function viewNow() {
   }
   if (unclear.length) {
     lines.push(`<button class="line" data-act="sweep" data-kind="unclear"><strong>${plural(unclear.length, 'note')} with no date</strong><span>Give each a day so it comes back</span></button>`);
+  }
+
+  if (thoughts.length) {
+    lines.push(`<button class="line" data-act="sweep" data-kind="thoughts"><strong>${plural(thoughts.length, 'thought')} to look at again</strong><span>${esc(clipped(thoughts[0].content, 60))}</span></button>`);
+  }
+  if (sorter.questions.length) {
+    lines.push(`<button class="line" data-act="ask" data-entry="${esc(sorter.questions[0].id)}"><strong>${plural(sorter.questions.length, 'quick question')}</strong><span>${esc(clipped(sorter.questions[0].said, 60))}</span></button>`);
   }
 
   const restPart = now.rest.length
@@ -477,12 +547,14 @@ function viewDeep() {
 
 function viewAhead() {
   const groups = selectAhead(model.rows, model.mode, model.today);
-  if (!groups.length) {
+  const thoughts = selectThoughts(model.rows, model.mode, model.today).resting;
+  if (!groups.length && !thoughts.length) {
     return `<header class="day"><h1>Ahead</h1></header><div class="clear"><h2>Nothing is scheduled ahead.</h2><p>Tasks with a future date wait here and move to Now on their day.</p></div>`;
   }
   return `
     <header class="day"><h1>Ahead</h1><p class="tally">These come to Now on their day. Nothing to do until then.</p></header>
-    ${groups.map((g) => `<section><h3>${g.label}</h3><ul class="plain ahead">${g.rows.map((r) => aheadRow(r)).join('')}</ul></section>`).join('')}`;
+    ${groups.map((g) => `<section><h3>${g.label}</h3><ul class="plain ahead">${g.rows.map((r) => aheadRow(r)).join('')}</ul></section>`).join('')}
+    ${thoughts.length ? `<section class="thoughts"><h3>Thoughts kept for later</h3><ul class="plain ahead">${thoughts.map((r) => aheadRow(r)).join('')}</ul></section>` : ''}`;
 }
 
 function aheadRow(r) {
@@ -516,12 +588,12 @@ function viewLedger() {
   const found = q
     ? [...model.rows.values()].filter((r) => `${r.content} ${r.description}`.toLowerCase().includes(q)).slice(0, 30)
     : [];
-  const rc = store.meta.lastRecount;
+  const { lastSyncAt, saved } = store.meta;
 
-  const statement = store.trouble && !store.meta.lastSyncAt
-    ? '<p class="statement">Your tasks have not been loaded from Todoist yet.</p>'
+  const statement = store.trouble && !lastSyncAt
+    ? '<p class="statement">Your tasks have not been loaded yet.</p>'
     : a.ok
-    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} ${store.trouble ? 'in the copy saved on this device' : 'in Todoist'}. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
+    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} ${store.trouble ? 'in the copy saved on this device' : store.isDemo ? 'in the samples' : 'in your sheet'}. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
     : `<p class="statement warn"><span class="big">${a.homeless.length}</span> of ${a.total} tasks have no place on a screen. They are listed below so nothing is lost.</p>
        <ul class="plain">${a.homeless.map((r) => `<li>${inline(r.content)}</li>`).join('')}</ul>`;
 
@@ -540,14 +612,11 @@ function viewLedger() {
         <tfoot><tr><th scope="row">Total</th><td>${a.total}</td></tr></tfoot>
       </table>
       <p class="fine">${a.perArea.work} work, ${a.perArea.personal} personal. Items inside a task are counted with it.</p>
-      <p class="fine">${rc ? `Last full recount ${timeAgo(rc.at)}: ${rc.total} in Todoist${rc.missing || rc.extra ? `, ${rc.missing + rc.extra} corrected` : ', matched'}.` : 'No full recount yet.'}
-        <button class="link" data-act="recount">Recount now</button></p>
+      <p class="fine">${lastSyncAt ? `Sheet checked ${esc(timeAgo(lastSyncAt))}: ${saved} open there.` : 'Sheet not checked yet.'}
+        <button class="link" data-act="recount">Check again now</button></p>
     </section>
 
-    ${store.failed.length ? `<section><h3>Changes Todoist refused</h3>
-      <ul class="plain">${store.failed.map((op) => `<li class="failed"><p>${esc(op.label || op.kind)}</p><p class="fine">${esc(op.error || '')}</p><div class="choices"><button data-act="retry" data-id="${esc(op.uuid)}">Try again</button><button data-act="discard" data-id="${esc(op.uuid)}">Discard</button></div></li>`).join('')}</ul></section>` : ''}
-
-    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in Todoist. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in the sheet. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
 
     ${carried.length ? `<section><h3>Carried over</h3>
       <p>${plural(carried.length, 'task')} passed ${carried.length === 1 ? 'its' : 'their'} date and moved forward. The longest has waited ${plural(carried[0].rolled, 'day')}.</p>
@@ -580,8 +649,10 @@ function viewLedger() {
         <label class="wide">Extra words that mean personal, separated by commas<input class="field" type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name"></label>
         <button class="primary" type="submit">Save settings</button>
       </form>
-      ${syncHtml()}
+      ${savedHtml()}
       ${claudeBoxHtml()}
+      ${memoryHtml()}
+      ${todoistHtml()}
       <div class="choices quiet">
         <button data-act="welcome-preview">Show the welcome-back screen</button>
         <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
@@ -589,7 +660,7 @@ function viewLedger() {
     </section>`;
 }
 
-// Shown at the top of the Ledger when the link to Todoist is broken: what happened, what is safe,
+// Shown at the top of the Ledger when the link to the sheet is broken: what happened, what is safe,
 // and the one thing to do about it.
 function troubleHtml() {
   const t = store.trouble;
@@ -598,56 +669,88 @@ function troubleHtml() {
   const kept = n ? `${plural(n, 'change')} made here ${n === 1 ? 'is' : 'are'} saved on this device and will be sent.` : 'Nothing on this device is removed.';
   const since = store.meta.lastSyncAt ? `so this screen shows the copy saved ${esc(timeAgo(store.meta.lastSyncAt))}` : 'so nothing has been loaded on this device yet';
   const off = ui.rekeyBusy ? ' disabled' : '';
+  const detail = t.message ? `<p class="fine" id="trouble-detail">${esc(t.message.replace(/\.$/, ''))}.</p>` : '';
   if (t.state === 'auth') {
     return `
     <section class="trouble">
-      <h3>Todoist key stopped working</h3>
-      <p>Todoist no longer accepts the key on this device, ${since}. Paste a new key to carry on. ${kept}</p>
+      <h3>GitHub token stopped working</h3>
+      <p>The token on this device no longer opens your sheet, ${since}. Paste a new one to carry on. ${kept}</p>
+      ${detail}
       <form id="rekey-form" class="settings">
-        <label class="wide">New Todoist API token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="Paste the token here" required${ui.rekeyError ? ' aria-invalid="true" aria-describedby="rekey-error"' : ''}${off}></label>
-        <button class="primary" type="submit"${off}>${ui.rekeyBusy ? 'Checking…' : 'Use this key'}</button>
+        <label class="wide">New GitHub access token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required${ui.rekeyError ? ' aria-invalid="true" aria-describedby="rekey-error"' : ''}${off}></label>
+        <button class="primary" type="submit"${off}>${ui.rekeyBusy ? 'Checking…' : 'Use this token'}</button>
       </form>
       ${ui.rekeyError ? `<p class="fine warn-text" id="rekey-error">${esc(ui.rekeyError)}</p>` : ''}
-      <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token.</p>
+      ${tokenHelp()}
+    </section>`;
+  }
+  if (store.todoist && store.todoist.problem && !store.meta.lastSyncAt) {
+    return `
+    <section class="trouble">
+      <h3>Your tasks are not copied yet</h3>
+      <p>They are safe in Todoist, but this device could not read them there. ${n ? kept : ''}</p>
+      ${detail}
+      <div class="choices"><button data-act="recount">Try again</button><button data-act="todoist-off">Go on without them</button></div>
+      ${todoistForm('Todoist API token, if the old one stopped working')}
     </section>`;
   }
   return `
     <section class="trouble">
       <h3>Sync problem</h3>
-      <p>The last sync with Todoist did not finish, ${since}. ${kept}</p>
-      ${t.message ? `<p class="fine" id="trouble-detail">${esc(t.message)}</p>` : ''}
+      <p>The last sync did not finish, ${since}. ${kept}</p>
+      ${detail}
       <div class="choices"><button data-act="sync-retry">Try again</button></div>
     </section>`;
 }
 
-function syncHtml() {
+const tokenHelp = () => `<p class="fine"><a class="link" href="${esc(TOKEN_URL)}" target="_blank" rel="noopener">Create a token on GitHub</a>. Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>.</p>`;
+
+// Where everything is kept, and whether the settings are in step.
+function savedHtml() {
+  if (store.isDemo) return '';
   const st = sync.status;
-  if (!sync.connected) {
-    return `
-      <div class="syncbox">
-        <h4>Settings on every device</h4>
-        <p class="fine">Settings are saved on this device only. Connect a private GitHub repository that you own and they follow you to every device. Tasks stay in Todoist.</p>
-        <form id="sync-form" class="settings">
-          <label class="wide">GitHub access token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></label>
-          <label class="wide">Private data repository<input class="field" type="text" name="repo" value="${esc(DEFAULT_REPO)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-          <button class="primary" type="submit">Connect</button>
-        </form>
-        ${ui.syncError ? `<p class="fine warn-text" id="sync-error">${esc(ui.syncError)}</p>` : ''}
-        <p class="fine"><a class="link" href="${esc(TOKEN_URL)}" target="_blank" rel="noopener">Create the access token on GitHub</a>. Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>. If the repository already holds settings, this device takes them.</p>
-      </div>`;
-  }
   const line =
-    st.state === 'syncing' ? `Syncing with ${st.repo}…`
+    st.state === 'syncing' ? 'Settings are syncing…'
     : st.message ? st.message
-    : `Synced through ${st.repo}${st.last ? `, checked ${timeAgo(new Date(st.last).toISOString())}` : ''}.`;
+    : `Settings are saved there too${st.last ? `, checked ${timeAgo(new Date(st.last).toISOString())}` : ''}.`;
   return `
     <div class="syncbox">
-      <h4>Settings on every device</h4>
+      <h4>Where it is all saved</h4>
+      <p class="fine">In your private GitHub repository ${esc(store.repo)}, as a table with one row for each task. Every change is kept there, so an older version can always be brought back.</p>
       <p class="fine${st.state === 'error' || st.state === 'auth' ? ' warn-text' : ''}" id="sync-line">${esc(line)}${st.pending && st.state !== 'syncing' ? ' One change is waiting to upload.' : ''}</p>
       <div class="choices quiet">
+        <a href="${esc(store.sheetUrl)}" target="_blank" rel="noopener">Open the sheet</a>
         <button data-act="sync-now">Sync now</button>
-        <button data-act="sync-off">Stop syncing on this device</button>
       </div>
+    </div>`;
+}
+
+const todoistForm = (label) => `
+      <form id="todoist-form" class="settings">
+        <label class="wide">${label}<input class="field" type="password" name="key" autocomplete="off" spellcheck="false" placeholder="Paste the token here" required></label>
+        <button type="submit">Copy my tasks</button>
+      </form>
+      ${ui.todoistError ? `<p class="fine warn-text" id="todoist-error">${esc(ui.todoistError)}</p>` : ''}
+      <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token.</p>`;
+
+// The way out of Todoist: tasks are copied from there, and nothing is ever written to it.
+function todoistHtml() {
+  if (store.isDemo) return '';
+  const td = store.todoist;
+  if (!td) {
+    return `
+    <details class="syncbox" id="todoist-box"${ui.todoistError ? ' open' : ''}>
+      <summary>Copy tasks from Todoist</summary>
+      <p class="fine">Open tasks that are not here yet are copied over. Nothing in Todoist changes.</p>
+      ${todoistForm('Todoist API token')}
+    </details>`;
+  }
+  return `
+    <div class="syncbox" id="todoist-box">
+      <h4>Todoist</h4>
+      <p class="fine">Your tasks live here now. A new task that still lands in Todoist is copied over within a few minutes. Nothing is ever written to Todoist.</p>
+      ${td.problem ? `<p class="fine warn-text">The last look did not work: ${esc(td.problem)}.</p>` : ''}
+      <div class="choices quiet"><button data-act="todoist-off">Stop checking Todoist</button></div>
     </div>`;
 }
 
@@ -655,6 +758,8 @@ function syncHtml() {
 
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 let hearing = null; // the speech recogniser while it listens
+let talk = { done: false, base: '' }; // one stretch of talking on Home
+const LIST = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>';
 const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
 
 function timeZone() {
@@ -665,13 +770,17 @@ function timeZone() {
   }
 }
 
-// A task by the id it had when Claude was shown the list, also after Todoist gave it its real id.
-const taskNow = (id) => store.item(id) || store.item(store.resolve(id));
+const taskNow = (id) => store.item(id);
 
-function openClaude(text = '') {
+function openClaude(text = '', { setup = false, from = null } = {}) {
   if (!store.signedIn || ui.burst || ui.sweep || ui.welcome || ui.claude) return;
+  stopHearing();
   ui.sheet = null;
-  ui.claude = { phase: assistant.hasKey ? 'ask' : 'setup', draft: String(text || '').trim(), said: '', say: '', steps: [], off: new Set(), error: '', listening: false, chat: null, stop: null };
+  ui.ask = null;
+  ui.fix = null;
+  // From Home it opens only to take a key. Once that is in, sorting starts and the sheet closes.
+  // `from` is the thought on Home that asked for a change. It stays on the list until the change is approved.
+  ui.claude = { from, forSorting: setup, phase: assistant.hasKey && !setup ? 'ask' : 'setup', draft: String(text || '').trim(), said: '', say: '', steps: [], off: new Set(), error: '', listening: false, chat: null, stop: null };
   render();
   if (ui.claude.draft && assistant.hasKey) askClaude(ui.claude.draft);
   else focusClaude();
@@ -691,7 +800,7 @@ function closeClaude() {
 function focusClaude() {
   const c = ui.claude;
   if (!c) return;
-  const touch = window.matchMedia('(pointer: coarse)').matches;
+  const touch = coarse();
   const el = c.phase === 'setup' ? $('#claude-key') : c.phase === 'plan' ? $('#claude-apply') : c.phase === 'ask' && !touch ? $('#claude-text') : null;
   if (el && !(touch && c.phase === 'setup')) el.focus();
 }
@@ -703,7 +812,9 @@ function askClaude(words) {
   stopHearing();
   if (!c.chat) {
     compute();
-    c.chat = assistant.start({ rows: model.rows, item: taskNow, today: model.today, now: new Date(), settings, zone: timeZone() });
+    const leftover = c.from && sorter.leftover(c.from.entry);
+    const rows = leftover ? new Map([...model.rows].filter(([id]) => id !== leftover.id)) : model.rows;
+    c.chat = assistant.start({ rows, item: taskNow, today: model.today, now: new Date(), settings, zone: timeZone() });
   }
   Object.assign(c, { phase: 'busy', said, draft: '', error: '', steps: [], off: new Set(), stop: new AbortController() });
   render();
@@ -737,10 +848,10 @@ function applyClaude() {
   c.steps.forEach((s, i) => {
     if (!s.ok || c.off.has(i)) return;
     if (s.kind === 'add') {
-      const tempId = store.add(s.add);
+      const id = store.add(s.add);
       undo.push(() => {
         // Nothing is ever deleted: an added task that is undone is dropped, and stays in the history.
-        const added = taskNow(tempId);
+        const added = taskNow(id);
         if (!added) return;
         store.update(added.id, { labels: [...new Set([...(added.labels || []), LABEL.dropped])] }, `Undo adding "${added.content}"`);
         store.close(added.id, `Undo adding "${added.content}"`);
@@ -767,14 +878,20 @@ function applyClaude() {
     }
   });
   ui.claude = null;
+  const made = undo.length;
+  if (made && c.from) {
+    const back = sorter.settle(c.from.entry, c.from.line);
+    if (back) undo.push(back);
+  }
   render();
-  if (undo.length) toast(`${plural(undo.length, 'change')} made.`, () => undo.reverse().forEach((fn) => fn()));
+  if (made) toast(`${plural(made, 'change')} made.`, () => undo.reverse().forEach((fn) => fn()));
   else toast('Nothing was changed.');
 }
 
 function stopHearing() {
   const rec = hearing;
   hearing = null;
+  ui.talking = false;
   if (ui.claude) ui.claude.listening = false;
   if (!rec) return;
   try {
@@ -789,7 +906,7 @@ const MIC_PROBLEMS = {
   'service-not-allowed': 'Voice is not available in this browser. Use the microphone on your keyboard.',
   'audio-capture': 'No microphone was found. You can still type.',
   network: 'Voice needs a connection. You can still type.',
-  'no-speech': 'Nothing was heard. Tap Talk and try again.',
+  'no-speech': 'Nothing was heard. Tap and try again.',
 };
 
 // Listen once. What was heard goes into the box and is sent as soon as the person stops talking.
@@ -853,13 +970,13 @@ function claudeHtml() {
   let body = '';
   if (c.phase === 'setup') {
     body = `
-      <p class="sheet-title">Type or say what to change. Claude turns it into task edits, and nothing changes until you say yes.</p>
+      <p class="sheet-title">${c.forSorting ? 'Claude reads each thought against your whole list and files it where it belongs. You can undo or correct anything it does.' : 'Type or say what to change. Claude turns it into task edits, and nothing changes until you say yes.'}</p>
       <form id="claude-key-form" class="stack">
         <label>Claude API key<input class="field" id="claude-key" type="password" name="key" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" required></label>
         ${error}
         <button class="primary" type="submit">Save the key</button>
       </form>
-      <p class="fine"><a class="link" href="${esc(KEY_URL)}" target="_blank" rel="noopener">Create an API key in the Claude Console</a>. It runs on Claude Sonnet and is billed to your Anthropic account, about a cent or two for each request.</p>
+      <p class="fine"><a class="link" href="${esc(KEY_URL)}" target="_blank" rel="noopener">Create an API key in the Claude Console</a>. It runs on Claude Sonnet and is billed to your Anthropic account, ${c.forSorting ? 'a few cents for each thought' : 'about a cent or two for each request'}.</p>
       <p class="fine">The key is stored on this device only. Each request sends your open tasks and what you typed or said to Anthropic, and nowhere else.</p>`;
   } else if (c.phase === 'busy') {
     body = `
@@ -894,7 +1011,7 @@ function claudeHtml() {
   }
   return `<div class="scrim" data-act="claude-close"></div>
     <div class="sheet claude-sheet" role="dialog" aria-modal="true" aria-labelledby="claude-h">
-      <div class="sheet-head"><h2 id="claude-h"><span class="claude-mark"></span>Tell Claude</h2><button class="sheet-x" data-act="claude-close">Close</button></div>
+      <div class="sheet-head"><h2 id="claude-h"><span class="claude-mark"></span>${c.forSorting ? 'Connect Claude' : 'Tell Claude'}</h2><button class="sheet-x" data-act="claude-close">Close</button></div>
       ${body}
     </div>`;
 }
@@ -903,14 +1020,375 @@ function claudeBoxHtml() {
   return assistant.hasKey
     ? `<div class="syncbox" id="claude-box">
         <h4>Tell Claude</h4>
-        <p class="fine">On for this device. Tap the diamond next to Add, then type or talk. It runs on Claude Sonnet through your Anthropic API key.</p>
+        <p class="fine">On for this device. It sorts what you put down on Home. To change tasks, tap the diamond next to Add, then type or talk. It runs on Claude Sonnet through your Anthropic API key.</p>
         <div class="choices quiet"><button data-act="claude-open">Open it</button><button data-act="claude-forget">Remove the key from this device</button></div>
       </div>`
     : `<div class="syncbox" id="claude-box">
         <h4>Tell Claude</h4>
-        <p class="fine">Type or say what to change, then approve it with one tap. It needs an Anthropic API key, which stays on this device.</p>
+        <p class="fine">It sorts what you put down on Home, and changes tasks when you tell it to. It needs an Anthropic API key, which stays on this device.</p>
         <div class="choices"><button data-act="claude-open">Set it up</button></div>
       </div>`;
+}
+
+// ---------- Home: put it down, and it gets sorted ----------
+
+const VIEWS = ['home', 'now', 'waiting', 'deep', 'ahead', 'ledger'];
+// The screen is kept in the address, so Back goes back and a reload stays where it was.
+const viewInAddress = () => (VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home');
+function go(view, { push = true } = {}) {
+  if (view === ui.view) return;
+  // Leaving Home: what it said about the last thought has been read.
+  if (ui.view === 'home') {
+    sorter.seen();
+    stopHearing();
+  }
+  ui.view = view;
+  ui.open.clear();
+  if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
+}
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const clipped = (s, most = 90) => (s.length > most ? `${s.slice(0, most - 1)}…` : s);
+
+// Where a filed thing went, in a few words: Work · today · 3 steps.
+function filedPlace(row) {
+  const bits = [cap(row.area)];
+  if (row.thought) bits.push('A thought', `back ${relativeDay(row.day, model.today)}`);
+  else {
+    bits.push(row.day ? `${relativeDay(row.day, model.today)}${row.time ? ` ${row.time}` : ''}` : 'no date');
+    if (row.children.length) bits.push(plural(row.children.length, 'step'));
+    if (row.labels.includes(LABEL.deep)) bits.push(`Deep work${row.minutes ? `, ${formatMinutes(row.minutes)}` : ''}`);
+    if (row.waiting && !row.waitingGuessed) bits.push('Waiting on someone');
+    if (row.deadline) bits.push(`Deadline ${relativeDay(row.deadline, model.today)}`);
+  }
+  return bits.map(esc).join(' <span aria-hidden="true">·</span> ');
+}
+
+function receiptHtml(entry) {
+  const lines = entry.lines.map((l) => {
+    if (l.type === 'change') return ''; // these have their own place, see changesHtml()
+    const item = sorter.taskNow(l.id);
+    const row = item && model.rows.get(item.id);
+    if (!row) return '';
+    if (l.type === 'already') return `<li class="filed"><p class="filed-title">${inline(row.content)}</p><p class="filed-place">Already on your list. ${filedPlace(row)}</p></li>`;
+    return `<li class="filed">
+        <button data-act="fix" data-entry="${esc(entry.id)}" data-id="${esc(row.id)}">
+          <span class="filed-title">${esc(row.content)}</span>
+          <span class="filed-place">${filedPlace(row)}</span>
+          ${l.why ? `<span class="filed-why">${esc(l.why)}</span>` : ''}
+          <span class="filed-go">Change</span>
+        </button>
+      </li>`;
+  }).filter(Boolean);
+  if (!lines.length) return '';
+  const sorted = entry.lines.some((l) => l.type !== 'change');
+  return `<ul class="plain receipt">${lines.join('')}</ul>
+    ${sorted ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
+}
+
+// Changes Claude heard in the words. They wait here until they are looked at, one button each.
+function changesHtml() {
+  const list = sorter.changes;
+  if (!list.length) return '';
+  return `<ul class="plain receipt">${list.map(({ entry, line, index }) => `<li class="filed"><p class="filed-title">${esc(line.title)}</p><p class="filed-place">That changes something already on your list.</p>
+    <div class="choices"><button data-act="sort-change" data-entry="${esc(entry.id)}" data-line="${index}">Show me the change</button><button data-act="sort-ignore" data-entry="${esc(entry.id)}" data-line="${index}">Never mind</button></div></li>`).join('')}</ul>`;
+}
+
+// What Home says under the box: what is being sorted, what needs an answer, and where the last one went.
+// A new visit starts clean: from an earlier one only what needs an answer is still there.
+function homeAfter() {
+  const parts = [];
+  const now = (e) => e.at >= ui.since;
+  const waiting = sorter.waiting.filter(now);
+  const n = waiting.length;
+  if (n && !assistant.hasKey) {
+    parts.push('<p class="home-note">Saved to your list, in your words.</p>');
+    parts.push(`<div class="choices"><button data-act="claude-connect">Connect Claude to sort ${n === 1 ? 'it' : 'them'} for you</button></div>`);
+  } else if (n && sorter.trouble) {
+    const t = sorter.trouble;
+    const say = t.code === 'offline' ? `Saved. ${n === 1 ? 'It gets' : 'They get'} sorted when you are back online.` : `Saved, not sorted yet. ${t.message}`;
+    parts.push(`<p class="home-note">${esc(say)}</p>`);
+    if (['auth', 'nokey', 'permission'].includes(t.code)) parts.push('<div class="choices"><button data-act="claude-connect">Use another key</button></div>');
+    else if (t.code !== 'offline') parts.push('<div class="choices"><button data-act="sort-retry">Try again</button></div>');
+  } else if (n) {
+    parts.push(`<p class="home-note"><span class="claude-mark is-busy"></span>Saved. Sorting ${n === 1 ? 'it' : `${n} thoughts`}…</p>`);
+  }
+  const asks = sorter.questions;
+  if (asks.length) {
+    parts.push(`<button class="line" data-act="ask" data-entry="${esc(asks[0].id)}"><strong>${plural(asks.length, 'quick question')}</strong><span>${esc(clipped(asks[0].said))}</span></button>`);
+  }
+  const last = [...sorter.entries].reverse().find((e) => now(e) && ((e.state === 'filed' && !e.seen) || e.problem));
+  parts.push(changesHtml());
+  if (last && last.state === 'filed') parts.push(receiptHtml(last));
+  else if (last) parts.push(`<p class="home-note">Saved in your words. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
+  if (ui.dumpError) parts.unshift(`<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.dumpError)}</p>`);
+  return parts.join('');
+}
+
+const homeTop = () => {
+  // Quiet while all is well. It speaks up only when something needs the person.
+  const pill = store.trouble || model.audit.homeless.length ? statusPill() : '';
+  return `${pill}<button class="home-list" data-act="view" data-view="now" aria-label="My list" title="My list">${LIST}</button>`;
+};
+
+// The one button on Home does the next thing: talk while the page is empty, save once there are words.
+// Where the browser cannot listen it is only there to save: the keyboard of a phone has a microphone of its own.
+function homeGo() {
+  if (!ui.talking && ui.dump.trim()) {
+    sendDump();
+    return;
+  }
+  if (!ui.talking && coarse()) $('#dump').blur(); // the keyboard makes way for talking
+  dumpTalk();
+}
+function goButton() {
+  const el = $('#home-go');
+  if (!el) return;
+  const state = ui.talking ? 'listening' : ui.dump.trim() ? 'save' : 'talk';
+  el.hidden = state === 'talk' && (!Speech || ui.noVoice);
+  if (el.dataset.state === state) return;
+  el.dataset.state = state;
+  el.innerHTML = state === 'save' ? 'Save' : MIC;
+  el.setAttribute('aria-label', { talk: 'Talk', listening: 'Stop and save', save: 'Save' }[state]);
+  $('#dump').placeholder = ui.talking ? 'Listening' : 'Làm gì?';
+}
+// While the keyboard of a phone is up, the button sits above it. A tap on a button must not take the cursor away
+// first: the keyboard would close, everything would move under the finger and the tap would miss.
+document.addEventListener('mousedown', (e) => {
+  if (e.target.closest('.home button') && document.activeElement && document.activeElement.id === 'dump') e.preventDefault();
+});
+
+function viewHome() {
+  return `
+    <div class="home">
+      <header class="home-bar" id="home-top">${homeTop()}</header>
+      <main id="main">
+        <form id="dump-form" autocomplete="off">
+          <textarea id="dump" rows="1" placeholder="Làm gì?" aria-label="Làm gì? What’s on your mind" enterkeyhint="send" autocapitalize="sentences"></textarea>
+        </form>
+        <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
+      </main>
+      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button></div>
+    </div>`;
+}
+
+// Home is redrawn around the box, never through it: replacing a box that is being typed in
+// closes the keyboard on a phone and breaks accents typed with a dead key or an input method.
+function patchHome() {
+  const put = (id, html) => {
+    const el = $(id);
+    if (el && el.dataset.html !== html) {
+      el.innerHTML = html;
+      el.dataset.html = html;
+    }
+  };
+  put('#home-top', homeTop());
+  put('#home-after', homeAfter());
+  goButton();
+}
+
+// The box grows with what is in it.
+function fitDump() {
+  const el = $('#dump');
+  if (!el) return;
+  const page = $('#main');
+  const at = page.scrollTop;
+  el.classList.toggle('is-long', el.value.length > 110); // a long thought is written smaller, so more of it stays in sight
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight}px`;
+  // Follow the words down the page, unless something in the middle is being changed.
+  page.scrollTop = el.selectionEnd === el.value.length ? Math.max(at, el.offsetTop + el.offsetHeight - page.clientHeight) : at;
+  goButton();
+}
+// The draft is kept on the device too, so closing the app halfway through a thought does not lose it.
+const DRAFT = 'keel.dump';
+function keepDraft(words) {
+  ui.dump = words;
+  try {
+    if (words) localStorage.setItem(DRAFT, words);
+    else localStorage.removeItem(DRAFT);
+  } catch {
+    /* no room on the device: the box still holds the words */
+  }
+}
+function setDump(words) {
+  keepDraft(words);
+  const el = $('#dump');
+  if (el && el.value !== words) el.value = words;
+  fitDump();
+}
+
+function sendDump(via = 'typed') {
+  const words = ui.dump.trim();
+  if (!words) return;
+  ui.dumpError = '';
+  setDump('');
+  sorter.seen(); // the last receipt makes way for this one
+  sorter.capture(words, { via });
+  render();
+}
+
+// Talk on Home. A pause to think does not end it: listening carries on until the person taps again
+// or has been silent for a while, and then the thought is saved.
+function dumpTalk() {
+  if (hearing) {
+    talk.done = true;
+    hearing.stop();
+    return;
+  }
+  talk = { done: false, base: ui.dump.trim() };
+  ui.dumpError = '';
+  const end = (problem) => {
+    hearing = null;
+    ui.talking = false;
+    if (problem) ui.dumpError = problem;
+    else if (ui.dump.trim()) sendDump('voice');
+    render();
+  };
+  const listen = (again = false) => {
+    const rec = new Speech();
+    let heard = '';
+    let code = '';
+    rec.lang = navigator.language || 'en-US';
+    rec.interimResults = true;
+    rec.continuous = false; // one stretch of talking at a time: phones repeat words in the other mode
+    rec.onresult = (e) => {
+      if (hearing !== rec) return; // the person took over by typing
+      let words = '';
+      for (let i = 0; i < e.results.length; i += 1) words += e.results[i][0].transcript;
+      heard = words.trim();
+      setDump([talk.base, heard].filter(Boolean).join(' '));
+    };
+    rec.onerror = (e) => {
+      code = e.error;
+    };
+    rec.onend = () => {
+      if (hearing !== rec) return; // stopped by leaving Home
+      if (code && code !== 'no-speech' && code !== 'aborted') {
+        // Some phones refuse to listen again without a new tap. What was said so far is saved.
+        if (again && ui.dump.trim()) {
+          end('');
+          return;
+        }
+        if (code === 'service-not-allowed') {
+          ui.noVoice = true;
+          localStorage.setItem(NO_VOICE, String(Date.now())); // asked again in a week
+        }
+        end(MIC_PROBLEMS[code] || 'Voice did not work this time. You can still type.');
+        return;
+      }
+      if (talk.done || code || !heard) {
+        end(ui.dump.trim() ? '' : MIC_PROBLEMS['no-speech']);
+        return;
+      }
+      talk.base = ui.dump.trim();
+      try {
+        listen(true);
+      } catch {
+        end('');
+      }
+    };
+    hearing = rec;
+    rec.start();
+  };
+  try {
+    ui.talking = true;
+    listen();
+  } catch {
+    end(MIC_PROBLEMS['service-not-allowed']);
+    return;
+  }
+  render();
+}
+
+// A question pops up by itself only right after the thought it is about, and never over words being typed.
+function popQuestion() {
+  if (ui.ask || ui.claude || ui.sheet || ui.sweep || ui.burst || ui.welcome || hearing || ui.dump.trim()) return;
+  if ($('#capture') && $('#capture').value.trim()) return;
+  const entry = sorter.questions.find((e) => e.at >= ui.since && !ui.asked.has(e.id));
+  if (!entry) return;
+  ui.asked.add(entry.id);
+  ui.ask = entry.id;
+  // On a touch screen the keyboard would cover the answers.
+  if (coarse() && document.activeElement) document.activeElement.blur();
+}
+
+function askHtml() {
+  const entry = ui.ask && sorter.find(ui.ask);
+  if (!entry || entry.state !== 'asking') return '';
+  return `<div class="scrim" data-act="ask-close"></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="ask-h">
+      <div class="sheet-head"><h2 id="ask-h">${esc(entry.question.ask)}</h2><button class="sheet-x" data-act="ask-close">Later</button></div>
+      <p class="sheet-title">${esc(clipped(entry.said, 200))}</p>
+      <div class="stack">
+        ${entry.question.options.map((o) => `<button data-act="ask-answer" data-entry="${esc(entry.id)}" data-text="${esc(o.label)}">${esc(o.label)}</button>`).join('')}
+        <button class="soft" data-act="ask-decide" data-entry="${esc(entry.id)}">You decide</button>
+      </div>
+      <form id="ask-form" class="ask-own" data-entry="${esc(entry.id)}">
+        <input class="field" name="text" type="text" placeholder="Or say it in your own words" aria-label="Your own answer" enterkeyhint="send" autocomplete="off">
+        <button class="primary" type="submit">Send</button>
+      </form>
+    </div>`;
+}
+
+// Put one filed thing right. Each tap changes it at once; closing the sheet is what teaches Claude.
+function fixHtml() {
+  const f = ui.fix;
+  const item = f && sorter.taskNow(f.id);
+  const row = item && model.rows.get(item.id);
+  if (!row) return '';
+  const pick = (name, legend, options) => `
+    <fieldset class="lengths"><legend>${legend}</legend>
+      ${options.map(([value, label, on]) => `<label><input type="radio" name="${name}" value="${value}" ${on ? 'checked' : ''}><span>${label}</span></label>`).join('')}
+    </fieldset>`;
+  const slide = (name, legend, value, from, to) => `
+    <label class="slide"><span>${legend}</span><input type="range" name="${name}" min="0" max="100" value="${value}"><small>${from}</small><small>${to}</small></label>`;
+  const t = model.today;
+  const days = row.thought
+    ? [[7, 'Next week'], [21, 'In 3 weeks'], [60, 'In 2 months']]
+    : [[0, 'Today'], [1, 'Tomorrow'], [7, 'Next week'], [30, 'In a month']];
+  return `<div class="scrim" data-act="fix-close"></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="fix-h">
+      <div class="sheet-head"><h2 id="fix-h">Put it right</h2><button class="sheet-x" data-act="fix-close">Done</button></div>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <form id="fix-form" class="stack">
+        ${pick('side', 'Side', [['work', 'Work', row.area === 'work'], ['personal', 'Personal', row.area === 'personal']])}
+        ${pick('thought', 'What it is', [['no', 'To do', !row.thought], ['yes', 'A thought for later', row.thought]])}
+        ${row.thought ? '' : `${slide('impact', 'How much it matters', row.point.impact, 'a little', 'a lot')}${slide('urgent', 'How soon', row.urgent, 'whenever', 'right now')}`}
+        ${pick('day', row.thought ? 'Look at it again' : 'When', days.map(([n, label]) => [n, label, row.day === addDays(t, n)]))}
+        <label class="pick">Another day<input type="date" name="date" min="${t}" value="${esc(row.day || '')}"></label>
+      </form>
+      ${assistant.hasKey ? `<form id="fix-words" class="ask-own" data-entry="${esc(f.entry)}">
+        <input class="field" name="text" type="text" placeholder="Or tell Claude what you meant" aria-label="Tell Claude what you meant" enterkeyhint="send" autocomplete="off">
+        <button class="primary" type="submit">Send</button>
+      </form>` : ''}
+      <div class="choices quiet"><button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
+    </div>`;
+}
+
+function closeFix() {
+  const f = ui.fix;
+  if (!f) return;
+  ui.fix = null;
+  const lesson = sorter.learnFrom(f.entry, f.lineId);
+  render();
+  if (lesson) toast('Changed. Claude will remember that.');
+}
+
+function memoryHtml() {
+  const lessons = sorter.lessons().reverse();
+  const shown = ui.allLessons ? lessons : lessons.slice(0, 5);
+  return `
+    <div class="syncbox" id="memory-box">
+      <h4>What Claude has learned about you</h4>
+      <p class="fine">Your answers and corrections, read each time a thought is sorted. They are saved with your tasks, so they are on all your devices.</p>
+      ${lessons.length ? `<ul class="plain lessons">${shown.map((l) => `<li><span>${esc(l.text)}</span><button class="link" data-act="forget" data-id="${esc(l.id)}" aria-label="Forget: ${esc(l.text)}">Forget</button></li>`).join('')}</ul>` : '<p class="fine">Nothing yet.</p>'}
+      ${lessons.length > shown.length ? `<div class="choices quiet"><button data-act="all-lessons">Show all ${lessons.length}</button></div>` : ''}
+      <form id="teach-form" class="ask-own">
+        <input class="field" name="text" type="text" placeholder="Teach it something" aria-label="Teach Claude something about you" autocomplete="off">
+        <button class="primary" type="submit">Add</button>
+      </form>
+    </div>`;
 }
 
 // ---------- overlays: sheets, sweep, burst, welcome back ----------
@@ -962,7 +1440,7 @@ function sheetHtml() {
     body = `
       <h2>Blocked</h2>
       <p class="sheet-title">${inline(row.content)}</p>
-      <p>${esc(relativeDay(s.day, model.today))} at ${esc(s.time)} for ${formatMinutes(s.minutes)}. Saved to Todoist.</p>
+      <p>${esc(relativeDay(s.day, model.today))} at ${esc(s.time)} for ${formatMinutes(s.minutes)}. Saved.</p>
       <div class="stack">
         <a class="button" href="${esc(calendarLink(row, s))}" target="_blank" rel="noopener">Add it to Google Calendar</a>
         <button data-act="close-sheet">Close</button>
@@ -984,18 +1462,23 @@ function sweepHtml() {
   if (!s) return '';
   const id = s.queue[s.i];
   const row = id ? model.rows.get(id) : null;
-  const titles = { carried: 'Carried over', unclear: 'No date yet', area: 'Work or personal' };
+  const titles = { carried: 'Carried over', unclear: 'No date yet', area: 'Work or personal', thoughts: 'Thoughts to look at again' };
   if (!row) {
     return `<div class="overlay"><div class="overlay-inner">
       <p class="over-kicker">${titles[s.kind]}</p>
       <h2 class="over-title">All sorted.</h2>
-      <p>${plural(s.handled, 'task')} decided. Each one has a day and a place.</p>
+      <p>${plural(s.handled, s.kind === 'thoughts' ? 'thought' : 'task')} decided. Each one has a day and a place.</p>
       <div class="stack"><button class="primary" data-act="sweep-close">Back to ${ui.view === 'ledger' ? 'the Ledger' : 'Now'}</button></div>
     </div></div>`;
   }
   let buttons;
   if (s.kind === 'area') {
     buttons = `<button data-act="sweep-do" data-do="work">Work</button><button data-act="sweep-do" data-do="personal">Personal</button>`;
+  } else if (s.kind === 'thoughts') {
+    buttons = `
+      <button data-act="sweep-do" data-do="task">Make it a task for today</button>
+      <button data-act="sweep-do" data-do="month">Keep it for another month</button>
+      <button class="soft" data-act="sweep-do" data-do="drop">Let it go</button>`;
   } else {
     buttons = `
       <button data-act="sweep-do" data-do="today">Today</button>
@@ -1019,6 +1502,7 @@ function startSweep(kind) {
   let queue = [];
   if (kind === 'carried') queue = selectCarried(model.rows, ui.view === 'ledger' ? 'all' : model.mode).map((r) => r.id);
   if (kind === 'unclear') queue = selectUnclear(model.rows).map((r) => r.id);
+  if (kind === 'thoughts') queue = selectThoughts(model.rows, model.mode, model.today).due.map((r) => r.id);
   if (kind === 'area') queue = [...model.rows.values()].filter((r) => r.areaGuessed && !r.ridesWithParent).map((r) => r.id);
   ui.sweep = { kind, queue, i: 0, handled: 0, at: Date.now() };
   ui.welcome = null;
@@ -1045,6 +1529,8 @@ function sweepDo(what) {
     if (what === 'today') setDay(0);
     else if (what === 'tomorrow') setDay(1);
     else if (what === 'week') setDay(7);
+    else if (what === 'month') setDay(30);
+    else if (what === 'task') store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today) }, `Make "${item.content}" a task`);
     else if (what === 'waiting') {
       store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.waiting])], due: dueFor(item, addDays(model.today, 3)) }, `Waiting: "${item.content}"`);
     } else if (what === 'drop') {
@@ -1170,7 +1656,6 @@ function statusPill() {
   const a = model.audit;
   const p = pillFor({
     state: store.trouble ? store.trouble.state : 'ok',
-    failed: store.failed.length,
     outbox: store.outboxCount,
     homeless: a.homeless.length,
     total: a.total,
@@ -1198,7 +1683,7 @@ function frame(content) {
         ${statusPill()}
       </header>
       <nav class="tabs" aria-label="Screens">
-        ${tab('now', 'Now')}${tab('waiting', 'Waiting', waitingDue)}${tab('deep', 'Deep', deepNeeds)}${tab('ahead', 'Ahead')}${tab('ledger', 'Ledger')}
+        ${tab('home', 'Home')}${tab('now', 'Now')}${tab('waiting', 'Waiting', waitingDue)}${tab('deep', 'Deep', deepNeeds)}${tab('ahead', 'Ahead')}${tab('ledger', 'Ledger')}
       </nav>
       <main id="main" class="view view-${ui.view}">${content}</main>
       <form class="capture" id="capture-form" autocomplete="off">
@@ -1211,17 +1696,24 @@ function frame(content) {
 }
 
 function signedOut() {
+  const old = store.leftover;
   return `
     <div class="gate">
       <h1 class="gate-name">Làm Gì</h1>
-      <p class="gate-lede">One screen that says what to do now, and proof that nothing on your list is lost.</p>
+      <p class="gate-lede">${old
+    ? `Your tasks are moving out of Todoist into your own private sheet. Connect this device once and every open task is copied over.${old.waiting ? ` ${plural(old.waiting, 'change')} still waiting on this device ${old.waiting === 1 ? 'comes' : 'come'} along.` : ''}`
+    : 'Get it out of your head. It knows where things go.'}</p>
       <form id="signin-form" class="stack">
-        <label>Your Todoist API token
-          <input class="field" id="token" type="password" autocomplete="off" placeholder="Paste the token here" required>
+        <label>GitHub access token
+          <input class="field" id="token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required>
         </label>
-        <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token. It is stored on this device only and sent to Todoist and nowhere else.</p>
-        ${ui.signInError ? `<p class="fine warn-text">${esc(ui.signInError)}</p>` : ''}
-        <button class="primary" type="submit">Connect to Todoist</button>
+        ${ui.signInError ? `<p class="fine warn-text" id="signin-error" role="alert">${esc(ui.signInError)}</p>` : ''}
+        <button class="primary" type="submit">Connect</button>
+        ${tokenHelp()}
+        <p class="fine">The token stays on this device and is sent to GitHub and nowhere else.${old ? ' Nothing in Todoist is changed.' : ''}</p>
+        <details><summary>My repository has another name</summary>
+          <label>Private data repository<input class="field" type="text" name="repo" value="${esc(DEFAULT_REPO)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        </details>
         <button type="button" data-act="demo">Look around with sample tasks</button>
       </form>
     </div>`;
@@ -1239,31 +1731,45 @@ function render({ background = false } = {}) {
   const app = $('#app');
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form, #rekey-form'))) return;
+  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form'))) return;
   // While Tell Claude is open the list behind it can wait. It is drawn again when the sheet closes.
   if (background && ui.claude) return;
+  // The same for words being typed into a question or a correction.
+  if (background && active && active.closest && active.closest('.sheet') && active.value) return;
   if (!store.signedIn) {
     drawn = null;
     document.body.dataset.mode = 'all';
+    document.body.dataset.view = 'gate';
     app.innerHTML = signedOut();
     $('#overlay').innerHTML = '';
     return;
   }
   compute();
   document.body.dataset.mode = model.mode;
+  document.body.dataset.view = ui.view;
+  $('meta[name="theme-color"]').content = ui.view === 'home' ? '#FFFFFF' : '#E6ECF2';
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
-  const captureValue = $('#capture') ? $('#capture').value : '';
+  if ($('#capture')) ui.addDraft = $('#capture').value;
+  const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
   const scrollY = window.scrollY;
   const views = { now: viewNow, waiting: viewWaiting, deep: viewDeep, ahead: viewAhead, ledger: viewLedger };
-  const html = frame(views[ui.view]());
-  const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || sheetHtml();
-  // A check with Todoist that changed nothing on screen leaves the page alone, so it cannot
+  const html = ui.view === 'home' ? 'home' : frame(views[ui.view]());
+  const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || askHtml() || fixHtml() || sheetHtml();
+  if (ui.view === 'home') {
+    if (!$('#dump')) {
+      app.innerHTML = viewHome();
+      setDump(ui.dump);
+      if (!over) $('#dump').focus({ preventScroll: true }); // ready to type. A phone may hold its keyboard back until the first touch
+    }
+    patchHome();
+  }
+  // A sync that changed nothing on screen leaves the page alone, so it cannot
   // swallow a tap, move the scroll or close something that was open.
   if (background && drawn && drawn.html === html && drawn.over === over) return;
   drawn = { html, over };
-  app.innerHTML = html;
-  if ($('#capture')) $('#capture').value = captureValue;
+  if (ui.view !== 'home') app.innerHTML = html;
+  if ($('#capture')) $('#capture').value = ui.addDraft;
   if (keep) {
     const el = document.getElementById(keep.id);
     if (el) {
@@ -1276,12 +1782,25 @@ function render({ background = false } = {}) {
     }
   }
   $('#overlay').innerHTML = over;
-  document.body.classList.toggle('has-overlay', Boolean(ui.burst || ui.sweep || ui.welcome || ui.claude || ui.sheet));
+  if (meant && $('#fix-words')) $('#fix-words [name="text"]').value = meant;
+  document.body.classList.toggle('has-overlay', Boolean(over));
   window.scrollTo(0, scrollY);
   renderToast();
 }
 
 // ---------- events ----------
+
+// A phone does not let a page bring up the keyboard by itself, so the first touch anywhere on Home does it.
+// Where the box already has the cursor but no keyboard came, the cursor is taken off and put back within the touch.
+let held = false;
+document.addEventListener('pointerdown', () => {
+  held = coarse() && Boolean(document.activeElement) && document.activeElement.id === 'dump' && !document.documentElement.classList.contains('kb-up');
+});
+document.addEventListener('click', (e) => {
+  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a') || ui.talking || String(window.getSelection())) return;
+  if (held) $('#dump').blur();
+  $('#dump').focus();
+});
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
@@ -1293,10 +1812,86 @@ document.addEventListener('click', (e) => {
   };
   switch (act) {
     case 'view':
-      ui.view = el.dataset.view;
-      ui.open.clear();
+      go(el.dataset.view);
       render();
       window.scrollTo(0, 0);
+      break;
+    case 'home-go':
+      homeGo();
+      break;
+    case 'sort-undo':
+      sorter.undo(el.dataset.entry);
+      render();
+      toast('Put back the way you typed it.');
+      break;
+    case 'sort-retry':
+      sorter.resume();
+      break;
+    case 'sort-change':
+      {
+        const line = Number(el.dataset.line);
+        const entry = sorter.find(el.dataset.entry);
+        if (entry && entry.lines[line]) openClaude(entry.lines[line].title, { from: { entry: entry.id, line } });
+      }
+      break;
+    case 'sort-ignore': {
+      const back = sorter.settle(el.dataset.entry, Number(el.dataset.line));
+      render();
+      if (back) toast('Left as it was.', back);
+      break;
+    }
+    case 'sort-again':
+      sorter.again(el.dataset.entry);
+      render();
+      break;
+    case 'claude-connect':
+      openClaude('', { setup: true });
+      break;
+    case 'ask':
+      ui.ask = el.dataset.entry;
+      ui.asked.add(ui.ask);
+      render();
+      break;
+    case 'ask-close':
+      ui.ask = null;
+      render();
+      break;
+    case 'ask-answer':
+      ui.ask = null;
+      sorter.answer(el.dataset.entry, el.dataset.text);
+      render();
+      break;
+    case 'ask-decide':
+      ui.ask = null;
+      sorter.decide(el.dataset.entry);
+      render();
+      break;
+    case 'fix': {
+      const entry = sorter.find(el.dataset.entry);
+      const line = entry && entry.lines.find((l) => l.id && sorter.taskNow(l.id) && sorter.taskNow(l.id).id === id);
+      if (!line) break;
+      ui.fix = { entry: entry.id, id, lineId: line.id };
+      render();
+      break;
+    }
+    case 'fix-close':
+      closeFix();
+      break;
+    case 'fix-drop':
+      ui.fix = null;
+      actions.drop(id);
+      render();
+      break;
+    case 'make-task':
+      actions.makeTask(id);
+      break;
+    case 'forget':
+      store.forget(id);
+      toast('Forgotten.');
+      break;
+    case 'all-lessons':
+      ui.allLessons = true;
+      render();
       break;
     case 'mode':
       setMode(el.dataset.mode);
@@ -1391,7 +1986,7 @@ document.addEventListener('click', (e) => {
       break;
     case 'welcome-close':
       ui.welcome = null;
-      ui.view = 'now';
+      go('now');
       render();
       break;
     case 'welcome-preview': {
@@ -1420,7 +2015,7 @@ document.addEventListener('click', (e) => {
       renderToast();
       break;
     case 'recount':
-      store.refresh({ full: true }).then(() => toast(store.trouble ? 'The recount could not finish.' : 'Recount finished.'));
+      store.refresh({ full: true }).then(() => toast(store.trouble ? 'The sheet could not be checked.' : 'Checked. This is what the sheet holds.'));
       break;
     case 'sync-retry':
       store.refresh().then(() => {
@@ -1428,33 +2023,30 @@ document.addEventListener('click', (e) => {
         if (welcomeHeld) checkWelcome();
       });
       break;
-    case 'retry':
-      store.retryFailed(id);
-      break;
-    case 'discard':
-      store.discardFailed(id);
+    case 'todoist-off':
+      if (window.confirm(store.meta.lastSyncAt ? 'Stop checking Todoist? Tasks added there from now on will not show up here. The Todoist key is taken off this device.' : 'Go on without the tasks in Todoist? They stay there, and you can copy them later from Settings.')) store.stopCopying();
       break;
     case 'signout':
-      if (window.confirm(store.isDemo ? 'Leave the sample tasks?' : 'Disconnect this device? Your tasks stay in Todoist. Changes not yet sent from this device would be lost.')) {
+      if (window.confirm(store.isDemo ? 'Leave the sample tasks?' : 'Disconnect this device? Your tasks stay in your sheet on GitHub. Changes not yet sent from this device would be lost.')) {
         store.signOut();
-        ui.view = 'now';
+        sync.disconnect();
+        sorter.clear();
+        setDump('');
+        ui.addDraft = '';
+        ui.ask = null;
+        ui.fix = null;
+        go('home');
         render();
       }
       break;
     case 'demo':
-      store.signIn('demo').then(() => render());
+      store.startDemo().then(() => render());
       break;
     case 'sync-now':
       sync.sync().then((st) => {
         if (st.state === 'idle') toast('Settings are in sync.');
         render();
       });
-      break;
-    case 'sync-off':
-      if (window.confirm('Stop syncing settings on this device? The settings stay here and in the repository.')) {
-        sync.disconnect();
-        render();
-      }
       break;
     case 'claude-open': {
       // Words already typed in the Add box go straight to Claude.
@@ -1497,7 +2089,28 @@ document.addEventListener('click', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target;
-  if (form.id === 'capture-form') {
+  if (form.id === 'dump-form') {
+    stopHearing();
+    sendDump();
+  } else if (form.id === 'ask-form') {
+    const words = String(new FormData(form).get('text') || '').trim();
+    if (!words) return;
+    ui.ask = null;
+    sorter.answer(form.dataset.entry, words);
+    render();
+  } else if (form.id === 'fix-words') {
+    const words = String(new FormData(form).get('text') || '').trim();
+    if (!words) return;
+    ui.fix = null;
+    sorter.correct(form.dataset.entry, words);
+    render();
+  } else if (form.id === 'teach-form') {
+    const words = String(new FormData(form).get('text') || '').trim();
+    if (!words) return;
+    store.learn(words);
+    render();
+    toast('Claude will remember that.');
+  } else if (form.id === 'capture-form') {
     const input = $('#capture');
     const text = input.value.trim();
     if (!text) return;
@@ -1505,11 +2118,26 @@ document.addEventListener('submit', (e) => {
     actions.capture(text);
     $('#capture').focus();
   } else if (form.id === 'signin-form') {
-    const token = $('#token').value.trim();
-    if (!token) return;
-    form.querySelector('button[type="submit"]').textContent = 'Connecting';
-    store.signIn(token).then((res) => {
-      ui.signInError = res.ok ? '' : `${res.message}. Check the token and try again.`;
+    const data = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    drawn = null;
+    store.signIn(data.get('token'), String(data.get('repo') || '')).then((res) => {
+      ui.signInError = res.ok ? '' : res.message;
+      if (res.ok) sync.connect(res.cfg);
+      render();
+      if (!res.ok && $('#token')) $('#token').focus();
+    });
+  } else if (form.id === 'todoist-form') {
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Copying…';
+    drawn = null;
+    ui.todoistError = '';
+    store.copyWith(new FormData(form).get('key')).then((res) => {
+      ui.todoistError = res.ok ? '' : `${res.message}. Nothing was copied.`;
+      if (res.ok) toast('Copied. Your open tasks are all here.');
       render();
     });
   } else if (form.id === 'rekey-form') {
@@ -1520,18 +2148,13 @@ document.addEventListener('submit', (e) => {
     ui.rekeyError = '';
     render();
     const shown = (res) => {
-      // Disconnected while the check was running: this device has no key now, so say nothing about one.
-      if (res.state === 'signedout') return null;
-      if (res.ok) toast('New key accepted.');
-      else if (res.swapped && res.state === 'auth') ui.rekeyError = 'Todoist took the new key, then turned it away on the next request. Nothing here is lost. Paste the key again, or try later.';
-      else if (res.swapped) toast('New key accepted. The sync has not finished yet.');
-      else if (res.state === 'unsure') {
-        if (window.confirm(`${res.message}. Use this key anyway? Changes waiting here would be sent to that account.`)) return store.replaceToken(value, { sure: true }).then(shown);
-        ui.rekeyError = 'The key was not changed.';
-      } else if (res.state === 'auth') ui.rekeyError = `${res.message}. Check the token and try again.`;
-      else if (res.state === 'offline') ui.rekeyError = `${res.message || 'No connection to Todoist'}, so the key was not changed. Try again in a moment.`;
-      else ui.rekeyError = `${String(res.message || 'That did not work').replace(/\.$/, '')}. The key was not changed.`;
-      return null;
+      // Disconnected while the check was running: this device has no token now, so say nothing about one.
+      if (res.state === 'signedout') return;
+      if (res.swapped) sync.rekey(res.cfg);
+      if (res.ok) toast('New token accepted.');
+      else if (res.swapped && res.state === 'auth') ui.rekeyError = `${res.message}. Nothing here is lost.`;
+      else if (res.swapped) toast('New token accepted. The sync has not finished yet.');
+      else ui.rekeyError = `${res.message.replace(/\.$/, '')}. The token was not changed.`;
     };
     store.replaceToken(value)
       .then(shown)
@@ -1568,19 +2191,6 @@ document.addEventListener('submit', (e) => {
     sync.changed();
     toast(sync.connected ? 'Settings saved. They sync to your other devices.' : 'Settings saved.');
     render();
-  } else if (form.id === 'sync-form') {
-    const data = new FormData(form);
-    const button = form.querySelector('button[type="submit"]');
-    button.disabled = true;
-    button.textContent = 'Connecting…';
-    drawn = null;
-    ui.syncError = '';
-    sync.connect(data.get('token'), String(data.get('repo') || ''))
-      .then(() => toast('Connected. Settings now sync between devices.'))
-      .catch((err) => {
-        ui.syncError = err.message;
-      })
-      .finally(() => render());
   } else if (form.id === 'claude-form') {
     askClaude($('#claude-text').value);
   } else if (form.id === 'claude-key-form') {
@@ -1592,7 +2202,12 @@ document.addEventListener('submit', (e) => {
     assistant.saveKey($('#claude-key').value)
       .then((res) => {
         toast(res.checked ? 'Claude is ready on this device.' : 'Key saved. It will be checked on the first request.');
+        sorter.resume();
         if (ui.claude !== c) return;
+        if (c.forSorting) {
+          closeClaude();
+          return;
+        }
         c.phase = 'ask';
         c.error = '';
         render();
@@ -1609,7 +2224,15 @@ document.addEventListener('submit', (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'search') {
+  if (e.target.id === 'dump') {
+    keepDraft(e.target.value);
+    fitDump();
+    // Typing takes over from talking. Otherwise the next word heard would write over what was typed.
+    if (ui.talking) {
+      stopHearing();
+      render();
+    }
+  } else if (e.target.id === 'search') {
     ui.search = e.target.value;
     render();
   } else if (e.target.id === 'claude-text' && ui.claude) {
@@ -1618,7 +2241,21 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('change', (e) => {
-  if (e.target.id === 'pick-day' && e.target.value) {
+  if (e.target.form && e.target.form.id === 'fix-form' && ui.fix) {
+    const { name, value } = e.target;
+    const patch = {
+      side: { side: value },
+      thought: { thought: value === 'yes' },
+      impact: { impact: Number(value) },
+      urgent: { urgent: Number(value) },
+      day: { day: addDays(model.today, Number(value)) },
+      date: value ? { day: value } : {},
+    }[name] || {};
+    sorter.fix(ui.fix.entry, ui.fix.id, patch);
+    render();
+    const again = document.querySelector(['date', 'impact', 'urgent'].includes(name) ? `#fix-form [name="${name}"]` : `#fix-form [name="${name}"]:checked`);
+    if (again) again.focus();
+  } else if (e.target.id === 'pick-day' && e.target.value) {
     const id = e.target.dataset.id;
     ui.sheet = null;
     render();
@@ -1640,10 +2277,22 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (ui.claude) {
       closeClaude();
+    } else if (ui.ask) {
+      ui.ask = null;
+      render();
+    } else if (ui.fix) {
+      closeFix();
     } else if (ui.sheet) {
       ui.sheet = null;
       render();
     }
+    return;
+  }
+  // The same on Home: Enter saves the thought.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.id === 'dump') {
+    e.preventDefault();
+    stopHearing();
+    sendDump();
     return;
   }
   // Enter sends what was typed to Claude. Shift and Enter starts a new line.
@@ -1653,10 +2302,15 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude) return;
+  // On Home whatever is typed lands in the box, wherever the cursor was.
+  if (!typing && $('#dump') && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
+    $('#dump').focus();
+    return;
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix) return;
   if (e.key === 'n' || e.key === '/') {
     e.preventDefault();
-    $('#capture').focus();
+    ($('#dump') || $('#capture')).focus();
   } else if (e.key === 'c') {
     e.preventDefault();
     openClaude();
@@ -1665,11 +2319,11 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- start ----------
 
-// Set while a welcome is owed but the sync with Todoist has not worked yet.
+// Set while a welcome is owed but no sync has worked yet.
 let welcomeHeld = false;
 function checkWelcome() {
   if (!store.signedIn || ui.welcome || !model) return;
-  // "Nothing was lost" is only said after a sync with Todoist that worked. Until then the time
+  // "Nothing was lost" is only said after a sync that worked. Until then the time
   // of the last visit is left alone, so the welcome comes after the next sync that does work.
   welcomeHeld = Boolean(store.trouble);
   if (welcomeHeld) return;
@@ -1684,11 +2338,16 @@ function checkWelcome() {
 
 async function start() {
   started = true;
+  ui.view = viewInAddress();
+  if (store.signedIn) ui.dump = localStorage.getItem(DRAFT) || '';
   render();
+  // On a computer the box is ready to type in. On a phone that would throw the keyboard up at once.
+  if ($('#dump') && window.matchMedia('(pointer: fine)').matches) $('#dump').focus();
   sync.sync();
   if (store.signedIn) {
     await store.refresh();
     checkWelcome();
+    sorter.run();
   }
   // Text shared to the app from another app, or the "Add a task" shortcut.
   const params = new URLSearchParams(location.search);
@@ -1696,8 +2355,9 @@ async function start() {
   if (shared && store.signedIn) {
     actions.capture(shared);
     history.replaceState(null, '', location.pathname);
-  } else if (params.has('capture') && $('#capture')) {
-    $('#capture').focus();
+  } else if (params.has('capture') && store.signedIn) {
+    if (ui.view === 'home') openHome();
+    else $('#capture').focus();
   } else if (params.has('claude') && store.signedIn) {
     // The "Tell Claude" shortcut on the app icon.
     history.replaceState(null, '', location.pathname);
@@ -1705,22 +2365,64 @@ async function start() {
   }
 }
 
-// Keeping in step with Todoist needs nothing from the person:
+// Keeping in step with the sheet needs nothing from the person:
 //   a change is sent the moment it is made, and again by itself if that fails (see retryDelays);
 //   a change still waiting when the app is put away is sent at once, in a way that outlives the page;
-//   Todoist is checked whenever the app comes back, when the connection returns, and once a minute
+//   the sheet is checked whenever the app comes back, when the connection returns, and once a minute
 //   while the app is on screen.
 let lastLook = 0;
+let leftAt = 0; // when the app was last put away
+
+// How much of the screen the keyboard covers, so Home ends right above it. Some phones make the page
+// shorter by themselves, others lay the keyboard over it.
+let tallest = 0;
+let wide = 0;
+function fitScreen() {
+  const seen = window.visualViewport;
+  const root = document.documentElement;
+  if (!seen || seen.scale > 1.01) return; // zoomed in: leave everything where it is
+  if (window.innerWidth !== wide) {
+    wide = window.innerWidth;
+    tallest = 0;
+  }
+  tallest = Math.max(tallest, window.innerHeight, seen.height);
+  root.style.setProperty('--seen-top', `${Math.max(0, seen.offsetTop)}px`);
+  root.style.setProperty('--kb', `${Math.max(0, window.innerHeight - seen.height - seen.offsetTop)}px`);
+  root.classList.toggle('kb-up', tallest - seen.height > 120);
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', fitScreen);
+  window.visualViewport.addEventListener('scroll', fitScreen);
+  fitScreen();
+}
+
 function look() {
   if (!store.signedIn) return;
+  // Back after a while: a new visit, so Home starts clean.
+  if (leftAt && Date.now() - leftAt > 20 * 60000) {
+    sorter.seen();
+    ui.since = Date.now();
+    render({ background: true });
+  }
+  leftAt = 0;
+  if ($('#dump') && !$('#overlay').innerHTML && !ui.talking) $('#dump').focus({ preventScroll: true });
   lastLook = Date.now();
-  store.refresh().then(checkWelcome);
+  store.refresh().then(() => {
+    checkWelcome();
+    sorter.run();
+  });
 }
+window.addEventListener('popstate', () => {
+  if (!store.signedIn) return;
+  go(viewInAddress(), { push: false });
+  render();
+});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') sync.sync();
   if (document.visibilityState === 'visible' && store.signedIn) {
     look();
   } else if (document.visibilityState === 'hidden' && store.signedIn) {
+    leftAt = Date.now();
     finishLeaving();
     store.sendNow();
     if (!welcomeHeld) localStorage.setItem('keel.lastOpen', new Date().toISOString());
@@ -1740,8 +2442,16 @@ window.addEventListener('pageshow', (e) => {
   if (e.persisted) lookAgain();
 });
 window.addEventListener('focus', lookAgain);
+// Another window of the app connected or disconnected this device, or gave it a new token: do the same here.
+window.addEventListener('storage', (e) => {
+  if (e.key !== config.key) return;
+  const next = config.load();
+  if (Boolean(next) !== sync.connected) window.location.reload();
+  else if (next) sync.rekey(next);
+});
 window.addEventListener('online', () => {
   look();
+  sorter.resume();
   sync.sync();
 });
 let minutes = 0;

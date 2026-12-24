@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseDue, addDays, diffDays, relativeDay, guessArea, autoMode, nextBoundary, DEFAULT_SETTINGS,
-  derive, audit, rank, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
+  derive, audit, reasonFor, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
   selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, BUCKETS, pillFor,
 } from '../js/core.js';
 
@@ -16,7 +16,7 @@ const task = (content, o = {}) => ({
   due: o.day === undefined ? null : { date: o.day, string: o.every || '', is_recurring: Boolean(o.every) },
   deadline: o.deadline ? { date: o.deadline } : null,
   duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-  priority: o.priority || 1,
+  at: o.at || null,
   parent_id: o.parent || null,
   checked: Boolean(o.checked),
   is_deleted: Boolean(o.deleted),
@@ -50,14 +50,13 @@ test('every open task lands in exactly one place, for 300 random lists', () => {
         deadline: Math.random() < 0.1 ? addDays(TODAY, Math.floor(Math.random() * 10) - 2) : null,
         parent,
         checked: Math.random() < 0.1,
-        deleted: Math.random() < 0.05,
         every: Math.random() < 0.15 ? 'every month' : '',
-        priority: pick([1, 1, 1, 2, 3, 4]),
+        at: pick([null, null, { impact: 80 }, { urgent: 90, impact: 20, focus: 70, act: 10, work: 50, weight: 5, sure: 60, on: '2026-12-01' }]),
       }));
     }
-    const rows = derive(items, [], TODAY);
+    const rows = derive(items, TODAY);
     const a = audit(rows, TODAY);
-    const open = items.filter((t) => !t.checked && !t.is_deleted).length;
+    const open = items.filter((t) => !t.checked).length;
     assert.equal(a.total, open, 'the ledger counts every open task');
     assert.equal(a.ok, true, `no task is without a place: ${a.homeless.map((r) => r.content)}`);
     assert.equal(BUCKETS.reduce((s, b) => s + a.counts[b], 0), open, 'the four places add up to the total');
@@ -75,7 +74,7 @@ test('each task shows on exactly one of Now, Waiting, Ahead or No date', () => {
     task('no date'),
     task('deep today', { day: TODAY, labels: ['deep'] }),
   ];
-  const rows = derive(items, [], TODAY);
+  const rows = derive(items, TODAY);
   const now = selectNow(rows, 'all');
   const lists = {
     now: [...now.top, ...now.rest, ...now.deep].map((r) => r.content),
@@ -94,7 +93,7 @@ test('a subtask with no date travels with its parent and is still counted', () =
   const parent = task('Birthday', { day: addDays(TODAY, 30), labels: ['personal'] });
   const kid = task('Gift idea', { parent: parent.id });
   const datedKid = task('Order the cake', { parent: parent.id, day: TODAY });
-  const rows = derive([parent, kid, datedKid], [], TODAY);
+  const rows = derive([parent, kid, datedKid], TODAY);
   assert.equal(rows.get(kid.id).bucket, 'ahead');
   assert.equal(rows.get(kid.id).ridesWithParent, true);
   assert.equal(rows.get(kid.id).area, 'personal', 'it takes the side of its parent');
@@ -106,35 +105,35 @@ test('a subtask with no date travels with its parent and is still counted', () =
 
 test('a subtask whose parent was finished does not vanish', () => {
   const orphan = task('Left behind', { parent: 'gone' });
-  const rows = derive([orphan], [], TODAY);
+  const rows = derive([orphan], TODAY);
   assert.equal(rows.get(orphan.id).bucket, 'unclear');
   assert.equal(audit(rows, TODAY).ok, true);
 });
 
-test('ranking: Claude priority, then hard deadlines, then people waiting, then carried', () => {
+test('ranking: what matters and is urgent, then hard deadlines, then people waiting, then carried', () => {
   const items = [
     task('Tidy notes', { day: TODAY }),
     task('Carried a while', { day: addDays(TODAY, -4) }),
     task('Reply to Dana', { day: TODAY }),
     task('Survey', { day: TODAY, deadline: TODAY }),
-    task('Chosen by Claude', { day: TODAY, priority: 4 }),
+    task('Placed by Claude', { day: TODAY, at: { urgent: 85, impact: 85, focus: 30, act: 90, work: 90, weight: 40, sure: 85, on: TODAY } }),
   ];
-  const rows = derive(items, [], TODAY);
+  const rows = derive(items, TODAY);
   const order = selectNow(rows, 'all');
-  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Chosen by Claude', 'Survey', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
+  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Placed by Claude', 'Survey', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
   assert.equal(order.top.length, 3, 'never more than three on top');
 });
 
 test('ranking shows a reason, and a "Why now" comment from Claude wins', () => {
   const t = task('Reply to Dana', { day: TODAY });
-  const rows = derive([t], [{ id: 'n1', item_id: t.id, content: 'Why now: she books travel this week.', posted_at: '2026-12-21T00:00:00Z' }], TODAY);
+  const rows = derive([{ ...t, why: 'she books travel this week.' }], TODAY);
   assert.equal(rows.get(t.id).reason, 'she books travel this week.');
   assert.equal(rows.get(t.id).why, 'she books travel this week.');
-  const plain = derive([t], [], TODAY).get(t.id);
+  const plain = derive([t], TODAY).get(t.id);
   assert.equal(plain.reason, 'Someone is waiting on you');
-  const carried = derive([task('Old one', { day: addDays(TODAY, -5) })], [], TODAY).values().next().value;
+  const carried = derive([task('Old one', { day: addDays(TODAY, -5) })], TODAY).values().next().value;
   assert.match(carried.reason, /Carried 5 days/);
-  assert.equal(rank({ priority: 1, content: 'x', day: TODAY, rolled: 0 }, TODAY).reason, 'Due today');
+  assert.equal(reasonFor({ content: 'x', day: TODAY, rolled: 0 }, TODAY), 'Due today');
 });
 
 test('work or personal: tags win, words are only a guess', () => {
@@ -142,7 +141,7 @@ test('work or personal: tags win, words are only a guess', () => {
   assert.equal(guessArea('Email the team'), 'work');
   assert.equal(guessArea('Oscar called about the plan'), 'work');
   assert.equal(guessArea('Call Northbank', 'northbank, lee family'), 'personal');
-  const rows = derive([task('Pay the venue invoice', { labels: ['work'], day: TODAY }), task('Pay rent', { day: TODAY })], [], TODAY);
+  const rows = derive([task('Pay the venue invoice', { labels: ['work'], day: TODAY }), task('Pay rent', { day: TODAY })], TODAY);
   const [tagged, guessed] = [...rows.values()];
   assert.equal(tagged.area, 'work');
   assert.equal(tagged.areaGuessed, false);
@@ -179,7 +178,7 @@ test('deep work: a tag or a long duration, split by whether it has a block', () 
     task('Later piece', { day: addDays(TODAY, 4), labels: ['deep'] }),
     task('Quick call', { day: TODAY, minutes: 10 }),
   ];
-  const d = selectDeep(derive(items, [], TODAY), 'all', TODAY);
+  const d = selectDeep(derive(items, TODAY), 'all', TODAY);
   assert.deepEqual(d.needsBlock.map((r) => r.content), ['Report']);
   assert.deepEqual(d.blockedToday.map((r) => r.content), ['Outline']);
   assert.deepEqual(d.later.map((r) => r.content), ['Later piece']);
@@ -199,7 +198,7 @@ test('welcome back appears only after a real gap and reports what moved', () => 
     task('Deadline soon', { day: addDays(TODAY, 2), deadline: addDays(TODAY, 3) }),
     task('Waiting', { day: TODAY, labels: ['waiting'] }),
   ];
-  const rows = derive(items, [], TODAY);
+  const rows = derive(items, TODAY);
   const now = new Date('2026-12-22T03:00:00Z');
   assert.equal(reentry(rows, '2026-12-21T20:00:00Z', TODAY, now), null, 'a few hours away is not a return');
   const w = reentry(rows, '2026-12-18T03:00:00Z', TODAY, now);
@@ -215,15 +214,14 @@ test('on the status line, trouble with the sync outranks every count', () => {
   assert.equal(pillFor({ state: 'error', total: 12 }).text, 'Sync problem. Showing your saved copy.');
   assert.equal(pillFor({ state: 'error', total: 12 }).tone, 'warn');
   assert.equal(pillFor({ state: 'error', outbox: 1 }).text, 'Sync problem. 1 change saved here.');
-  assert.equal(pillFor({ state: 'auth', total: 12, outbox: 3 }).text, 'Todoist key stopped working');
+  assert.equal(pillFor({ state: 'auth', total: 12, outbox: 3 }).text, 'GitHub token stopped working');
   assert.equal(pillFor({ state: 'offline', outbox: 2 }).text, 'Offline. 2 changes saved here.');
   assert.equal(pillFor({ state: 'offline' }).text, 'Offline. Showing your saved copy.');
   assert.equal(pillFor({ state: 'offline', loaded: false }).text, 'Offline. Nothing loaded yet.', 'no saved copy is claimed before the first list arrived');
   assert.equal(pillFor({ state: 'error', loaded: false }).text, 'Sync problem. Nothing loaded yet.');
-  assert.equal(pillFor({ state: 'ok', failed: 1, total: 5 }).text, '1 change refused');
   assert.equal(pillFor({ state: 'ok', homeless: 2, total: 5 }).text, '2 without a place');
   assert.equal(pillFor({ state: 'ok', counting: true }).text, 'Counting your tasks');
-  // A broken link to Todoist outranks everything else: the counts below it cannot be trusted.
-  assert.equal(pillFor({ state: 'error', failed: 2, homeless: 1 }).tone, 'warn');
-  assert.match(pillFor({ state: 'error', failed: 2, homeless: 1 }).text, /^Sync problem/);
+  // A broken link to the sheet outranks everything else: the counts below it cannot be trusted.
+  assert.equal(pillFor({ state: 'error', homeless: 1 }).tone, 'warn');
+  assert.match(pillFor({ state: 'error', homeless: 1 }).text, /^Sync problem/);
 });
