@@ -2,7 +2,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, cleanSettings, serializeSettings, parseSettings, encodeBase64, decodeBase64, createSync, TOKEN_URL } from '../js/sync.js';
+import { decide, cleanSettings, serializeSettings, parseSettings, createSync } from '../js/sync.js';
+import { encodeBase64, decodeBase64, checkToken, config, TOKEN_URL } from '../js/github.js';
+import { fakeGitHub } from './fake-github.mjs';
 
 const A = { workStart: '08:30', workEnd: '18:00', workDays: [1, 2, 3, 4, 5], personalWords: '', burstMinutes: 10, deepMinutes: 45 };
 const B = { ...A, workStart: '09:15', personalWords: 'ngân hàng, gym' };
@@ -40,37 +42,8 @@ test('the token link asks for one permission and carries no secret', () => {
   assert.equal([...url.searchParams.keys()].sort().join(), 'contents,description,expires_in,name');
 });
 
-// A tiny GitHub for the engine itself, without a browser.
-function fakeGitHub({ isPrivate = true } = {}) {
-  const gh = { file: null, version: 0, requests: [], offline: false, conflictOnce: false };
-  gh.fetch = async (url, init) => {
-    if (gh.offline) throw new TypeError('offline');
-    const path = new URL(url).pathname;
-    gh.requests.push(`${init.method} ${path}`);
-    const reply = (status, data) => ({ status, ok: status < 300, json: async () => data });
-    if (init.headers.Authorization !== 'Bearer good') return reply(401, { message: 'Bad credentials' });
-    if (path === '/user') return reply(200, { login: 'someone' });
-    if (path === '/repos/someone/lam-gi-data') return reply(200, { private: isPrivate, default_branch: 'main' });
-    if (path === '/repos/someone/lam-gi-data/contents/settings.json') {
-      if (init.method === 'GET') return gh.file ? reply(200, { content: encodeBase64(gh.file.text), sha: gh.file.sha }) : reply(404, { message: 'Not Found' });
-      const body = JSON.parse(init.body);
-      if (gh.conflictOnce) {
-        gh.conflictOnce = false;
-        gh.put(serializeSettings({ ...A, deepMinutes: 90 }, 1));
-        return reply(409, { message: 'is at a different sha' });
-      }
-      if ((gh.file ? gh.file.sha : undefined) !== body.sha) return reply(409, { message: 'sha does not match' });
-      gh.put(decodeBase64(body.content));
-      return reply(200, { content: { sha: gh.file.sha } });
-    }
-    return reply(404, { message: 'Not Found' });
-  };
-  gh.put = (text) => {
-    gh.version += 1;
-    gh.file = { text, sha: `sha${gh.version}` };
-  };
-  return gh;
-}
+const FILE = 'settings.json';
+const saved = (gh) => parseSettings(gh.files.get(FILE).text);
 
 function device(gh, start = A) {
   const map = new Map();
@@ -79,6 +52,12 @@ function device(gh, start = A) {
   d.make = () => {
     d.sync = createSync({ read: () => d.settings, apply: (r) => Object.assign(d.settings, r), fetch: gh.fetch, storage, now: () => (d.clock += 1), debounceMs: 1 });
     return d.sync;
+  };
+  // What signing in does: the token is checked, remembered, and handed to settings sync.
+  d.join = async () => {
+    const cfg = await checkToken(gh.token, '', { fetch: gh.fetch });
+    config.save(cfg, storage);
+    return d.sync.connect(cfg);
   };
   d.make();
   d.change = (patch) => {
@@ -92,9 +71,9 @@ test('two devices: a change on one arrives on the other', async () => {
   const gh = fakeGitHub();
   const phone = device(gh);
   const laptop = device(gh);
-  await phone.sync.connect('good');
-  assert.ok(gh.file, 'the first device creates the file');
-  await laptop.sync.connect('good');
+  await phone.join();
+  assert.ok(gh.files.has(FILE), 'the first device creates the file');
+  await laptop.join();
   phone.change({ workStart: '07:00', personalWords: 'bà ngoại' });
   await phone.sync.sync();
   await laptop.sync.sync();
@@ -106,25 +85,25 @@ test('two devices: a change on one arrives on the other', async () => {
   await phone.sync.sync();
   assert.equal(phone.settings.workEnd, '16:30');
   assert.equal(phone.settings.workStart, '07:00');
-  assert.ok(!gh.file.text.includes('good'), 'the token is never written to the repository');
+  assert.ok(!gh.files.get(FILE).text.includes(gh.token), 'the token is never written to the repository');
 });
 
 test('a new device takes the settings already in the repository', async () => {
   const gh = fakeGitHub();
   const phone = device(gh, B);
-  await phone.sync.connect('good');
+  await phone.join();
   const laptop = device(gh);
   laptop.clock = 9000;
   laptop.change({ personalWords: 'typed before connecting' });
-  await laptop.sync.connect('good');
+  await laptop.join();
   assert.deepEqual(laptop.settings, B);
-  assert.deepEqual(parseSettings(gh.file.text).data, B);
+  assert.deepEqual(saved(gh).data, B);
 });
 
 test('a change made offline is kept and uploads later, also after a restart', async () => {
   const gh = fakeGitHub();
   const phone = device(gh);
-  await phone.sync.connect('good');
+  await phone.join();
   gh.offline = true;
   phone.change({ burstMinutes: 25 });
   let st = await phone.sync.sync();
@@ -136,39 +115,47 @@ test('a change made offline is kept and uploads later, also after a restart', as
   st = await phone.sync.sync();
   assert.equal(st.state, 'idle');
   assert.equal(st.pending, false);
-  assert.equal(parseSettings(gh.file.text).data.burstMinutes, 25);
+  assert.equal(saved(gh).data.burstMinutes, 25);
 });
 
 test('a file that changed during the upload is read again, and the later change wins', async () => {
   const gh = fakeGitHub();
   const phone = device(gh);
-  await phone.sync.connect('good');
+  await phone.join();
   phone.change({ workStart: '06:00' });
-  gh.conflictOnce = true;
-  const st = await phone.sync.sync();
+  const hold = gh.hold(({ method }) => method === 'PUT');
+  const syncing = phone.sync.sync();
+  await hold.arrived;
+  gh.put(FILE, serializeSettings({ ...A, deepMinutes: 90 }, 1));
+  hold.release();
+  const st = await syncing;
   assert.equal(st.state, 'idle');
-  assert.equal(parseSettings(gh.file.text).data.workStart, '06:00');
+  assert.equal(saved(gh).data.workStart, '06:00');
 });
 
-test('a public repository, a wrong token and a missing repository are refused with a reason', async () => {
-  await assert.rejects(device(fakeGitHub({ isPrivate: false })).sync.connect('good'), /public repository/);
-  await assert.rejects(device(fakeGitHub()).sync.connect('wrong'), /did not accept that token/);
-  await assert.rejects(device(fakeGitHub()).sync.connect('good', 'other-name'), /cannot see someone\/other-name/);
-  await assert.rejects(device(fakeGitHub()).sync.connect(''), /Paste the access token/);
-  const d = device(fakeGitHub({ isPrivate: false }));
-  await d.sync.connect('good').catch(() => {});
-  assert.equal(d.sync.connected, false);
+test('a token that stopped working is said so, and a new one sends what was waiting', async () => {
+  const gh = fakeGitHub();
+  const phone = device(gh);
+  await phone.join();
+  gh.token = 'github_pat_new';
+  phone.change({ deepMinutes: 75 });
+  let st = await phone.sync.sync();
+  assert.equal(st.state, 'auth');
+  assert.match(st.message, /no longer accepts/);
+  st = await phone.sync.rekey(await checkToken('github_pat_new', '', { fetch: gh.fetch }));
+  assert.equal(st.state, 'idle');
+  assert.equal(saved(gh).data.deepMinutes, 75);
 });
 
 test('a settings file that cannot be read is replaced, and a hand edit is taken', async () => {
   const gh = fakeGitHub();
   const phone = device(gh);
-  await phone.sync.connect('good');
-  gh.put('not json');
+  await phone.join();
+  gh.put(FILE, 'not json');
   phone.change({ deepMinutes: 60 });
   await phone.sync.sync();
-  assert.equal(parseSettings(gh.file.text).data.deepMinutes, 60);
-  gh.put('{ "workStart": "10:00", "junk": 1 }');
+  assert.equal(saved(gh).data.deepMinutes, 60);
+  gh.put(FILE, '{ "workStart": "10:00", "junk": 1 }');
   await phone.sync.sync();
   assert.equal(phone.settings.workStart, '10:00');
   assert.equal(phone.settings.deepMinutes, 60);

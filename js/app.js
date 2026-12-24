@@ -4,7 +4,8 @@ import {
   selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
-import { createSync, cleanSettings, DEFAULT_REPO, TOKEN_URL } from './sync.js';
+import { createSync, cleanSettings } from './sync.js';
+import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
 
@@ -15,7 +16,7 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-// Todoist task text can hold links and bold. Everything else is shown as plain text.
+// Task text can hold links and bold. Everything else is shown as plain text.
 function inline(text) {
   let out = esc(text);
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -89,7 +90,7 @@ const ui = {
   captureArea: null,
   claude: null,
   signInError: '',
-  syncError: '',
+  todoistError: '',
   rekeyError: '',
   rekeyBusy: false,
   leaving: new Set(),
@@ -119,7 +120,7 @@ const sorter = createSorter({
   store,
   view: () => {
     compute();
-    return { rows: model.rows, notes: store.notes, today: model.today, settings, zone: timeZone() };
+    return { rows: model.rows, lessons: store.lessons, today: model.today, settings, zone: timeZone() };
   },
   side: () => (currentMode() === 'all' ? autoMode(new Date(), settings) : currentMode()),
   onChange: () => {
@@ -146,7 +147,7 @@ function setMode(mode) {
 let model = null;
 function compute() {
   const today = dayString(new Date());
-  const rows = derive(store.items, store.notes, today, settings);
+  const rows = derive(store.items, today, settings);
   model = { today, rows, audit: audit(rows, today), mode: currentMode() };
   return model;
 }
@@ -208,7 +209,9 @@ const actions = {
       const snap = store.close(id);
       if (!snap) return;
       bump('done');
-      toast(row.recurring ? 'Done. It will come back on its next date.' : 'Done.', () => store.restore(snap));
+      const next = store.item(id);
+      const comesBack = next && next.due && next.due.date;
+      toast(!next ? 'Done.' : comesBack ? 'Done. It will come back on its next date.' : 'Done. Give it its next date, because the app cannot read how it repeats.', () => store.restore(snap));
     });
   },
   move(id, day, label) {
@@ -272,7 +275,7 @@ const actions = {
     leave(id, () => {
       if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
       store.close(id, `Drop "${item.content}"`);
-      toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your Todoist history.', () => store.restore(snap));
+      toast(row.recurring ? 'Skipped this time.' : 'Dropped. It stays in your history.', () => store.restore(snap));
     });
   },
   block(id, day, time, minutes) {
@@ -283,7 +286,7 @@ const actions = {
   capture(text) {
     const entry = sorter.capture(text, { marked: ui.captureArea });
     if (!entry) return;
-    const row = model.rows.get(store.resolve(entry.taskId)) || model.rows.get(entry.taskId);
+    const row = model.rows.get(entry.taskId);
     if (ui.view === 'home') render();
     else if (assistant.hasKey) toast('Saved. Claude is sorting it.');
     else if (row) toast(`Added to ${row.area}, ${relativeDay(row.day, model.today)}.`);
@@ -361,6 +364,7 @@ function detail(row) {
   return `
     <div class="detail">
       ${row.description ? `<p class="desc">${block(row.description)}</p>` : ''}
+      ${row.recurring ? `<p class="fine">Repeats ${esc(row.dueString)}.</p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span></li>`).join('')}</ul>` : ''}
       <div class="choices">
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
@@ -374,7 +378,6 @@ function detail(row) {
         <button data-act="deep" data-id="${esc(row.id)}" data-on="${row.labels.includes(LABEL.deep) ? '0' : '1'}">${row.labels.includes(LABEL.deep) ? 'Not deep work' : 'Needs a block of time'}</button>
         <button data-act="sheet-area" data-id="${esc(row.id)}">${row.area === 'work' ? 'Work' : 'Personal'}</button>
         <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop'}</button>
-        <a href="https://app.todoist.com/app/task/${esc(row.id)}" target="_blank" rel="noopener">Todoist</a>
       </div>
     </div>`;
 }
@@ -583,12 +586,12 @@ function viewLedger() {
   const found = q
     ? [...model.rows.values()].filter((r) => `${r.content} ${r.description}`.toLowerCase().includes(q)).slice(0, 30)
     : [];
-  const rc = store.meta.lastRecount;
+  const { lastSyncAt, saved } = store.meta;
 
-  const statement = store.trouble && !store.meta.lastSyncAt
-    ? '<p class="statement">Your tasks have not been loaded from Todoist yet.</p>'
+  const statement = store.trouble && !lastSyncAt
+    ? '<p class="statement">Your tasks have not been loaded yet.</p>'
     : a.ok
-    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} ${store.trouble ? 'in the copy saved on this device' : 'in Todoist'}. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
+    ? `<p class="statement"><span class="big">${a.total}</span> open ${a.total === 1 ? 'task' : 'tasks'} ${store.trouble ? 'in the copy saved on this device' : store.isDemo ? 'in the samples' : 'in your sheet'}. ${a.total === 1 ? 'It has' : `All ${a.total} have`} a place here.</p>`
     : `<p class="statement warn"><span class="big">${a.homeless.length}</span> of ${a.total} tasks have no place on a screen. They are listed below so nothing is lost.</p>
        <ul class="plain">${a.homeless.map((r) => `<li>${inline(r.content)}</li>`).join('')}</ul>`;
 
@@ -607,14 +610,11 @@ function viewLedger() {
         <tfoot><tr><th scope="row">Total</th><td>${a.total}</td></tr></tfoot>
       </table>
       <p class="fine">${a.perArea.work} work, ${a.perArea.personal} personal. Items inside a task are counted with it.</p>
-      <p class="fine">${rc ? `Last full recount ${timeAgo(rc.at)}: ${rc.total} in Todoist${rc.missing || rc.extra ? `, ${rc.missing + rc.extra} corrected` : ', matched'}.` : 'No full recount yet.'}
-        <button class="link" data-act="recount">Recount now</button></p>
+      <p class="fine">${lastSyncAt ? `Sheet checked ${esc(timeAgo(lastSyncAt))}: ${saved} open there.` : 'Sheet not checked yet.'}
+        <button class="link" data-act="recount">Check again now</button></p>
     </section>
 
-    ${store.failed.length ? `<section><h3>Changes Todoist refused</h3>
-      <ul class="plain">${store.failed.map((op) => `<li class="failed"><p>${esc(op.label || op.kind)}</p><p class="fine">${esc(op.error || '')}</p><div class="choices"><button data-act="retry" data-id="${esc(op.uuid)}">Try again</button><button data-act="discard" data-id="${esc(op.uuid)}">Discard</button></div></li>`).join('')}</ul></section>` : ''}
-
-    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in Todoist. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+    ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in the sheet. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
 
     ${carried.length ? `<section><h3>Carried over</h3>
       <p>${plural(carried.length, 'task')} passed ${carried.length === 1 ? 'its' : 'their'} date and moved forward. The longest has waited ${plural(carried[0].rolled, 'day')}.</p>
@@ -647,9 +647,10 @@ function viewLedger() {
         <label class="wide">Extra words that mean personal, separated by commas<input class="field" type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name"></label>
         <button class="primary" type="submit">Save settings</button>
       </form>
-      ${syncHtml()}
+      ${savedHtml()}
       ${claudeBoxHtml()}
       ${memoryHtml()}
+      ${todoistHtml()}
       <div class="choices quiet">
         <button data-act="welcome-preview">Show the welcome-back screen</button>
         <button data-act="signout">${store.isDemo ? 'Leave sample tasks' : 'Disconnect this device'}</button>
@@ -657,7 +658,7 @@ function viewLedger() {
     </section>`;
 }
 
-// Shown at the top of the Ledger when the link to Todoist is broken: what happened, what is safe,
+// Shown at the top of the Ledger when the link to the sheet is broken: what happened, what is safe,
 // and the one thing to do about it.
 function troubleHtml() {
   const t = store.trouble;
@@ -666,56 +667,88 @@ function troubleHtml() {
   const kept = n ? `${plural(n, 'change')} made here ${n === 1 ? 'is' : 'are'} saved on this device and will be sent.` : 'Nothing on this device is removed.';
   const since = store.meta.lastSyncAt ? `so this screen shows the copy saved ${esc(timeAgo(store.meta.lastSyncAt))}` : 'so nothing has been loaded on this device yet';
   const off = ui.rekeyBusy ? ' disabled' : '';
+  const detail = t.message ? `<p class="fine" id="trouble-detail">${esc(t.message.replace(/\.$/, ''))}.</p>` : '';
   if (t.state === 'auth') {
     return `
     <section class="trouble">
-      <h3>Todoist key stopped working</h3>
-      <p>Todoist no longer accepts the key on this device, ${since}. Paste a new key to carry on. ${kept}</p>
+      <h3>GitHub token stopped working</h3>
+      <p>The token on this device no longer opens your sheet, ${since}. Paste a new one to carry on. ${kept}</p>
+      ${detail}
       <form id="rekey-form" class="settings">
-        <label class="wide">New Todoist API token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="Paste the token here" required${ui.rekeyError ? ' aria-invalid="true" aria-describedby="rekey-error"' : ''}${off}></label>
-        <button class="primary" type="submit"${off}>${ui.rekeyBusy ? 'Checking…' : 'Use this key'}</button>
+        <label class="wide">New GitHub access token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required${ui.rekeyError ? ' aria-invalid="true" aria-describedby="rekey-error"' : ''}${off}></label>
+        <button class="primary" type="submit"${off}>${ui.rekeyBusy ? 'Checking…' : 'Use this token'}</button>
       </form>
       ${ui.rekeyError ? `<p class="fine warn-text" id="rekey-error">${esc(ui.rekeyError)}</p>` : ''}
-      <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token.</p>
+      ${tokenHelp()}
+    </section>`;
+  }
+  if (store.todoist && store.todoist.problem && !store.meta.lastSyncAt) {
+    return `
+    <section class="trouble">
+      <h3>Your tasks are not copied yet</h3>
+      <p>They are safe in Todoist, but this device could not read them there. ${n ? kept : ''}</p>
+      ${detail}
+      <div class="choices"><button data-act="recount">Try again</button><button data-act="todoist-off">Go on without them</button></div>
+      ${todoistForm('Todoist API token, if the old one stopped working')}
     </section>`;
   }
   return `
     <section class="trouble">
       <h3>Sync problem</h3>
-      <p>The last sync with Todoist did not finish, ${since}. ${kept}</p>
-      ${t.message ? `<p class="fine" id="trouble-detail">${esc(t.message)}</p>` : ''}
+      <p>The last sync did not finish, ${since}. ${kept}</p>
+      ${detail}
       <div class="choices"><button data-act="sync-retry">Try again</button></div>
     </section>`;
 }
 
-function syncHtml() {
+const tokenHelp = () => `<p class="fine"><a class="link" href="${esc(TOKEN_URL)}" target="_blank" rel="noopener">Create a token on GitHub</a>. Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>.</p>`;
+
+// Where everything is kept, and whether the settings are in step.
+function savedHtml() {
+  if (store.isDemo) return '';
   const st = sync.status;
-  if (!sync.connected) {
-    return `
-      <div class="syncbox">
-        <h4>Settings on every device</h4>
-        <p class="fine">Settings are saved on this device only. Connect a private GitHub repository that you own and they follow you to every device. Tasks stay in Todoist.</p>
-        <form id="sync-form" class="settings">
-          <label class="wide">GitHub access token<input class="field" type="password" name="token" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></label>
-          <label class="wide">Private data repository<input class="field" type="text" name="repo" value="${esc(DEFAULT_REPO)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-          <button class="primary" type="submit">Connect</button>
-        </form>
-        ${ui.syncError ? `<p class="fine warn-text" id="sync-error">${esc(ui.syncError)}</p>` : ''}
-        <p class="fine"><a class="link" href="${esc(TOKEN_URL)}" target="_blank" rel="noopener">Create the access token on GitHub</a>. Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>. If the repository already holds settings, this device takes them.</p>
-      </div>`;
-  }
   const line =
-    st.state === 'syncing' ? `Syncing with ${st.repo}…`
+    st.state === 'syncing' ? 'Settings are syncing…'
     : st.message ? st.message
-    : `Synced through ${st.repo}${st.last ? `, checked ${timeAgo(new Date(st.last).toISOString())}` : ''}.`;
+    : `Settings are saved there too${st.last ? `, checked ${timeAgo(new Date(st.last).toISOString())}` : ''}.`;
   return `
     <div class="syncbox">
-      <h4>Settings on every device</h4>
+      <h4>Where it is all saved</h4>
+      <p class="fine">In your private GitHub repository ${esc(store.repo)}, as a table with one row for each task. Every change is kept there, so an older version can always be brought back.</p>
       <p class="fine${st.state === 'error' || st.state === 'auth' ? ' warn-text' : ''}" id="sync-line">${esc(line)}${st.pending && st.state !== 'syncing' ? ' One change is waiting to upload.' : ''}</p>
       <div class="choices quiet">
+        <a href="${esc(store.sheetUrl)}" target="_blank" rel="noopener">Open the sheet</a>
         <button data-act="sync-now">Sync now</button>
-        <button data-act="sync-off">Stop syncing on this device</button>
       </div>
+    </div>`;
+}
+
+const todoistForm = (label) => `
+      <form id="todoist-form" class="settings">
+        <label class="wide">${label}<input class="field" type="password" name="key" autocomplete="off" spellcheck="false" placeholder="Paste the token here" required></label>
+        <button type="submit">Copy my tasks</button>
+      </form>
+      ${ui.todoistError ? `<p class="fine warn-text" id="todoist-error">${esc(ui.todoistError)}</p>` : ''}
+      <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token.</p>`;
+
+// The way out of Todoist: tasks are copied from there, and nothing is ever written to it.
+function todoistHtml() {
+  if (store.isDemo) return '';
+  const td = store.todoist;
+  if (!td) {
+    return `
+    <details class="syncbox" id="todoist-box"${ui.todoistError ? ' open' : ''}>
+      <summary>Copy tasks from Todoist</summary>
+      <p class="fine">Open tasks that are not here yet are copied over. Nothing in Todoist changes.</p>
+      ${todoistForm('Todoist API token')}
+    </details>`;
+  }
+  return `
+    <div class="syncbox" id="todoist-box">
+      <h4>Todoist</h4>
+      <p class="fine">Your tasks live here now. A new task that still lands in Todoist is copied over within a few minutes. Nothing is ever written to Todoist.</p>
+      ${td.problem ? `<p class="fine warn-text">The last look did not work: ${esc(td.problem)}.</p>` : ''}
+      <div class="choices quiet"><button data-act="todoist-off">Stop checking Todoist</button></div>
     </div>`;
 }
 
@@ -734,8 +767,7 @@ function timeZone() {
   }
 }
 
-// A task by the id it had when Claude was shown the list, also after Todoist gave it its real id.
-const taskNow = (id) => store.item(id) || store.item(store.resolve(id));
+const taskNow = (id) => store.item(id);
 
 function openClaude(text = '', { setup = false, from = null } = {}) {
   if (!store.signedIn || ui.burst || ui.sweep || ui.welcome || ui.claude) return;
@@ -813,10 +845,10 @@ function applyClaude() {
   c.steps.forEach((s, i) => {
     if (!s.ok || c.off.has(i)) return;
     if (s.kind === 'add') {
-      const tempId = store.add(s.add);
+      const id = store.add(s.add);
       undo.push(() => {
         // Nothing is ever deleted: an added task that is undone is dropped, and stays in the history.
-        const added = taskNow(tempId);
+        const added = taskNow(id);
         if (!added) return;
         store.update(added.id, { labels: [...new Set([...(added.labels || []), LABEL.dropped])] }, `Undo adding "${added.content}"`);
         store.close(added.id, `Undo adding "${added.content}"`);
@@ -1094,7 +1126,7 @@ function homeAfter() {
 const talkInner = () => `${MIC}<span>${ui.talking ? 'Listening… tap when done' : 'Talk'}</span>`;
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
-  const pill = store.trouble || store.failed.length || model.audit.homeless.length ? statusPill() : '';
+  const pill = store.trouble || model.audit.homeless.length ? statusPill() : '';
   return `${pill}<button class="home-list" data-act="view" data-view="now">My list</button>`;
 };
 
@@ -1330,7 +1362,7 @@ function memoryHtml() {
   return `
     <div class="syncbox" id="memory-box">
       <h4>What Claude has learned about you</h4>
-      <p class="fine">Your answers and corrections, read each time a thought is sorted. They are kept as comments on one task in your Todoist, called “Làm Gì memory”, so they are on all your devices.</p>
+      <p class="fine">Your answers and corrections, read each time a thought is sorted. They are saved with your tasks, so they are on all your devices.</p>
       ${lessons.length ? `<ul class="plain lessons">${shown.map((l) => `<li><span>${esc(l.text)}</span><button class="link" data-act="forget" data-id="${esc(l.id)}" aria-label="Forget: ${esc(l.text)}">Forget</button></li>`).join('')}</ul>` : '<p class="fine">Nothing yet.</p>'}
       ${lessons.length > shown.length ? `<div class="choices quiet"><button data-act="all-lessons">Show all ${lessons.length}</button></div>` : ''}
       <form id="teach-form" class="ask-own">
@@ -1389,7 +1421,7 @@ function sheetHtml() {
     body = `
       <h2>Blocked</h2>
       <p class="sheet-title">${inline(row.content)}</p>
-      <p>${esc(relativeDay(s.day, model.today))} at ${esc(s.time)} for ${formatMinutes(s.minutes)}. Saved to Todoist.</p>
+      <p>${esc(relativeDay(s.day, model.today))} at ${esc(s.time)} for ${formatMinutes(s.minutes)}. Saved.</p>
       <div class="stack">
         <a class="button" href="${esc(calendarLink(row, s))}" target="_blank" rel="noopener">Add it to Google Calendar</a>
         <button data-act="close-sheet">Close</button>
@@ -1605,7 +1637,6 @@ function statusPill() {
   const a = model.audit;
   const p = pillFor({
     state: store.trouble ? store.trouble.state : 'ok',
-    failed: store.failed.length,
     outbox: store.outboxCount,
     homeless: a.homeless.length,
     total: a.total,
@@ -1646,17 +1677,24 @@ function frame(content) {
 }
 
 function signedOut() {
+  const old = store.leftover;
   return `
     <div class="gate">
       <h1 class="gate-name">Làm Gì</h1>
-      <p class="gate-lede">One screen that says what to do now, and proof that nothing on your list is lost.</p>
+      <p class="gate-lede">${old
+    ? `Your tasks are moving out of Todoist into your own private sheet. Connect this device once and every open task is copied over.${old.waiting ? ` ${plural(old.waiting, 'change')} still waiting on this device ${old.waiting === 1 ? 'comes' : 'come'} along.` : ''}`
+    : 'Get it out of your head. It knows where things go.'}</p>
       <form id="signin-form" class="stack">
-        <label>Your Todoist API token
-          <input class="field" id="token" type="password" autocomplete="off" placeholder="Paste the token here" required>
+        <label>GitHub access token
+          <input class="field" id="token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required>
         </label>
-        <p class="fine">In Todoist open Settings, then Integrations, then Developer, and copy the API token. It is stored on this device only and sent to Todoist and nowhere else.</p>
-        ${ui.signInError ? `<p class="fine warn-text">${esc(ui.signInError)}</p>` : ''}
-        <button class="primary" type="submit">Connect to Todoist</button>
+        ${ui.signInError ? `<p class="fine warn-text" id="signin-error" role="alert">${esc(ui.signInError)}</p>` : ''}
+        <button class="primary" type="submit">Connect</button>
+        ${tokenHelp()}
+        <p class="fine">The token stays on this device and is sent to GitHub and nowhere else.${old ? ' Nothing in Todoist is changed.' : ''}</p>
+        <details><summary>My repository has another name</summary>
+          <label>Private data repository<input class="field" type="text" name="repo" value="${esc(DEFAULT_REPO)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        </details>
         <button type="button" data-act="demo">Look around with sample tasks</button>
       </form>
     </div>`;
@@ -1674,7 +1712,7 @@ function render({ background = false } = {}) {
   const app = $('#app');
   // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #sync-form, #rekey-form'))) return;
+  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form'))) return;
   // While Tell Claude is open the list behind it can wait. It is drawn again when the sheet closes.
   if (background && ui.claude) return;
   // The same for words being typed into a question or a correction.
@@ -1708,7 +1746,7 @@ function render({ background = false } = {}) {
       setDump(ui.dump);
     }
   }
-  // A check with Todoist that changed nothing on screen leaves the page alone, so it cannot
+  // A sync that changed nothing on screen leaves the page alone, so it cannot
   // swallow a tap, move the scroll or close something that was open.
   if (background && drawn && drawn.html === html && drawn.over === over) return;
   drawn = { html, over };
@@ -1821,7 +1859,7 @@ document.addEventListener('click', (e) => {
       actions.makeTask(id);
       break;
     case 'forget':
-      store.unnote(id);
+      store.forget(id);
       toast('Forgotten.');
       break;
     case 'all-lessons':
@@ -1950,7 +1988,7 @@ document.addEventListener('click', (e) => {
       renderToast();
       break;
     case 'recount':
-      store.refresh({ full: true }).then(() => toast(store.trouble ? 'The recount could not finish.' : 'Recount finished.'));
+      store.refresh({ full: true }).then(() => toast(store.trouble ? 'The sheet could not be checked.' : 'Checked. This is what the sheet holds.'));
       break;
     case 'sync-retry':
       store.refresh().then(() => {
@@ -1958,15 +1996,13 @@ document.addEventListener('click', (e) => {
         if (welcomeHeld) checkWelcome();
       });
       break;
-    case 'retry':
-      store.retryFailed(id);
-      break;
-    case 'discard':
-      store.discardFailed(id);
+    case 'todoist-off':
+      if (window.confirm(store.meta.lastSyncAt ? 'Stop checking Todoist? Tasks added there from now on will not show up here. The Todoist key is taken off this device.' : 'Go on without the tasks in Todoist? They stay there, and you can copy them later from Settings.')) store.stopCopying();
       break;
     case 'signout':
-      if (window.confirm(store.isDemo ? 'Leave the sample tasks?' : 'Disconnect this device? Your tasks stay in Todoist. Changes not yet sent from this device would be lost.')) {
+      if (window.confirm(store.isDemo ? 'Leave the sample tasks?' : 'Disconnect this device? Your tasks stay in your sheet on GitHub. Changes not yet sent from this device would be lost.')) {
         store.signOut();
+        sync.disconnect();
         sorter.clear();
         setDump('');
         ui.addDraft = '';
@@ -1978,19 +2014,13 @@ document.addEventListener('click', (e) => {
       }
       break;
     case 'demo':
-      store.signIn('demo').then(() => render());
+      store.startDemo().then(() => render());
       break;
     case 'sync-now':
       sync.sync().then((st) => {
         if (st.state === 'idle') toast('Settings are in sync.');
         render();
       });
-      break;
-    case 'sync-off':
-      if (window.confirm('Stop syncing settings on this device? The settings stay here and in the repository.')) {
-        sync.disconnect();
-        render();
-      }
       break;
     case 'claude-open': {
       // Words already typed in the Add box go straight to Claude.
@@ -2062,11 +2092,26 @@ document.addEventListener('submit', (e) => {
     actions.capture(text);
     $('#capture').focus();
   } else if (form.id === 'signin-form') {
-    const token = $('#token').value.trim();
-    if (!token) return;
-    form.querySelector('button[type="submit"]').textContent = 'Connecting';
-    store.signIn(token).then((res) => {
-      ui.signInError = res.ok ? '' : `${res.message}. Check the token and try again.`;
+    const data = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    drawn = null;
+    store.signIn(data.get('token'), String(data.get('repo') || '')).then((res) => {
+      ui.signInError = res.ok ? '' : res.message;
+      if (res.ok) sync.connect(res.cfg);
+      render();
+      if (!res.ok && $('#token')) $('#token').focus();
+    });
+  } else if (form.id === 'todoist-form') {
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Copying…';
+    drawn = null;
+    ui.todoistError = '';
+    store.copyWith(new FormData(form).get('key')).then((res) => {
+      ui.todoistError = res.ok ? '' : `${res.message}. Nothing was copied.`;
+      if (res.ok) toast('Copied. Your open tasks are all here.');
       render();
     });
   } else if (form.id === 'rekey-form') {
@@ -2077,18 +2122,13 @@ document.addEventListener('submit', (e) => {
     ui.rekeyError = '';
     render();
     const shown = (res) => {
-      // Disconnected while the check was running: this device has no key now, so say nothing about one.
-      if (res.state === 'signedout') return null;
-      if (res.ok) toast('New key accepted.');
-      else if (res.swapped && res.state === 'auth') ui.rekeyError = 'Todoist took the new key, then turned it away on the next request. Nothing here is lost. Paste the key again, or try later.';
-      else if (res.swapped) toast('New key accepted. The sync has not finished yet.');
-      else if (res.state === 'unsure') {
-        if (window.confirm(`${res.message}. Use this key anyway? Changes waiting here would be sent to that account.`)) return store.replaceToken(value, { sure: true }).then(shown);
-        ui.rekeyError = 'The key was not changed.';
-      } else if (res.state === 'auth') ui.rekeyError = `${res.message}. Check the token and try again.`;
-      else if (res.state === 'offline') ui.rekeyError = `${res.message || 'No connection to Todoist'}, so the key was not changed. Try again in a moment.`;
-      else ui.rekeyError = `${String(res.message || 'That did not work').replace(/\.$/, '')}. The key was not changed.`;
-      return null;
+      // Disconnected while the check was running: this device has no token now, so say nothing about one.
+      if (res.state === 'signedout') return;
+      if (res.swapped) sync.rekey(res.cfg);
+      if (res.ok) toast('New token accepted.');
+      else if (res.swapped && res.state === 'auth') ui.rekeyError = `${res.message}. Nothing here is lost.`;
+      else if (res.swapped) toast('New token accepted. The sync has not finished yet.');
+      else ui.rekeyError = `${res.message.replace(/\.$/, '')}. The token was not changed.`;
     };
     store.replaceToken(value)
       .then(shown)
@@ -2125,19 +2165,6 @@ document.addEventListener('submit', (e) => {
     sync.changed();
     toast(sync.connected ? 'Settings saved. They sync to your other devices.' : 'Settings saved.');
     render();
-  } else if (form.id === 'sync-form') {
-    const data = new FormData(form);
-    const button = form.querySelector('button[type="submit"]');
-    button.disabled = true;
-    button.textContent = 'Connecting…';
-    drawn = null;
-    ui.syncError = '';
-    sync.connect(data.get('token'), String(data.get('repo') || ''))
-      .then(() => toast('Connected. Settings now sync between devices.'))
-      .catch((err) => {
-        ui.syncError = err.message;
-      })
-      .finally(() => render());
   } else if (form.id === 'claude-form') {
     askClaude($('#claude-text').value);
   } else if (form.id === 'claude-key-form') {
@@ -2265,11 +2292,11 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- start ----------
 
-// Set while a welcome is owed but the sync with Todoist has not worked yet.
+// Set while a welcome is owed but no sync has worked yet.
 let welcomeHeld = false;
 function checkWelcome() {
   if (!store.signedIn || ui.welcome || !model) return;
-  // "Nothing was lost" is only said after a sync with Todoist that worked. Until then the time
+  // "Nothing was lost" is only said after a sync that worked. Until then the time
   // of the last visit is left alone, so the welcome comes after the next sync that does work.
   welcomeHeld = Boolean(store.trouble);
   if (welcomeHeld) return;
@@ -2311,10 +2338,10 @@ async function start() {
   }
 }
 
-// Keeping in step with Todoist needs nothing from the person:
+// Keeping in step with the sheet needs nothing from the person:
 //   a change is sent the moment it is made, and again by itself if that fails (see retryDelays);
 //   a change still waiting when the app is put away is sent at once, in a way that outlives the page;
-//   Todoist is checked whenever the app comes back, when the connection returns, and once a minute
+//   the sheet is checked whenever the app comes back, when the connection returns, and once a minute
 //   while the app is on screen.
 let lastLook = 0;
 let leftAt = 0; // when the app was last put away
@@ -2364,6 +2391,13 @@ window.addEventListener('pageshow', (e) => {
   if (e.persisted) lookAgain();
 });
 window.addEventListener('focus', lookAgain);
+// Another window of the app connected or disconnected this device, or gave it a new token: do the same here.
+window.addEventListener('storage', (e) => {
+  if (e.key !== config.key) return;
+  const next = config.load();
+  if (Boolean(next) !== sync.connected) window.location.reload();
+  else if (next) sync.rekey(next);
+});
 window.addEventListener('online', () => {
   look();
   sorter.resume();

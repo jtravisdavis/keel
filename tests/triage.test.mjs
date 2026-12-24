@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSorter, readSorted, sortRequest, placeText, SORT_SCHEMA, SORT_INSTRUCTIONS } from '../js/triage.js';
-import { derive, dayString, addDays, lessonsFrom, priorityFor, audit, selectNow, selectAhead, selectThoughts, LABEL } from '../js/core.js';
+import { derive, dayString, addDays, priorityFor, audit, selectNow, selectAhead, selectThoughts, LABEL } from '../js/core.js';
 import { AssistantError } from '../js/assistant.js';
 
 const TODAY = dayString(new Date());
@@ -21,11 +21,11 @@ function fakeStorage() {
 function fakeStore(seed = []) {
   let n = 0;
   const items = new Map();
-  const notes = new Map();
+  const lessons = [];
   const ops = [];
   const put = (o) => {
-    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day } : null,
-      deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null, priority: o.priority || 1, parent_id: o.parentId || null, child_order: o.order || 0, checked: false, is_deleted: false, added_at: new Date().toISOString() };
+    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.repeat || '', is_recurring: Boolean(o.repeat) } : null, why: o.why || '',
+      deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null, priority: o.priority || 1, parent_id: o.parentId || null, child_order: o.order || 0, checked: false, added_at: new Date().toISOString() };
     items.set(t.id, t);
     return t.id;
   };
@@ -33,19 +33,16 @@ function fakeStore(seed = []) {
   const store = {
     ops,
     signedIn: true,
-    get items() { return [...items.values()].filter((t) => !t.checked && !t.labels.includes(LABEL.memory)); },
-    get notes() { return [...notes.values()]; },
+    get items() { return [...items.values()].filter((t) => !t.checked); },
+    get lessons() { return [...lessons]; },
     item: (id) => (items.has(id) && !items.get(id).checked ? items.get(id) : null),
     any: (id) => items.get(id),
-    resolve: (id) => id,
     snapshot: (id) => JSON.parse(JSON.stringify(items.get(id))),
     add(o) { ops.push(['add', o.content]); return put(o); },
     update(id, args) { ops.push(['update', id, args]); Object.assign(items.get(id), args); },
     close(id) { ops.push(['close', id]); items.get(id).checked = true; },
     restore(snap) { ops.push(['restore', snap.id]); items.set(snap.id, { ...snap, checked: false }); },
-    note(id, content) { const note = { id: `n${notes.size + 1}`, item_id: id, content, posted_at: new Date(Date.now() + notes.size).toISOString() }; notes.set(note.id, note); return note.id; },
-    unnote(id) { notes.delete(id); },
-    learn(text) { return store.note('memory', `Learned: ${text}`); },
+    learn(text) { lessons.push({ id: `l${lessons.length + 1}`, text }); },
   };
   return store;
 }
@@ -65,7 +62,7 @@ function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage()
       return typeof a === 'function' ? a(req) : a || reply(item());
     },
   };
-  const view = () => ({ rows: derive(store.items, store.notes, TODAY), notes: store.notes, today: TODAY, settings: null, zone: '' });
+  const view = () => ({ rows: derive(store.items, TODAY), lessons: store.lessons, today: TODAY, settings: null, zone: '' });
   const sorter = createSorter({ assistant, store, view, side: () => 'personal', storage, retryDelays: [20], locks });
   const done = async () => {
     for (let i = 0; i < 40 && (sorter.working || (sorter.waiting.length && !sorter.trouble)); i += 1) await tick();
@@ -75,7 +72,7 @@ function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage()
 // The ref Claude was given for a task.
 const refOf = (req, title) => req.system.map((b) => b.text).join('\n').split('\n').find((l) => l.split(' | ')[1] === title).split(' | ')[0];
 
-test('the four quadrants are the four Todoist priorities', () => {
+test('the four quadrants are four places', () => {
   assert.equal(priorityFor('high', 'high'), 4);
   assert.equal(priorityFor('low', 'high'), 3);
   assert.equal(priorityFor('high', 'low'), 2);
@@ -95,7 +92,7 @@ test('a thought is saved in the same instant, before Claude is asked anything', 
   assert.equal(t.priority, 4);
   assert.equal(t.due.date, TODAY);
   assert.match(t.description, /As you put it: call dan re tickets/, 'the words themselves are kept');
-  assert.ok(store.notes.some((n) => n.content === 'Why now: He books tonight.'));
+  assert.ok(store.items.some((x) => x.why === 'He books tonight.'));
   assert.ok(!asked[0].system.some((b) => b.text.includes('call dan re tickets')), 'the thought is not listed as if it were already a task');
 });
 
@@ -123,7 +120,7 @@ test('a thought for later is kept apart from tasks and comes back on its day', a
   assert.equal(row.priority, 1, 'it cannot take a place among the top tasks');
   assert.equal(selectAhead(rows(), 'all', TODAY).length, 0);
   assert.equal(selectThoughts(rows(), 'all', TODAY).resting.length, 1);
-  const later = derive([{ id: 'x', content: 'Old thought', labels: ['thought'], due: { date: day(-2) }, priority: 1 }], [], TODAY);
+  const later = derive([{ id: 'x', content: 'Old thought', labels: ['thought'], due: { date: day(-2) }, priority: 1 }], TODAY);
   assert.equal(selectThoughts(later, 'all', TODAY).due.length, 1);
   assert.equal(selectNow(later, 'all').top.length, 0);
   assert.equal(audit(later, TODAY).homeless.length, 0);
@@ -450,7 +447,7 @@ test('an answer from Claude that makes no sense falls back to safe values', () =
   assert.deepEqual(readSorted(null, { refs, today: TODAY }).items, []);
 });
 
-test('a long brain dump keeps every word, with a title Todoist accepts', async () => {
+test('a long brain dump keeps every word, with a title that fits', async () => {
   const words = `start ${'and then another thing '.repeat(60)}end`;
   const { sorter, store } = setup([], [], { hasKey: false });
   sorter.capture(words);
@@ -462,15 +459,9 @@ test('Claude is told how the list stands, how full the days are, and only the le
   const rows = derive([
     { id: 'a', content: 'Budget', labels: ['work'], due: { date: TODAY }, priority: 3 },
     { id: 'b', content: 'Someday', labels: ['personal', 'thought'], due: { date: day(9) }, priority: 1 },
-  ], [], TODAY);
-  const notes = [
-    { id: '1', item_id: 'm', content: 'Learned: Old one', posted_at: '2026-01-01' },
-    { id: '2', item_id: 'm', content: 'learned:  old ONE ', posted_at: '2026-01-02' },
-    { id: '3', item_id: 'm', content: 'Learned: Forgotten', posted_at: '2026-01-03', is_deleted: true },
-    { id: '4', item_id: 'a', content: 'Why now: not a lesson', posted_at: '2026-01-04' },
-  ];
-  assert.deepEqual(lessonsFrom(notes).map((l) => l.text), ['Old one']);
-  const { system, text, refs } = sortRequest({ said: 'hi there', via: 'voice', side: 'work' }, { rows, notes, today: TODAY });
+  ], TODAY);
+  const lessons = [{ id: '1', text: 'Old one' }];
+  const { system, text, refs } = sortRequest({ said: 'hi there', via: 'voice', side: 'work' }, { rows, lessons, today: TODAY });
   assert.equal(system[0].text, SORT_INSTRUCTIONS);
   assert.match(system[1].text, /Budget \| work \| day \S+ \| high impact/);
   assert.match(system[1].text, /Someday \| personal \| day \S+ \| a thought kept for later/);
@@ -496,4 +487,23 @@ test('the shape asked for is one the API accepts: every object closed, every fie
   };
   walk(SORT_SCHEMA);
   assert.ok(unions <= 16, `${unions} fields that may be null`);
+});
+
+test('something that repeats is filed with its rule, and a rule the app cannot keep is written down', async () => {
+  const { sorter, store, done } = setup([
+    reply([
+      item({ title: 'Pay rent', side: 'personal', repeat: 'every 22nd', day: day(3) }),
+      item({ title: 'Look at the sky', side: 'personal', repeat: 'every full moon', note: 'Bring a coat' }),
+      item({ title: 'Wonder about it', type: 'thought', repeat: 'every day' }),
+    ]),
+  ]);
+  sorter.capture('rent every 22nd, the sky each full moon');
+  sorter.run();
+  await done();
+  const [rent, sky, thought] = store.items;
+  assert.deepEqual([rent.due.string, rent.due.is_recurring, rent.due.date], ['every 22nd', true, day(3)]);
+  assert.equal(sky.due.is_recurring, false);
+  assert.match(sky.description, /Bring a coat\n\nRepeats: every full moon/);
+  assert.equal(thought.due.is_recurring, false);
+  assert.ok(SORT_SCHEMA.properties.items.items.required.includes('repeat'));
 });

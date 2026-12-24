@@ -1,31 +1,32 @@
 // Sorting what the person puts down. A thought is typed or said, saved at once, and sorted a moment later.
 //
-// The words go into Todoist the instant they are captured, before anything else happens, so a thought
+// The words go on the list the instant they are captured, before anything else happens, so a thought
 // is safe with no connection, no Claude key, or the app closed halfway. Then Claude reads it against the
 // whole open list and against what it has learned about the person, and says what it is: work or personal,
 // something to do or a thought to keep, one step, several steps or a block of deep work, how urgent, how
 // much it matters, and which day. The app checks the answer, files it, and shows a receipt with Undo.
 // Only when two readings would send it to clearly different places does it ask, with buttons.
 //
-// Every answer and every correction becomes a lesson, kept as a comment in the person's own Todoist
+// Every answer and every correction becomes a lesson, kept with the person's tasks
 // (see learn() in data.js) and read before the next thought is sorted.
 
 import {
-  LABEL, PLACE, addDays, diffDays, dayString, parseDay, dueFor, lessonsFrom, parseCapture, priorityFor,
+  LABEL, PLACE, addDays, diffDays, dayString, parseDay, dueFor, parseCapture, priorityFor,
   relativeDay, weekdayName,
 } from './core.js';
 import { describeTasks } from './assistant.js';
+import { cleanRepeat } from './repeat.js';
 
 const KEY = 'keel.sort.v1';
 const KEEP_DAYS = 14;
 const KEEP_MOST = 40;
 const TOP_MOST = 3; // how many tasks on one side may be "Do first" at once
-const TITLE_MOST = 300; // Todoist refuses a title over 500 characters
+const TITLE_MOST = 300; // anything longer goes in the notes
 const LESSONS_MOST = 150;
 
 // ---------- what Claude is told ----------
 
-export const SORT_INSTRUCTIONS = `You sort what one person puts down in Làm Gì, their personal task app built on Todoist. They type or dictate whatever is on their mind, often half a sentence, to get it out of their head. You work out what they mean and where it belongs, so that they do not have to. The app files it straight away and shows them one short line about it. They should almost never need to correct you.
+export const SORT_INSTRUCTIONS = `You sort what one person puts down in Làm Gì, their personal task app. They type or dictate whatever is on their mind, often half a sentence, to get it out of their head. You work out what they mean and where it belongs, so that they do not have to. The app files it straight away and shows them one short line about it. They should almost never need to correct you.
 
 What you know about them
 - Their open tasks. Read these as a record of how this person thinks: their projects, their shorthand, the people in their life, which of those belong to work and which to home, how they word things, and what they have already said matters.
@@ -60,6 +61,7 @@ A bundle may contain a step that is deep; mark that step.
 - Neither: a lighter day one to six weeks away. Never today.
 - A thought: a day to look at it again, one to eight weeks away, sooner when it could matter.
 If they named a day or a time, use it. A day it must be finished by goes in "deadline", and "day" is then the day to start.
+If they said it comes back (every month, on Fridays, each birthday), give the rule in "repeat" and the first day in "day". Do not make something repeat that they did not say repeats.
 
 7. Is it already there? Only when finishing the listed task would finish this too, and their words add nothing new, put that task's ref in "already". Otherwise null. A date or an event on the list (a birthday, a trip, a meeting) is not the errand that comes before it: buying the gift is a task of its own, on a day early enough to be in time.
 
@@ -103,6 +105,7 @@ export const SORT_SCHEMA = shape({
       impact: oneOf(['high', 'low'], 'Does it move something that truly matters to them?'),
       day: text('The day it comes up, or the day to look at a thought again, as YYYY-MM-DD.'),
       time: maybe('string', 'A time they named, as HH:MM on the 24 hour clock, or null.'),
+      repeat: maybe('string', 'How it repeats, such as "every day", "every weekday", "every monday", "every 2 weeks", "every 15th", "every month on the last friday" or "every may 1". Null when it does not.'),
       deadline: maybe('string', 'The day it must be finished by, as YYYY-MM-DD, or null.'),
       minutes: maybe('integer', 'How long it takes in minutes. Always give one for deep work. Null when you cannot tell.'),
       waiting: { type: 'boolean', description: 'True when they have done their part and are waiting on someone.' },
@@ -149,17 +152,17 @@ function howFull(rows, today) {
 }
 
 /** What Claude reads before it sorts one thought, and the refs it may use in its answer. */
-export function sortRequest(entry, { rows, notes = [], today, now = new Date(), settings = null, zone = '' }) {
+export function sortRequest(entry, { rows, lessons = [], today, now = new Date(), settings = null, zone = '' }) {
   // The thought itself is already saved as a task. It is left out, or it would look like a duplicate of itself.
   const others = new Map([...rows].filter(([id]) => id !== entry.taskId));
   const listing = describeTasks(others, { today, now, settings, zone, ranks: true });
-  const lessons = lessonsFrom(notes).slice(-LESSONS_MOST);
+  const recent = lessons.slice(-LESSONS_MOST);
   const system = [
     { type: 'text', text: SORT_INSTRUCTIONS, cache_control: { type: 'ephemeral' } },
     { type: 'text', text: `${listing.text}\n\nHow full the days are. ${howFull(others, today)}` },
     {
       type: 'text',
-      text: `Lessons, oldest first:\n${lessons.length ? lessons.map((l) => `- ${l.text}`).join('\n') : '(none yet)'}\n\n${listing.now}`,
+      text: `Lessons, oldest first:\n${recent.length ? recent.map((l) => `- ${l.text}`).join('\n') : '(none yet)'}\n\n${listing.now}`,
     },
   ];
   const lines = [`They ${entry.via === 'voice' ? 'said this out loud, so some words may be misheard' : 'typed'}:`, entry.said];
@@ -182,6 +185,8 @@ export function readSorted(data, { refs, today }) {
     if (!title) return null;
     const type = ['task', 'thought', 'change'].includes(it.type) ? it.type : 'task';
     const thought = type === 'thought';
+    const said = thought || type === 'change' ? '' : oneLine(it.repeat);
+    const repeat = cleanRepeat(said) || '';
     let day = validDay(it.day) ? it.day : addDays(today, thought ? 21 : 1);
     if (day < today) day = today;
     const deadline = validDay(it.deadline) && it.deadline >= today ? it.deadline : null;
@@ -207,10 +212,12 @@ export function readSorted(data, { refs, today }) {
       priority: thought ? 1 : priorityFor(urgency, impact),
       day,
       time: !thought && TIME.test(it.time || '') ? it.time : null,
+      repeat,
       deadline: thought ? null : deadline,
       minutes: !thought && validMinutes(it.minutes) ? it.minutes : 0,
       waiting: !thought && it.waiting === true,
-      note: String(it.note || '').trim(),
+      // A rule the app cannot keep is written down instead, so it is not lost.
+      note: [String(it.note || '').trim(), said && !repeat ? `Repeats: ${said}` : ''].filter(Boolean).join('\n\n'),
       why: clip(oneLine(it.why), 160),
       outranks: refs.get(oneLine(it.outranks)) || null,
       already: refs.get(oneLine(it.already)) || null,
@@ -257,7 +264,7 @@ const look = (row) => (row ? { area: row.area, thought: row.thought, priority: r
  * @param {object} o
  * @param {object} o.assistant from createAssistant()
  * @param {object} o.store from createStore()
- * @param {() => object} o.view the list as it is now: { rows, notes, today, settings, zone }
+ * @param {() => object} o.view the list as it is now: { rows, lessons, today, settings, zone }
  * @param {() => string} o.side the side to use until Claude has read it
  * @param {LockManager} [o.locks] the browser's locks, to tell which other windows of the app are still open
  */
@@ -280,7 +287,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   let retry = null;
   let tries = 0;
 
-  const taskNow = (id) => (id ? store.item(id) || store.item(store.resolve(id)) : null);
+  const taskNow = (id) => (id ? store.item(id) : null);
 
   // A change to the list that Claude heard in the words and the person has not looked at yet.
   const isOpenChange = (entry, line) => entry.state === 'filed' && line.type === 'change' && !line.done && Boolean((entry.undo && entry.undo.before) || taskNow(entry.taskId));
@@ -373,7 +380,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   /** Put a sorted thought in its place. Everything done here is written down so that Undo can take it back. */
   function file(entry, items) {
     const { rows } = view();
-    const undo = { before: null, dropped: null, added: [], lowered: [], notes: [] };
+    const undo = { before: null, dropped: null, added: [], lowered: [] };
     const lines = [];
     let raw = taskNow(entry.taskId);
 
@@ -402,6 +409,8 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
         }
       }
 
+      // The reason shows under the task on Now. Small things get none: they should take up less room, not more.
+      const why = it.type === 'task' && priority > 1 ? it.why : '';
       let id;
       if (raw && !undo.before) {
         // The first new thing takes over the task the words were saved in.
@@ -415,14 +424,15 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
           priority: raw.priority || 1,
           duration: raw.duration || null,
           deadline: raw.deadline || null,
+          why: raw.why || '',
         };
         id = raw.id;
-        const args = { content: it.title, description, labels: labelsFor(it), due: dueFor(raw, it.day, it.time), priority };
+        const args = { content: it.title, description, labels: labelsFor(it), due: dueFor(raw, it.day, it.time, it.repeat), priority, why };
         if (it.minutes || raw.duration) args.duration = it.minutes ? { amount: it.minutes, unit: 'minute' } : null;
-        if (it.deadline || raw.deadline) args.deadline = it.deadline ? { date: it.deadline, lang: 'en' } : null;
+        if (it.deadline || raw.deadline) args.deadline = it.deadline ? { date: it.deadline } : null;
         store.update(id, args, `Sort "${it.title}"`);
       } else {
-        id = store.add({ content: it.title, description: it.note, labels: labelsFor(it), day: it.day, time: it.time, minutes: it.minutes, deadline: it.deadline, priority });
+        id = store.add({ content: it.title, description: it.note, labels: labelsFor(it), day: it.day, time: it.time, repeat: it.repeat, minutes: it.minutes, deadline: it.deadline, priority, why });
         undo.added.push(id);
       }
       it.steps.forEach((s, i) => {
@@ -430,8 +440,6 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
           content: s.title, labels: s.deep ? [it.side, LABEL.deep] : [it.side], day: s.day, minutes: s.minutes, parentId: id, order: i + 1,
         }));
       });
-      // The reason shows under the task on Now. Small things get none: they should take up less room, not more.
-      if (it.why && priority > 1 && it.type === 'task') undo.notes.push(store.note(id, `Why now: ${it.why}`, `Say why "${it.title}" matters`));
       lines.push({ type: it.type, id, title: it.title, why: it.why, top: priority === 4 ? it.side : null });
     }
 
@@ -467,7 +475,6 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       const item = taskNow(l.id);
       if (item && item.priority === 3) store.update(item.id, { priority: 4 }, `Undo: "${item.content}" is back on top`);
     }
-    for (const id of u.notes) store.unnote(id, 'Undo the reason');
     if (u.dropped) store.restore(u.dropped);
     const raw = taskNow(entry.taskId);
     if (raw && u.before) store.update(raw.id, u.before, `Undo sorting "${u.before.content}"`);
@@ -475,7 +482,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       // The task that held the words was finished or dropped, and the rest of them has just been taken
       // back. Without this nothing of it would be left on the list.
       const b = u.before;
-      entry.taskId = store.add({ content: b.content, description: b.description, labels: b.labels, day: b.due ? b.due.date.slice(0, 10) : view().today });
+      entry.taskId = store.add({ content: b.content, description: b.description, labels: b.labels, day: b.due && b.due.date ? b.due.date.slice(0, 10) : view().today });
     }
     entry.undo = null;
     entry.lines = [];
@@ -741,6 +748,6 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     get trouble() {
       return trouble;
     },
-    lessons: () => lessonsFrom(store.notes),
+    lessons: () => store.lessons,
   };
 }

@@ -9,29 +9,11 @@ export const LABEL = {
   claude: 'claude',
   dropped: 'dropped',
   thought: 'thought', // kept for later: not a task yet, looked at again on its date
-  memory: 'lam-gi-memory', // the one Todoist task whose comments hold what the app has learned
 };
 
-// Urgent or not, important or not. The four answers are Todoist's four priorities, so the
-// Todoist apps and any other Claude session read the same marks. (In the API, p1 is 4 and p4 is 1.)
+// Urgent or not, important or not. The four answers are four places, 4 being the top one.
 export const priorityFor = (urgency, impact) => (impact === 'high' ? (urgency === 'high' ? 4 : 3) : urgency === 'high' ? 2 : 1);
 export const PLACE = { 4: 'Do first', 3: 'Plan it in', 2: 'Quick, then gone', 1: 'Out of the way' };
-
-export const isMemory = (item) => (item.labels || []).includes(LABEL.memory);
-
-/** What the app has learned about the person, oldest first. Each one is a comment on the memory task. */
-export function lessonsFrom(notes) {
-  const seen = new Set();
-  const out = [];
-  for (const n of [...(notes || [])].sort((a, b) => String(a.posted_at).localeCompare(String(b.posted_at)))) {
-    const m = String(n.content || '').match(/^\s*learned:\s*([\s\S]+)/i);
-    const text = m && !n.is_deleted ? m[1].trim() : '';
-    if (!text || seen.has(text.toLowerCase())) continue;
-    seen.add(text.toLowerCase());
-    out.push({ id: n.id, text });
-  }
-  return out;
-}
 
 export const DEFAULT_SETTINGS = {
   workStart: '08:30',
@@ -65,7 +47,7 @@ export function diffDays(a, b) {
   return Math.round((parseDay(a) - parseDay(b)) / 86400000);
 }
 
-// Todoist sends a date ("2026-12-22"), a floating time ("2026-12-22T09:00:00")
+// A due date is a day ("2026-12-22"), a floating time ("2026-12-22T09:00:00")
 // or a fixed moment ("2026-12-22T02:00:00Z"). Floating values are read as written,
 // so "9am" stays 9am in whatever time zone the device is in.
 export function parseDue(due) {
@@ -80,13 +62,12 @@ export function parseDue(due) {
   return { day: raw.slice(0, 10), time: raw.slice(11, 16) };
 }
 
-// The due value to send to Todoist for a day and an optional time. A repeating task keeps its rule.
-export function dueFor(item, day, time = null) {
+// The due value for a day and an optional time. A repeating task keeps its rule,
+// unless another one is given ('' stops it repeating).
+export function dueFor(item, day, time = null, repeat = null) {
+  const string = repeat != null ? repeat : item && item.due && item.due.is_recurring ? item.due.string : '';
   const date = time ? `${day}T${time}:00` : day;
-  if (item && item.due && item.due.is_recurring) {
-    return { date, string: item.due.string, is_recurring: true, lang: item.due.lang || 'en' };
-  }
-  return { date };
+  return string ? { date, string, is_recurring: true } : { date };
 }
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -218,25 +199,16 @@ const REPLY_WORDS = /^(reply|rsvp|respond|answer|get back to|confirm with)\b/i;
 const MONEY_WORDS = /\b(pay|invoice|rent|reimburse|wire|bill|refund|downgrade|cancel)\b/i;
 const OUTREACH_WORDS = /^(message|text|email|call|send|tell|ask|nudge|follow up|schedule|book)\b/i;
 
-// ---------- derive: one flat task from Todoist becomes one row the app understands ----------
+// ---------- derive: one task from the sheet becomes one row the screens understand ----------
 
 export function durationMinutes(duration) {
   if (!duration || !duration.amount) return 0;
   return duration.unit === 'day' ? duration.amount * 480 : duration.amount;
 }
 
-export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
-  const open = items.filter((t) => !t.checked && !t.is_deleted && !isMemory(t));
+export function derive(items, today, settings = DEFAULT_SETTINGS) {
+  const open = items.filter((t) => !t.checked);
   const byId = new Map(open.map((t) => [t.id, t]));
-
-  const whyByTask = new Map();
-  const sortedNotes = [...(notes || [])]
-    .filter((n) => !n.is_deleted && n.item_id)
-    .sort((a, b) => String(a.posted_at).localeCompare(String(b.posted_at)));
-  for (const n of sortedNotes) {
-    const m = String(n.content || '').match(/^\s*why now:\s*(.+)/i);
-    if (m) whyByTask.set(n.item_id, m[1].trim());
-  }
 
   const rows = new Map();
   for (const t of open) {
@@ -276,7 +248,7 @@ export function derive(items, notes, today, settings = DEFAULT_SETTINGS) {
       claude: labels.includes(LABEL.claude)
         ? claudeSession(t.content, t.description) || { url: null, project: null, phrase: null }
         : claudeSession(t.content, t.description),
-      why: whyByTask.get(t.id) || null,
+      why: t.why || null,
       children: [],
       pending: Boolean(t._pending),
     });
@@ -449,7 +421,7 @@ export function selectCarried(rows, mode = 'all') {
 
 // ---------- the ledger: proof that nothing is lost ----------
 
-// Counts every open task Todoist holds and checks that each one has a place on a screen.
+// Counts every open task in the sheet and checks that each one has a place on a screen.
 // "homeless" must always be empty. If it is not, the Ledger shows those tasks by name.
 export function audit(rows, today) {
   const counts = { unclear: 0, waiting: 0, now: 0, ahead: 0 };
@@ -502,15 +474,14 @@ export function audit(rows, today) {
 
 // ---------- the status line at the top ----------
 
-// Trouble comes first, so "all in place" is only ever said after a sync with Todoist that worked.
+// Trouble comes first, so "all in place" is only ever said after a sync that worked.
 // state: 'auth', 'offline' or 'error' when the last sync ended that way, otherwise anything else.
-export function pillFor({ state = 'ok', failed = 0, outbox = 0, homeless = 0, total = 0, counting = false, loaded = true } = {}) {
+export function pillFor({ state = 'ok', outbox = 0, homeless = 0, total = 0, counting = false, loaded = true } = {}) {
   const n = (count) => `${count} ${count === 1 ? 'change' : 'changes'}`;
   // Before the first list has ever arrived there is no saved copy to speak of.
   const copy = loaded ? 'Showing your saved copy.' : 'Nothing loaded yet.';
-  if (state === 'auth') return { tone: 'warn', text: 'Todoist key stopped working' };
+  if (state === 'auth') return { tone: 'warn', text: 'GitHub token stopped working' };
   if (state === 'error') return { tone: 'warn', text: outbox ? `Sync problem. ${n(outbox)} saved here.` : `Sync problem. ${copy}` };
-  if (failed) return { tone: 'warn', text: `${n(failed)} refused` };
   if (state === 'offline') return { tone: 'plain', text: `Offline. ${outbox ? `${n(outbox)} saved here.` : copy}` };
   if (homeless) return { tone: 'warn', text: `${homeless} without a place` };
   if (counting) return { tone: 'plain', text: 'Counting your tasks', still: true };

@@ -1,9 +1,9 @@
 // Keeps the app itself available offline. Task data and settings never pass through here:
-// requests to Todoist, GitHub and Anthropic always go straight to the network.
-const VERSION = 'lam-gi-v8';
+// requests to GitHub, Anthropic and Todoist always go straight to the network.
+const VERSION = 'lam-gi-v9';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'js/data.js', 'js/demo.js', 'js/sync.js',
-  'js/assistant.js', 'js/triage.js', 'js/vendor/anthropic-sdk.js',
+  'js/github.js', 'js/sheet.js', 'js/repeat.js', 'js/todoist.js', 'js/assistant.js', 'js/triage.js', 'js/vendor/anthropic-sdk.js',
   'fonts/bricolage-latin.woff2', 'fonts/atkinson-latin.woff2', 'fonts/atkinson-latin-ext.woff2',
   'icons/icon.svg', 'icons/icon-192.png', 'manifest.webmanifest',
 ];

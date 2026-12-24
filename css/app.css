@@ -573,6 +573,8 @@ section > p { max-width: 34rem; }
 }
 .syncbox h4 { font-size: 0.95rem; font-weight: 600; }
 .syncbox .fine { overflow-wrap: anywhere; }
+.syncbox summary, .gate summary { cursor: pointer; padding: 0.7rem 0; font-weight: 600; font-size: 0.95rem; }
+.gate summary { font-weight: 400; color: var(--muted); }
 .nb { white-space: nowrap; }
 
 /* ---------- overlays ---------- */
