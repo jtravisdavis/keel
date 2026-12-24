@@ -542,8 +542,8 @@ test('carried tasks are sorted one at a time and nothing is shown in red', async
 
 test('a burst walks through tasks one at a time and records what was done', async () => {
   const api = fakeSheet();
-  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
-  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3 });
+  const one = api.add('One', { day: day(0), labels: ['work'], at: { impact: 90 } });
+  const two = api.add('Two', { day: day(0), labels: ['work'], at: { impact: 70 } });
   const three = api.add('Three', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="burst"]');
@@ -833,8 +833,8 @@ test('when Todoist cannot be read the app says the tasks are not copied yet, and
 
 test('a double tap on "Done, next" in a burst finishes one task, not two', async () => {
   const api = fakeSheet();
-  const one = api.add('One', { day: day(0), labels: ['work'], priority: 4 });
-  const two = api.add('Two', { day: day(0), labels: ['work'], priority: 3, every: 'every month' });
+  const one = api.add('One', { day: day(0), labels: ['work'], at: { impact: 90 } });
+  const two = api.add('Two', { day: day(0), labels: ['work'], at: { impact: 70 }, every: 'every month' });
   api.add('Three', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api);
   await page.click('[data-act="burst"]');
@@ -1237,7 +1237,8 @@ test('a new token that GitHub takes and then turns away on the next request is n
 
 // A stand-in for the Claude API. `answer` gets each request and says what Claude replies.
 function fakeClaude() {
-  const claude = { requests: [], key: 'sk-ant-good-key', offline: false, delay: 0, answer: () => ({ text: 'Nothing to change.' }) };
+  // `placing` holds the quiet requests for a place on the map, apart from what the person asked for.
+  const claude = { requests: [], placing: [], places: () => [], key: 'sk-ant-good-key', offline: false, delay: 0, answer: () => ({ text: 'Nothing to change.' }) };
   // The ref Claude was given for a task, read from the task list in the request.
   claude.ref = (body, title) => {
     const line = body.system.map((b) => b.text).join('\n').split('\n').find((l) => l.split(' | ')[1] === title);
@@ -1255,7 +1256,8 @@ function fakeClaude() {
     if (claude.offline) return route.abort('internetdisconnected');
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     const body = req.postData() ? JSON.parse(req.postData()) : null;
-    claude.requests.push({ method: req.method(), path: url.pathname, headers, body, raw: req.postData() || '' });
+    const quiet = body && body.output_config && body.output_config.format && body.output_config.format.schema.properties.places;
+    (quiet ? claude.placing : claude.requests).push({ method: req.method(), path: url.pathname, headers, body, raw: req.postData() || '' });
     const json = (status, data) => route.fulfill({ status, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (headers.authorization !== `Bearer ${claude.key}` && headers['x-api-key'] !== claude.key) {
       return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
@@ -1263,7 +1265,7 @@ function fakeClaude() {
     if (url.pathname.startsWith('/v1/models/')) return json(200, { id: url.pathname.split('/').pop(), type: 'model', display_name: 'Claude Sonnet', created_at: '2026-01-01T00:00:00Z' });
     if (url.pathname !== '/v1/messages') return json(404, { type: 'error', error: { type: 'not_found_error', message: 'not found' } });
     if (claude.delay) await new Promise((r) => setTimeout(r, claude.delay));
-    const a = claude.answer(body, claude.requests.filter((r) => r.path === '/v1/messages').length);
+    const a = quiet ? { text: JSON.stringify({ places: claude.places(body) }) } : claude.answer(body, claude.requests.filter((r) => r.path === '/v1/messages').length);
     const content = [];
     if (a.text) content.push({ type: 'text', text: a.text });
     (a.calls || []).forEach((c, i) => content.push({ type: 'tool_use', id: `toolu_${claude.requests.length}_${i}`, name: c.name, input: c.input }));
@@ -1275,7 +1277,7 @@ function fakeClaude() {
   return claude;
 }
 
-const KEEP = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, top: null };
+const KEEP = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null };
 const withKey = (key = 'sk-ant-good-key') => `localStorage.setItem('keel.claude.key', ${JSON.stringify(key)});`;
 test('Tell Claude: set up the key, type a change, approve it, and the sheet gets exactly that', async () => {
   const api = fakeSheet();
@@ -1705,7 +1707,7 @@ test('the held welcome back is shown when a try the app makes by itself is the f
 
 // ---------- Home: put it down, and it gets sorted ----------
 
-const ITEM = { type: 'task', title: '', side: 'work', shape: 'step', steps: [], urgency: 'low', impact: 'low', day: null, time: null, deadline: null, minutes: null, waiting: false, repeat: null, note: '', why: '', outranks: null, already: null };
+const ITEM = { change: false, title: '', urgent: 42, impact: 38, focus: 27, act: 86, work: 84, weight: 25, sure: 72, steps: [], day: null, time: null, deadline: null, minutes: null, waiting: false, repeat: null, note: '', why: '', already: null };
 const sorted = (items, more = {}) => ({ text: JSON.stringify({ items: [].concat(items).map((i) => ({ ...ITEM, day: day(1), ...i })), question: null, lesson: null, ...more }) });
 const asks = (claude) => claude.requests.filter((r) => r.path === '/v1/messages');
 
@@ -1714,8 +1716,8 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   api.add('Send the budget', { day: day(0), labels: ['work'] });
   const claude = fakeClaude();
   claude.answer = () => sorted([
-    { title: 'Plan the team retreat', shape: 'bundle', impact: 'high', why: 'Rooms go early.', steps: ['Call two venues', 'Set the budget'].map((title) => ({ title, minutes: 15, deep: false, day: null })) },
-    { type: 'thought', title: 'Learn to bake', side: 'personal', day: day(20) },
+    { title: 'Plan the team retreat', urgent: 48, impact: 77, why: 'Rooms go early.', steps: ['Call two venues', 'Set the budget'].map((title) => ({ title, minutes: 15, focus: 20, day: null })) },
+    { title: 'Learn to bake', act: 14, work: 6, day: day(20) },
   ]);
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   assert.equal(await page.locator('.tabs').count(), 0);
@@ -1727,11 +1729,12 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   assert.equal(await page.inputValue('#dump'), '', 'ready for the next one at once');
   await page.waitForSelector('.receipt');
   const receipt = await page.locator('.receipt').innerText();
-  assert.match(receipt, /Plan the team retreat\s+Work · Plan it in · tomorrow · 2 steps\s+Rooms go early\.\s+Change/);
+  assert.match(receipt, /Plan the team retreat\s+Work · tomorrow · 2 steps\s+Rooms go early\.\s+Change/);
   assert.match(receipt, /Learn to bake\s+Personal · A thought · back/);
   await settle(page);
   const parent = api.items.find((t) => t.content === 'Plan the team retreat');
-  assert.equal(parent.priority, 3);
+  assert.deepEqual([parent.at.urgent, parent.at.impact, parent.at.on], [48, 77, day(0)], 'its exact place is in the sheet');
+  assert.doesNotMatch(receipt, /\b(48|77|38|42)\b/, 'and its scores are not on the screen');
   assert.deepEqual(api.items.filter((t) => t.parent_id === parent.id).map((t) => t.content), ['Call two venues', 'Set the budget']);
   assert.equal(parent.why, 'Rooms go early.');
   assert.deepEqual(api.items.find((t) => t.content === 'Learn to bake').labels.sort(), ['personal', 'thought']);
@@ -1752,7 +1755,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
 test('Undo on Home puts the thought back as typed and takes its steps away', async () => {
   const api = fakeSheet();
   const claude = fakeClaude();
-  claude.answer = () => sorted({ title: 'Plan it', shape: 'bundle', steps: ['One', 'Two'].map((title) => ({ title, minutes: null, deep: false, day: null })) });
+  claude.answer = () => sorted({ title: 'Plan it', steps: ['One', 'Two'].map((title) => ({ title, minutes: null, focus: 20, day: null })) });
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   await page.fill('#dump', 'my own words');
   await page.press('#dump', 'Enter');
@@ -1772,7 +1775,7 @@ test('when Claude is unsure a question pops up, the answer files it, and the nex
   const question = { ask: 'Which pass?', options: [{ label: 'The gym pass', means: 'For a trip.' }, { label: 'The train pass', means: 'Apply for it.' }] };
   claude.answer = (body, n) => [
     sorted({ title: 'Pass' }, { question }),
-    sorted({ title: 'Renew the train pass', side: 'personal' }, { lesson: 'A pass is the train pass.' }),
+    sorted({ title: 'Renew the train pass', work: 12 }, { lesson: 'A pass is the train pass.' }),
     sorted({ title: 'Third' }),
   ][n - 1];
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
@@ -1832,7 +1835,7 @@ test('a question never pops up over words being typed, and a redraw never touche
 test('Change puts a filed thought right at once, and closing the sheet teaches Claude', async () => {
   const api = fakeSheet();
   const claude = fakeClaude();
-  claude.answer = () => sorted({ title: 'Call Sam', side: 'work' });
+  claude.answer = () => sorted({ title: 'Call Sam' });
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   await page.fill('#dump', 'call sam');
   await page.press('#dump', 'Enter');
@@ -1840,14 +1843,15 @@ test('Change puts a filed thought right at once, and closing the sheet teaches C
   await settle(page);
   await page.click('[data-act="fix"]');
   await page.click('#fix-form label:has([name="side"][value="personal"])');
-  await page.click('#fix-form label:has([name="priority"][value="4"])');
+  await page.locator('#fix-form [name="impact"]').fill('91');
+  assert.equal(await page.evaluate(() => document.activeElement.name), 'impact', 'the slider can be moved on from where it is');
   await page.click('#fix-form label:has([name="day"][value="0"])');
   await page.click('.sheet-x');
-  assert.match(await page.locator('.receipt').innerText(), /Personal · Do first · today/);
+  assert.match(await page.locator('.receipt').innerText(), /Personal · today/);
   await settle(page);
   const t = api.items.find((x) => x.content === 'Call Sam');
-  assert.deepEqual([t.labels.join(), t.priority, t.due.date], ['personal', 4, day(0)]);
-  assert.match(api.lessons().pop(), /^“call sam” is personal, not work, and ranks as "Do first"/);
+  assert.deepEqual([t.labels.join(), t.at.impact, t.at.sure, t.due.date], ['personal', 91, 95, day(0)]);
+  assert.match(api.lessons().pop(), /^“call sam” is personal, not work, and matters more than it was put \(impact 91, not 38\)/);
   assert.deepEqual(errors, []);
   await ctx.close();
 });
@@ -2043,7 +2047,7 @@ test('half a thought is still in the box after the app was closed', async () => 
 test('without a key a thought is saved as typed, and connecting Claude from Home sorts it', async () => {
   const api = fakeSheet();
   const claude = fakeClaude();
-  claude.answer = () => sorted({ title: 'Buy a lamp', side: 'personal' });
+  claude.answer = () => sorted({ title: 'Buy a lamp', work: 9 });
   const { ctx, page, errors } = await open(api, { claude, view: 'home' });
   await page.fill('#dump', 'lamp');
   await page.press('#dump', 'Enter');
@@ -2087,7 +2091,7 @@ test('a thought that is really a change to the list goes to Tell Claude, where n
   const survey = api.add('Fill in the survey', { day: day(0), labels: ['work'] });
   const claude = fakeClaude();
   claude.answer = (body, n) => (n === 1
-    ? sorted({ type: 'change', title: 'Mark the survey as done' })
+    ? sorted({ change: true, title: 'Mark the survey as done' })
     : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   await page.fill('#dump', 'finished the survey');
@@ -2117,7 +2121,7 @@ test('a change said on a list screen is waiting on Home, one button for each', a
   api.add('See the dentist', { day: day(0), labels: ['personal'] });
   const claude = fakeClaude();
   claude.answer = (body, n) => (n === 1
-    ? sorted([{ type: 'change', title: 'Mark the survey as done' }, { type: 'change', title: 'Move the dentist to Friday' }])
+    ? sorted([{ change: true, title: 'Mark the survey as done' }, { change: true, title: 'Move the dentist to Friday' }])
     : { text: 'Finishing it.', calls: [{ name: 'finish_task', input: { task: claude.ref(body, 'Fill in the survey') } }] });
   const { ctx, page, errors } = await open(api, { claude, init: withKey() });
   await page.fill('#capture', 'finished the survey, dentist to friday');

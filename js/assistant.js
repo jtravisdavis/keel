@@ -11,6 +11,7 @@ import {
   durationMinutes,
 } from './core.js';
 import { cleanRepeat, firstRepeat } from './repeat.js';
+import { AXES, BY_HAND, clamp } from './space.js';
 
 export const MODEL = 'claude-sonnet-5-6';
 export const KEY_URL = 'https://platform.claude.com/keys/api-keys';
@@ -34,7 +35,7 @@ What the fields mean in this app
 - day: the day the task comes up to be worked on. A deadline is different: the day it must be finished by.
 - waiting: the person has done their part and is waiting on someone else. The day is then the day to check for a reply. When they do not say when to check, set the day to three days from today.
 - deep: work that needs a block of time. A task of 45 minutes or more counts as deep on its own.
-- top: one of the few tasks that should rank first.
+- impact and urgent: how much the task matters and how soon it has to happen, each from 0 to 100. The app works out the order from these two. When they want something first, raise both to 90 or more. When they say it matters more or less, or can wait, move the one they mean clearly above or below where it is, measured against the other tasks.
 - side: work or personal. A question mark after the side in the list means the app guessed it.
 - repeat: how a task comes back, in words such as "every day", "every weekday", "every monday", "every 2 weeks", "every 15th", "every month on the last friday" or "every may 1". Only set it when they say something repeats.
 - finish_task is for work that is done. drop_task is for work they decided not to do. On a repeating task, both move it to its next date.
@@ -68,9 +69,10 @@ export const TOOLS = [
         minutes: maybe('integer', 'How long the task takes, in minutes. 0 removes the length. Null keeps it.'),
         deadline: maybe('string', 'The day the task must be finished by, as YYYY-MM-DD. "none" removes the deadline. Null keeps it.'),
         note: maybe('string', 'Replaces the whole note under the task. An empty string clears it. Null keeps the note.'),
-        top: maybe('boolean', 'True puts the task among the first to do. False takes it out. Null keeps it.'),
+        impact: maybe('integer', 'How much it matters, from 0 to 100. Null keeps it.'),
+        urgent: maybe('integer', 'How soon it has to happen, from 0 (never) to 100 (within hours). Null keeps it.'),
       },
-      required: ['task', 'title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'top'],
+      required: ['task', 'title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'impact', 'urgent'],
       additionalProperties: false,
     },
   },
@@ -137,10 +139,15 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
     if (row.labels.includes(LABEL.deep)) bits.push('deep');
     if (row.minutes) bits.push(`${row.minutes} min`);
     if (row.deadline) bits.push(`deadline ${row.deadline}`);
-    if (row.priority === 4) bits.push('top');
-    else if (ranks && row.priority === 3) bits.push('high impact');
-    else if (ranks && row.priority === 2) bits.push('urgent, low impact');
     if (ranks && row.thought) bits.push('a thought kept for later');
+    // The whole point for sorting, the two that can be changed for Tell Claude. The app's own guesses are left out
+    // when sorting: they are all alike, and new places would gather around them. What someone gave by hand is not.
+    const p = { ...row.point, urgent: row.urgent };
+    const known = row.placed && row.placed.on;
+    const given = AXES.filter((k) => row.placed && row.placed[k] !== undefined);
+    if (ranks && known) bits.push(`at ${AXES.map((k) => p[k]).join(' ')}${p.sure >= BY_HAND ? ' (set by them)' : ''}`);
+    else if (ranks) bits.push(`no place yet${given.length ? `, but marked ${given.map((k) => `${k} ${row.placed[k]}`).join(', ')}` : ''}`);
+    else bits.push(`impact ${p.impact}, urgent ${p.urgent}`);
     if (row.parentId && ids.has(row.parentId)) bits.push(`inside ${ids.get(row.parentId)}`);
     if (row.description) bits.push(`note: ${oneLine(row.description)}`);
     return bits.join(' | ');
@@ -154,7 +161,7 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
   const hours = settings ? ` Work hours are ${settings.workStart} to ${settings.workEnd}.` : '';
   return {
     // The list changes only when a task does, so it is kept apart from the clock and can be reused.
-    text: `Days: ${days.join(', ')}\n\nOpen tasks (${list.length}). Each line: ref | title | side | day | other marks\n${lines.join('\n') || '(none)'}`,
+    text: `Days: ${days.join(', ')}\n\nOpen tasks (${list.length}). Each line: ref | title | side | day | other marks${ranks ? `. "at" is its place on the map: ${AXES.join(', ')}` : ''}\n${lines.join('\n') || '(none)'}`,
     now: `Now: ${weekdayName(today)} ${today}, ${clock}${zone ? ` (${zone})` : ''}.${hours}`,
     refs,
     ids,
@@ -270,13 +277,18 @@ function readEdit(step, item, input, today) {
     }
   }
 
-  if (input.top != null) {
-    const isTop = (item.priority || 1) === 4;
-    if (input.top !== isTop) {
-      args.priority = input.top ? 4 : 1;
-      lines.push(input.top ? 'Put it among the first to do' : 'No longer among the first');
-    }
-  }
+  const at = {};
+  const shift = (key, now, more, less) => {
+    if (input[key] == null) return;
+    const to = clamp(input[key]);
+    if (to === now) return;
+    at[key] = to;
+    lines.push(to > now ? more : less);
+  };
+  const { impact = 45, urgent = 45 } = item.at || {};
+  shift('impact', impact, 'Matters more', 'Matters less');
+  shift('urgent', urgent, 'More urgent', 'Less urgent');
+  if (Object.keys(at).length) args.at = { ...at, on: today };
 
   if (!lines.length) return problem(step, 'It already is that way, so nothing changes.');
   return { ...step, ok: true, lines, args, labels: { add, remove } };
@@ -294,6 +306,13 @@ export function resolveEdit(item, step) {
     for (const l of add) if (!labels.includes(l)) labels.push(l);
     args.labels = labels;
   }
+  if (args.at) {
+    // One that has no place yet keeps these two when Claude finds the rest of it.
+    const { on, ...moved } = args.at;
+    const now = item.at || {};
+    if (now.on) args.at = { ...now, ...moved, sure: BY_HAND, on: moved.urgent === undefined ? now.on : on };
+    else args.at = now.sure === undefined ? { ...now, ...moved } : moved;
+  }
   const was = {
     content: item.content,
     due: item.due || null,
@@ -301,7 +320,7 @@ export function resolveEdit(item, step) {
     duration: item.duration || null,
     deadline: item.deadline || null,
     description: item.description || '',
-    priority: item.priority || 1,
+    at: item.at || null,
   };
   const before = {};
   for (const key of Object.keys(args)) before[key] = was[key];

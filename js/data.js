@@ -752,9 +752,9 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       refresh();
     },
 
-    add({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, priority = 1, why = '', parentId = null, order = 0 }) {
+    add({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, at = null, why = '', parentId = null, order = 0 }) {
       const id = `t-${uuid()}`;
-      const args = { content, description, labels, priority, why, due: day ? { date: time ? `${day}T${time}:00` : day, string: repeat || '', is_recurring: Boolean(repeat) } : null };
+      const args = { content, description, labels, at, why, due: day ? { date: time ? `${day}T${time}:00` : day, string: repeat || '', is_recurring: Boolean(repeat) } : null };
       if (minutes) args.duration = { amount: minutes, unit: 'minute' };
       if (deadline) args.deadline = { date: deadline };
       if (parentId) args.parent_id = parentId;
@@ -779,6 +779,12 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
 
     update(id, args, label) {
       return enqueue({ kind: 'update', id, args, label: label || 'Update a task' });
+    },
+
+    /** Give tasks their place on the map: { id: point }. Only those that have none yet take it. */
+    place(points, on) {
+      const n = Object.keys(points).length;
+      if (n) enqueue({ kind: 'place', points, on, label: `Work out what comes first for ${plural(n, 'task')}` });
     },
 
     close(id, label) {

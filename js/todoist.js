@@ -5,6 +5,11 @@
 import { parseDue } from './core.js';
 import { cleanRepeat } from './repeat.js';
 
+// What a Todoist priority says about where a task sits. It is a hint: Claude finds the real place later.
+const HINTS = { 4: { urgent: 80, impact: 85 }, 3: { urgent: 40, impact: 75 }, 2: { urgent: 75, impact: 40 } };
+const hintFor = (priority) => (HINTS[priority] ? { ...HINTS[priority], sure: 30 } : null);
+const withPlace = ({ priority, ...rest }) => (priority === undefined ? rest : { ...rest, at: hintFor(priority) });
+
 const API = 'https://api.todoist.com/api/v1';
 
 export class TodoistError extends Error {
@@ -70,7 +75,7 @@ export function rowsFromTodoist({ items = [], notes = [] }) {
         status: 'open',
         checked: false,
         labels: [...(t.labels || [])],
-        priority: t.priority || 1,
+        at: hintFor(t.priority),
         due: due ? { date: due.time ? `${due.day}T${due.time}:00` : due.day, string: every, is_recurring: Boolean(every) } : null,
         deadline: t.deadline && t.deadline.date ? { date: t.deadline.date.slice(0, 10) } : null,
         duration: t.duration && t.duration.amount ? { amount: t.duration.amount, unit: t.duration.unit } : null,
@@ -110,15 +115,15 @@ export function opsFromWaiting(ops, ids, rows) {
         taken.add(twin.id);
         continue;
       }
-      const args = { ...op.args };
+      const args = withPlace(op.args);
       if (args.parent_id) args.parent_id = idOf(args.parent_id);
       out.push({ ...base, kind: 'add', id: op.tempId, args });
     } else if (op.kind === 'update') {
-      out.push({ ...base, kind: 'update', id: idOf(op.id), args: op.args });
+      out.push({ ...base, kind: 'update', id: idOf(op.id), args: withPlace(op.args) });
     } else if (op.kind === 'close') {
       out.push({ ...base, kind: 'close', id: idOf(op.id), dueBefore: op.dueBefore || undefined });
     } else if (op.kind === 'reopen' && op.snapshot) {
-      out.push({ ...base, kind: 'back', rows: [{ why: '', comments: '', ...op.snapshot, id: idOf(op.id), status: 'open', checked: false }] });
+      out.push({ ...base, kind: 'back', rows: [{ why: '', comments: '', ...withPlace(op.snapshot), id: idOf(op.id), status: 'open', checked: false }] });
     }
   }
   return out;

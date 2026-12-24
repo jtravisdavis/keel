@@ -2,13 +2,16 @@
 // spreadsheet can open. This file turns tasks into that text and back, and knows how one change alters it.
 // No DOM and no network here, so every rule can be tested on its own.
 
-import { LABEL, PLACE, dayString } from './core.js';
+import { LABEL, dayString } from './core.js';
 import { nextRepeat, pinRepeat } from './repeat.js';
+import { cleanPoint } from './space.js';
 
 export const COLUMNS = [
-  'Task', 'Status', 'Side', 'Place', 'Due', 'Time', 'Repeats', 'Deadline', 'Minutes', 'Labels', 'Why', 'Notes', 'Comments',
-  'Step of', 'Order', 'Added', 'Changed', 'Finished', 'Id',
+  'Task', 'Status', 'Side', 'Due', 'Time', 'Repeats', 'Deadline', 'Minutes', 'Labels', 'Why', 'Notes', 'Comments',
+  'Urgent', 'Impact', 'Focus', 'Action', 'Work', 'Weight', 'Sure', 'Placed', 'Step of', 'Order', 'Added', 'Changed', 'Finished', 'Id',
 ];
+// Where the task sits, on scales from 0 to 100, and the day it was put there. See space.js.
+const SCALES = { Urgent: 'urgent', Impact: 'impact', Focus: 'focus', Action: 'act', Work: 'work', Weight: 'weight', Sure: 'sure' };
 // open: to do. done and dropped: finished, kept as history. learned: something the app has learned about the person.
 const STATUS = ['open', 'done', 'dropped', 'learned'];
 const SIDES = [LABEL.work, LABEL.personal];
@@ -86,7 +89,7 @@ const STATUS_WORDS = {
   learned: ['learned'],
 };
 const readStatus = (s) => STATUS.find((k) => STATUS_WORDS[k].includes(s.toLowerCase())) || null;
-const readPlace = (s) => Number(Object.keys(PLACE).find((k) => PLACE[k].toLowerCase() === s.toLowerCase())) || null;
+const readScore = (s) => (/^\d{1,3}(\.\d+)?$/.test(s) && Number(s) <= 100 ? Number(s) : null);
 /** 2026-12-31, 2026-1-5, 12/31/2026 (month first, as a spreadsheet writes it), with or without a time behind it. */
 function readDay(s) {
   const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ]+(.+))?$/);
@@ -145,7 +148,8 @@ export function fromCsv(text) {
     const time = said('Time', (s) => (day ? readTime(s) : null)) || (due && due.time);
     const deadline = said('Deadline', readDay);
     const minutes = said('Minutes', readMinutes);
-    const place = said('Place', readPlace);
+    const at = Object.fromEntries(Object.entries(SCALES).map(([name, key]) => [key, said(name, readScore)]));
+    const placed = said('Placed', readDay);
     const extra = Object.fromEntries(names.filter((n) => n && !COLUMNS.includes(n) && c[n] !== '').map((n) => [n, c[n]]));
     rows.set(id, {
       id,
@@ -153,7 +157,7 @@ export function fromCsv(text) {
       status,
       checked: status === 'done' || status === 'dropped',
       labels,
-      priority: place || 1,
+      at: cleanPoint({ ...at, on: placed ? placed.day : null }),
       due: day || every ? { date: day ? (time ? `${day}T${time}:00` : day) : null, string: every, is_recurring: Boolean(every) } : null,
       deadline: deadline ? { date: deadline.day } : null,
       duration: minutes ? { amount: minutes, unit: 'minute' } : null,
@@ -180,7 +184,6 @@ function cellsOf(t) {
     Task: t.content,
     Status: t.status,
     Side: side,
-    Place: t.status === 'learned' ? '' : PLACE[t.priority || 1],
     Due: day,
     Time: time,
     Repeats: t.due && t.due.is_recurring ? t.due.string : '',
@@ -190,6 +193,8 @@ function cellsOf(t) {
     Why: t.why,
     Notes: t.description,
     Comments: t.comments,
+    ...Object.fromEntries(Object.entries(SCALES).map(([name, key]) => [name, t.at ? t.at[key] : ''])),
+    Placed: t.at ? t.at.on : '',
     'Step of': t.parent_id,
     Order: t.child_order || '',
     Added: t.added_at,
@@ -227,7 +232,7 @@ export function applyOp(rows, op) {
     if (t) return;
     const a = op.args;
     put(id, {
-      id, content: a.content, status: 'open', checked: false, labels: a.labels || [], priority: a.priority || 1, due: a.due || null, deadline: a.deadline || null,
+      id, content: a.content, status: 'open', checked: false, labels: a.labels || [], at: a.at || null, due: a.due || null, deadline: a.deadline || null,
       duration: a.duration || null, why: a.why || '', description: a.description || '', comments: '', parent_id: a.parent_id || null, child_order: a.child_order || 0,
       added_at: at, updated_at: at, finished_at: null, _pending: true,
     });
@@ -271,9 +276,17 @@ export function applyOp(rows, op) {
       put(was.id, { ...was, ...(now || {}), ...again, updated_at: at, _pending: true });
     }
   } else if (op.kind === 'learn') {
-    if (!t) put(id, { id, content: op.text, status: 'learned', checked: false, labels: [], priority: 1, added_at: at, updated_at: at, _pending: true });
+    if (!t) put(id, { id, content: op.text, status: 'learned', checked: false, labels: [], added_at: at, updated_at: at, _pending: true });
   } else if (op.kind === 'forget') {
     if (t && t.status === 'learned') rows.delete(id);
+  } else if (op.kind === 'place') {
+    // Claude found a place for tasks that had none. One that has got its place in the meantime keeps it, and so
+    // does a score somebody typed in by hand. Nothing about the task itself changes, so it does not count as touched.
+    for (const [key, p] of Object.entries(op.points)) {
+      const task = rows.get(key);
+      if (!task || task.status !== 'open' || (task.at && task.at.on)) continue;
+      put(key, { ...task, at: { ...p, ...(task.at && task.at.sure === undefined ? task.at : {}), on: op.on } });
+    }
   } else if (op.kind === 'bring') {
     // Tasks brought over from Todoist, each once.
     for (const r of op.rows) if (!rows.has(r.id)) put(r.id, { ...r });

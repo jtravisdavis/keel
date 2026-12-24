@@ -1,6 +1,8 @@
 // Pure logic: dates, sorting tasks into places, ranking, and the ledger audit.
 // No DOM and no network here, so every rule can be tested on its own.
 
+import { pointOf, pullOf, urgentNow, onBothSides } from './space.js';
+
 export const LABEL = {
   work: 'work',
   personal: 'personal',
@@ -10,10 +12,6 @@ export const LABEL = {
   dropped: 'dropped',
   thought: 'thought', // kept for later: not a task yet, looked at again on its date
 };
-
-// Urgent or not, important or not. The four answers are four places, 4 being the top one.
-export const priorityFor = (urgency, impact) => (impact === 'high' ? (urgency === 'high' ? 4 : 3) : urgency === 'high' ? 2 : 1);
-export const PLACE = { 4: 'Do first', 3: 'Plan it in', 2: 'Quick, then gone', 1: 'Out of the way' };
 
 export const DEFAULT_SETTINGS = {
   workStart: '08:30',
@@ -225,7 +223,6 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
       description: t.description || '',
       labels,
       parentId: t.parent_id && byId.has(t.parent_id) ? t.parent_id : null,
-      priority: t.priority || 1,
       day: due ? due.day : null,
       time: due ? due.time : null,
       recurring: Boolean(t.due && t.due.is_recurring),
@@ -249,6 +246,7 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
         ? claudeSession(t.content, t.description) || { url: null, project: null, phrase: null }
         : claudeSession(t.content, t.description),
       why: t.why || null,
+      placed: t.at || null,
       children: [],
       pending: Boolean(t._pending),
     });
@@ -278,9 +276,8 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
   for (const row of rows.values()) {
     row.rolled = row.day && row.day < today ? diffDays(today, row.day) : 0;
     row.bucket = bucketOf(row, rows, today);
-    const ranked = rank(row, today);
-    row.score = ranked.score;
-    row.reason = ranked.reason;
+    place(row, today);
+    row.reason = reasonFor(row, today);
   }
   return rows;
 }
@@ -306,13 +303,29 @@ function bucketOf(row, rows, today) {
 
 // ---------- ranking, with the reason shown to the user ----------
 
-export function rank(row, today) {
+// Works out where the task sits today and how hard it pulls. See space.js.
+function place(row, today) {
+  row.point = pointOf(row.placed, {
+    area: row.area,
+    thought: row.thought,
+    deep: row.deep,
+    steps: row.children.length > 0,
+    reply: REPLY_WORDS.test(row.content),
+    money: MONEY_WORDS.test(row.content),
+    message: OUTREACH_WORDS.test(row.content),
+  });
+  const on = row.placed && row.placed.on;
+  const deadline = row.deadline ? diffDays(row.deadline, today) : null;
+  row.urgent = Math.round(urgentNow(row.point, { since: on ? diffDays(today, on) : 0, deadline, timed: row.day === today && Boolean(row.time), carried: row.rolled }));
+  row.score = pullOf(row.point, { urgent: row.urgent, lastDay: deadline !== null && deadline <= 0 });
+  row.both = onBothSides(row.point);
+}
+
+/** The line under a task: what Claude wrote, or else the plainest thing that is true about it. */
+export function reasonFor(row, today) {
+  if (row.why) return row.why;
   const reasons = [];
   const add = (weight, text) => reasons.push({ weight, text });
-
-  if (row.priority === 4) add(1000, 'Marked as a top priority');
-  else if (row.priority === 3) add(400, 'Marked as important');
-  else if (row.priority === 2) add(150, 'Marked as worth doing soon');
 
   if (row.deadline) {
     const d = diffDays(row.deadline, today);
@@ -334,9 +347,8 @@ export function rank(row, today) {
   if (row.minutes && row.minutes <= 15) add(30, `Quick: ${formatMinutes(row.minutes)}`);
 
   reasons.sort((a, b) => b.weight - a.weight);
-  const score = reasons.reduce((sum, r) => sum + r.weight, 0);
-  const fallback = row.day === today ? 'Due today' : row.day ? `Due ${relativeDay(row.day, today)}` : 'No date yet';
-  return { score, reason: row.why || (reasons[0] ? reasons[0].text : fallback) };
+  if (reasons[0]) return reasons[0].text;
+  return row.day === today ? 'Due today' : row.day ? `Due ${relativeDay(row.day, today)}` : 'No date yet';
 }
 
 export function byRank(a, b) {
@@ -348,7 +360,8 @@ export function byRank(a, b) {
 
 // ---------- the lists each screen shows ----------
 
-const inMode = (row, mode) => mode === 'all' || row.area === mode;
+// Something that truly belongs to both sides shows on both.
+const inMode = (row, mode) => mode === 'all' || row.area === mode || row.both;
 const shown = (row) => !row.ridesWithParent;
 
 // A thought kept for later is never ranked against tasks, so it cannot take a place among them.

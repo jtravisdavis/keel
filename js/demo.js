@@ -22,7 +22,7 @@ function fixtures() {
       due: o.day === undefined ? null : { date: o.time ? `${d(o.day)}T${o.time}:00` : d(o.day), string: o.every || '', is_recurring: Boolean(o.every) },
       deadline: o.deadline === undefined ? null : { date: d(o.deadline) },
       duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-      priority: o.priority || 1,
+      at: o.at ? { focus: 25, act: 95, work: 90, weight: 40, sure: 80, ...o.at, on: d(o.added || 0) } : null,
       parent_id: o.parent || null,
       why: o.why || '',
       status: 'open',
@@ -35,7 +35,7 @@ function fixtures() {
   };
 
   // work, due now
-  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.' , priority: 4});
+  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.', at: { urgent: 84, impact: 72 } });
   task('Fill in the mid-year survey', { day: 0, deadline: 2, labels: ['work'], minutes: 15, added: -2 });
   task('Message Priya to confirm the start date for the new hire', { day: -1, labels: ['work'], added: -4 });
   task('Send the venue shortlist to the planning team', { day: -4, labels: ['work'], added: -9 });

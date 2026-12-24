@@ -77,10 +77,7 @@ A Claude session that adds or reviews tasks uses the same marks. See [docs/claud
 | label `claude` | A task done inside a Claude session. |
 | label `dropped` | Decided against. Completed, kept in history. |
 | label `thought` | An idea kept for later, not a task. The due date is the day to look at it again. |
-| place `Do first` | Urgent and high impact. At most 3 on each side for a day. |
-| place `Plan it in` | High impact, not urgent. |
-| place `Quick, then gone` | Urgent, low impact. |
-| place `Out of the way` | Neither. |
+| six scores from 0 to 100 | Where the task sits: how urgent, how much it matters, how much focus it takes, how ready it is to be done, home or work, and how much it weighs on the mind. They are in the sheet, not on the screen. See "Where a thought sits". |
 | why | The reason shown under the task. |
 
 ## Run and test
@@ -95,9 +92,19 @@ The browser tests need Playwright with Chromium. There is no build step: the fil
 ## Home: how a thought gets sorted
 
 1. The words are saved to the list at once, as an ordinary task.
-2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; work or personal; one step, several steps, or a block of deep work; how urgent it is and how much it matters; the day it should come up, given how full the days are; and whether it repeats; and whether it is on the list already.
+2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; where it sits on six scales, by comparing it with what is there; whether it takes several steps; the day it should come up, given how full the days are; whether it repeats; and whether it is on the list already.
 3. The app checks the answer, files it, and shows one line for each thing: where it went and why. "Change" puts it right and "Undo the sorting" puts back what you typed.
 4. When two readings would send it to clearly different places, a question pops up with two to four answers to tap. "You decide" files the best guess.
+
+### Where a thought sits
+
+Nothing goes into a box. Each thought is a point on six scales from 0 to 100, so fifty of them lie scattered, and no two pull quite alike.
+
+- **Urgent** is a clock: every 10 points halves the time left. It runs by itself, so a task drifts closer as the days pass, and all the way when it has a deadline.
+- **Impact** is mass: how different a year from now would be. The order follows mass first and closeness second, so what matters stays in front, and something small does not win by being loud.
+- **Focus** says whether it needs a block of its own, **action** whether it is a task or still a thought, **work** which side it belongs to (what sits in the middle shows on both), and **weight** how much it nags. A quick thing that nags moves up a little, so it can be let go of.
+
+The first three on Now are the three that pull hardest today. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, up to 40 in one request. The arithmetic is in `js/space.js`.
 
 Your answers and corrections become short lessons. They are kept in the sheet as rows of their own, so they reach every device, and they are read each time a thought is sorted. Ledger, then Settings, lists them; each can be forgotten, and you can add your own.
 
@@ -118,7 +125,7 @@ How it works:
 
 - The app calls the Claude API from the browser with the official SDK. The model is Claude Sonnet (`claude-sonnet-5-6`) at low effort. A request costs about a cent or two.
 - Each request sends the open tasks (title, note, dates and marks) and your words to Anthropic. Task ids and tokens stay on the device. The API key is kept on the device only and is never written to the data repository.
-- Claude can change a title, day, time, repeat rule, side, waiting, deep, length, deadline, note and top rank, and can finish, drop or add a task. It cannot delete anything or move a task under another. A change the app cannot check against the real task is left out and says why.
+- Claude can change a title, day, time, repeat rule, side, waiting, deep, length, deadline, note, and how urgent it is and how much it matters, and can finish, drop or add a task. It cannot delete anything or move a task under another. A change the app cannot check against the real task is left out and says why.
 - Approved changes go through the same outbox as every other change, so they survive a lost connection. Asking Claude needs a connection.
 - Talking uses the browser's speech recognition, where the browser has it. In Chrome the speech is turned into text by Google's service. The keyboard's own microphone works everywhere.
 - If a safety check declines a request, the API may answer from another Claude model (server-side fallback). It is on by default and switches itself off for a key that may not use it.
@@ -133,4 +140,4 @@ git push origin main:gh-pages
 
 ## Fonts
 
-Bricolage Grotesque and Atkinson Hyperlegible Next, both under the SIL Open Font License.
+JetBrains Mono for Home, titles and the clock, and Atkinson Hyperlegible Next for the lists. Both are under the SIL Open Font License (`fonts/JetBrainsMono-OFL.txt`).

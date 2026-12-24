@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseDue, addDays, diffDays, relativeDay, guessArea, autoMode, nextBoundary, DEFAULT_SETTINGS,
-  derive, audit, rank, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
+  derive, audit, reasonFor, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
   selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, BUCKETS, pillFor,
 } from '../js/core.js';
 
@@ -16,7 +16,7 @@ const task = (content, o = {}) => ({
   due: o.day === undefined ? null : { date: o.day, string: o.every || '', is_recurring: Boolean(o.every) },
   deadline: o.deadline ? { date: o.deadline } : null,
   duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-  priority: o.priority || 1,
+  at: o.at || null,
   parent_id: o.parent || null,
   checked: Boolean(o.checked),
   is_deleted: Boolean(o.deleted),
@@ -51,7 +51,7 @@ test('every open task lands in exactly one place, for 300 random lists', () => {
         parent,
         checked: Math.random() < 0.1,
         every: Math.random() < 0.15 ? 'every month' : '',
-        priority: pick([1, 1, 1, 2, 3, 4]),
+        at: pick([null, null, { impact: 80 }, { urgent: 90, impact: 20, focus: 70, act: 10, work: 50, weight: 5, sure: 60, on: '2026-12-01' }]),
       }));
     }
     const rows = derive(items, TODAY);
@@ -110,17 +110,17 @@ test('a subtask whose parent was finished does not vanish', () => {
   assert.equal(audit(rows, TODAY).ok, true);
 });
 
-test('ranking: Claude priority, then hard deadlines, then people waiting, then carried', () => {
+test('ranking: what matters and is urgent, then hard deadlines, then people waiting, then carried', () => {
   const items = [
     task('Tidy notes', { day: TODAY }),
     task('Carried a while', { day: addDays(TODAY, -4) }),
     task('Reply to Dana', { day: TODAY }),
     task('Survey', { day: TODAY, deadline: TODAY }),
-    task('Chosen by Claude', { day: TODAY, priority: 4 }),
+    task('Placed by Claude', { day: TODAY, at: { urgent: 85, impact: 85, focus: 30, act: 90, work: 90, weight: 40, sure: 85, on: TODAY } }),
   ];
   const rows = derive(items, TODAY);
   const order = selectNow(rows, 'all');
-  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Chosen by Claude', 'Survey', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
+  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Placed by Claude', 'Survey', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
   assert.equal(order.top.length, 3, 'never more than three on top');
 });
 
@@ -133,7 +133,7 @@ test('ranking shows a reason, and a "Why now" comment from Claude wins', () => {
   assert.equal(plain.reason, 'Someone is waiting on you');
   const carried = derive([task('Old one', { day: addDays(TODAY, -5) })], TODAY).values().next().value;
   assert.match(carried.reason, /Carried 5 days/);
-  assert.equal(rank({ priority: 1, content: 'x', day: TODAY, rolled: 0 }, TODAY).reason, 'Due today');
+  assert.equal(reasonFor({ content: 'x', day: TODAY, rolled: 0 }, TODAY), 'Due today');
 });
 
 test('work or personal: tags win, words are only a guess', () => {

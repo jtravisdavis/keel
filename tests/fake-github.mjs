@@ -52,7 +52,7 @@ export function fakeGitHub({ isPrivate = true, login = 'someone', repo = 'lam-gi
   gh.add = (content, o = {}) => {
     count += 1;
     const t = {
-      id: o.id || `id${count}`, content, status: 'open', checked: false, labels: o.labels || [], priority: o.priority || 1,
+      id: o.id || `id${count}`, content, status: 'open', checked: false, labels: o.labels || [], at: o.at || null,
       due: o.day === undefined || o.day === null ? null : { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.every || '', is_recurring: Boolean(o.every) },
       deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
       why: o.why || '', description: o.description || '', comments: '', parent_id: o.parent || null, child_order: o.order || 0,

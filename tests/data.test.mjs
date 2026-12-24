@@ -53,14 +53,14 @@ test('the first device starts the sheet, and what is typed becomes a row anyone 
   assert.equal((await d.join()).ok, true);
   assert.equal(d.store.status.state, 'ok');
   assert.equal(gh.files.size, 0, 'nothing is written before there is something to say');
-  d.store.add({ content: 'Book flights, "cheap" ones', description: 'Two\nlines', labels: ['work'], day: TODAY, time: '09:00', minutes: 20, priority: 4, why: 'The price goes up tonight.' });
+  d.store.add({ content: 'Book flights, "cheap" ones', description: 'Two\nlines', labels: ['work'], day: TODAY, time: '09:00', minutes: 20, at: { urgent: 81, impact: 64, focus: 30, act: 95, work: 88, weight: 20, sure: 75, on: TODAY }, why: 'The price goes up tonight.' });
   await quiet(d);
   const row = gh.find('Book flights, "cheap" ones');
   assert.equal(row.description, 'Two\nlines');
   assert.equal(row.due.date, `${TODAY}T09:00:00`);
   const [head, first] = gh.files.get('tasks.csv').text.split('\n');
-  assert.match(head, /^Task,Status,Side,Place,Due,Time,Repeats/);
-  assert.match(first, /^"Book flights, ""cheap"" ones",open,work,Do first,2026-12-24,09:00,,,20,,The price goes up tonight\./);
+  assert.match(head, /^Task,Status,Side,Due,Time,Repeats.*,Urgent,Impact,Focus,Action,Work,Weight,Sure,Placed,/);
+  assert.match(first, /^"Book flights, ""cheap"" ones",open,work,2026-12-24,09:00,,,20,,The price goes up tonight\./);
   assert.match(gh.writes()[0].body.message, /^app: 1 change \([0-9a-f]{8}\)$/, 'the note on the save says nothing about the task');
   assert.ok(![...gh.files.values()].some((f) => f.text.includes(gh.token)), 'the token is never written to the repository');
 });
@@ -72,11 +72,11 @@ test('a bundle keeps its steps in order, and quick taps go out as one save', asy
   const id = d.store.add({ content: 'Plan the trip', labels: ['personal'], day: TODAY });
   d.store.add({ content: 'Book', labels: ['personal'], parentId: id, order: 1 });
   d.store.add({ content: 'Pack', labels: ['personal'], parentId: id, order: 2 });
-  d.store.update(id, { priority: 3 });
+  d.store.update(id, { at: { impact: 73 } });
   await quiet(d);
   assert.equal(gh.writes().length, 1);
   assert.deepEqual(gh.items.map((x) => [x.content, x.parent_id, x.child_order]), [['Plan the trip', null, 0], ['Book', id, 1], ['Pack', id, 2]]);
-  assert.equal(gh.find('Plan the trip').priority, 3);
+  assert.equal(gh.find('Plan the trip').at.impact, 73);
 });
 
 test('finishing keeps the row as history, with its steps, and Undo brings all of it back as it was', async () => {
@@ -192,10 +192,10 @@ test('two devices change the sheet at the same moment and both changes are kept'
   b.store.add({ content: 'From the laptop', labels: ['work'], day: TODAY });
   await quiet(b);
   a.store.add({ content: 'From the phone', labels: ['work'], day: TODAY });
-  a.store.update(a.get('Shared').id, { priority: 4 });
+  a.store.update(a.get('Shared').id, { at: { impact: 90 } });
   await quiet(a);
   assert.deepEqual(gh.open().map((x) => x.content).sort(), ['From the laptop', 'From the phone', 'Shared']);
-  assert.equal(gh.find('Shared').priority, 4);
+  assert.equal(gh.find('Shared').at.impact, 90);
   assert.ok(a.has('From the laptop'), 'and the phone shows the task from the laptop');
   assert.equal(a.store.trouble, null);
 });
@@ -453,7 +453,7 @@ test('a sheet without its columns, or with a short row, is refused with the row 
 
 test('a row typed into the sheet by hand becomes a task, and every device calls it the same', async () => {
   const gh = fakeGitHub();
-  gh.put('tasks.csv', 'Task,Status,Side,Place,Due,Id,Colour\nBuy milk,,personal,Do first,2026-12-24,,blue\nBuy milk,open,personal,,,,\n,,,,,,\n');
+  gh.put('tasks.csv', 'Task,Status,Side,Impact,Due,Id,Colour\nBuy milk,,personal,80,2026-12-24,,blue\nBuy milk,open,personal,,,,\n,,,,,,\n');
   const a = device(gh);
   await a.join();
   const b = device(gh);
@@ -461,7 +461,7 @@ test('a row typed into the sheet by hand becomes a task, and every device calls 
   assert.deepEqual(a.store.items.map((x) => x.id), b.store.items.map((x) => x.id));
   assert.equal(new Set(a.store.items.map((x) => x.id)).size, 2);
   const [milk] = a.store.items;
-  assert.deepEqual([milk.priority, milk.due.date, milk.labels], [4, TODAY, ['personal']]);
+  assert.deepEqual([milk.at, milk.due.date, milk.labels], [{ impact: 80 }, TODAY, ['personal']]);
   a.store.close(milk.id);
   await quiet(a);
   assert.match(gh.files.get('tasks.csv').text, /blue/, 'a column added by hand is kept');
@@ -501,7 +501,7 @@ test('finished tasks move to the file of their year, and none is lost on the way
   gh.edit((rows) => {
     for (let i = 0; i < 30; i += 1) {
       const at = i < 5 ? '2025-12-30T10:00:00.000Z' : i < 28 ? '2026-10-01T10:00:00.000Z' : '2026-12-20T10:00:00.000Z';
-      rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], priority: 1, added_at: at, updated_at: at, finished_at: at });
+      rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], added_at: at, updated_at: at, finished_at: at });
     }
   });
   const d = device(gh);
@@ -518,7 +518,7 @@ test('finished tasks move to the file of their year, and none is lost on the way
 test('when writing the year file fails, nothing leaves the sheet', async () => {
   const gh = fakeGitHub();
   gh.edit((rows) => {
-    for (let i = 0; i < 26; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], priority: 1, finished_at: '2026-10-01T10:00:00.000Z' });
+    for (let i = 0; i < 26; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], finished_at: '2026-10-01T10:00:00.000Z' });
   });
   gh.readOnly = true;
   const d = device(gh);
@@ -807,9 +807,9 @@ test('a device the older version left looking at the samples can be connected fo
 
 test('dates, times and words typed by hand are understood, and what is not goes to the notes', () => {
   const rows = [...fromCsv([
-    'Task,Status,Place,Due,Time,Deadline,Minutes,Notes,Id',
+    'Task,Status,Impact,Due,Time,Deadline,Minutes,Notes,Id',
     'A,,,2027-1-5,9:00,1/9/2027,30 min,,a',
-    'B,To do,do first,12/31/2026 2:30 PM,,,1.5 hours,,b',
+    'B,To do,72,12/31/2026 2:30 PM,,,1.5 hours,,b',
     'C,Complete,,,,,,,c',
     'D,waiting,soon,next week,9am,31/12/2026,a while,Mine,d',
     ',,,2026-12-30,,,,only a note,',
@@ -818,10 +818,10 @@ test('dates, times and words typed by hand are understood, and what is not goes 
   assert.equal(rows.length, 5);
   const [a, b, c, d, e] = rows;
   assert.deepEqual([a.due.date, a.deadline.date, a.duration.amount, a.description], ['2027-01-05T09:00:00', '2027-01-09', 30, '']);
-  assert.deepEqual([b.status, b.priority, b.due.date, b.duration.amount], ['open', 4, '2026-12-31T14:30:00', 90]);
+  assert.deepEqual([b.status, b.at, b.due.date, b.duration.amount], ['open', { impact: 72 }, '2026-12-31T14:30:00', 90]);
   assert.equal(c.status, 'done');
   assert.deepEqual([d.status, d.due], ['open', null]);
-  assert.equal(d.description, 'Mine\nStatus: waiting\nDue: next week\nTime: 9am\nDeadline: 31/12/2026\nMinutes: a while\nPlace: soon');
+  assert.equal(d.description, 'Mine\nStatus: waiting\nDue: next week\nTime: 9am\nDeadline: 31/12/2026\nMinutes: a while\nImpact: soon');
   assert.deepEqual([e.content, e.due.date, e.description], ['Untitled', '2026-12-30', 'only a note']);
   const text = toCsv(new Map(rows.map((t) => [t.id, t])));
   assert.equal(toCsv(fromCsv(text)), text, 'and it is said once, not again at every save');
@@ -839,7 +839,7 @@ test('a year file broken by hand holds up nothing, and one over 1 MB is still re
   for (const big of [false, true]) {
     const gh = fakeGitHub();
     gh.edit((rows) => {
-      for (let i = 0; i < 30; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], priority: 1, finished_at: '2026-10-01T10:00:00.000Z' });
+      for (let i = 0; i < 30; i += 1) rows.set(`f${i}`, { id: `f${i}`, content: `Finished ${i}`, status: 'done', checked: true, labels: [], finished_at: '2026-10-01T10:00:00.000Z' });
     });
     if (big) {
       gh.put('finished-2026.csv', toCsv(new Map([['old', { id: 'old', content: 'x'.repeat(9000), status: 'done', checked: true, finished_at: '2026-09-01T10:00:00.000Z' }]])));
@@ -883,7 +883,7 @@ test('the first start copies every open task from Todoist, whole, and changes no
   await d.sync();
   assert.deepEqual(gh.items.map((x) => x.content), ['Plan the trip', 'Pack', 'Pay rent', 'No date']);
   const row = gh.find('Plan the trip');
-  assert.deepEqual([row.id, row.due.date, row.labels, row.priority, row.duration.amount, row.deadline.date, row.description, row.why], [trip.id, `${TODAY}T09:00:00`, ['personal', 'deep'], 4, 45, '2027-01-10', 'Line one\nLine two', 'flights go up.']);
+  assert.deepEqual([row.id, row.due.date, row.labels, row.at, row.duration.amount, row.deadline.date, row.description, row.why], [trip.id, `${TODAY}T09:00:00`, ['personal', 'deep'], { urgent: 80, impact: 85, sure: 30 }, 45, '2027-01-10', 'Line one\nLine two', 'flights go up.']);
   assert.equal(gh.find('Pack').parent_id, trip.id);
   assert.equal(gh.find('Pay rent').comments, 'Ask about the heating');
   assert.match(d.store.log.map((l) => l.text).join(), /Copied 4 tasks from Todoist/);
@@ -959,9 +959,9 @@ test('changes the older version was still waiting to send are made in the sheet'
   await d.sync();
   assert.equal(d.store.outboxCount, 0);
   assert.deepEqual(gh.items.map((x) => x.content).sort(), ['Arrived but the answer was lost', 'Call Sam', 'Pay rent', 'Renamed', 'Typed offline']);
-  assert.equal(gh.find('Typed offline').priority, 3);
+  assert.equal(gh.find('Typed offline').at.impact, 75);
   assert.equal(gh.find('Pay rent').due.date, '2027-01-22');
-  assert.equal(gh.find('Call Sam').priority, 4);
+  assert.equal(gh.find('Call Sam').at.impact, 85);
 });
 
 test('a device with only a Todoist key keeps what is waiting until it is connected', async () => {
@@ -1091,7 +1091,7 @@ test('a task finished in Todoist after the copy is finished here too, unless it 
   const two = td.add('Two', { day: TODAY });
   const d = oldDevice(gh, td);
   await d.sync();
-  d.store.update('td2', { priority: 4 });
+  d.store.update('td2', { at: { impact: 85 } });
   await quiet(d);
   td.finish(one, '2026-12-24T18:00:00.000000Z');
   td.finish(two, '2026-12-17T18:00:00.000000Z');

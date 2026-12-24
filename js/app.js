@@ -1,5 +1,5 @@
 import {
-  LABEL, PLACE, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
+  LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
   formatMinutes, autoMode, nextBoundary, derive, audit, reentry, waitingWho, waitingSince, dueFor,
   selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
@@ -1050,12 +1050,11 @@ function go(view, { push = true } = {}) {
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const clipped = (s, most = 90) => (s.length > most ? `${s.slice(0, most - 1)}…` : s);
 
-// Where a filed thing went, in a few words: Work · Do first · today · 3 steps.
+// Where a filed thing went, in a few words: Work · today · 3 steps.
 function filedPlace(row) {
   const bits = [cap(row.area)];
   if (row.thought) bits.push('A thought', `back ${relativeDay(row.day, model.today)}`);
   else {
-    bits.push(PLACE[row.priority] || PLACE[1]);
     bits.push(row.day ? `${relativeDay(row.day, model.today)}${row.time ? ` ${row.time}` : ''}` : 'no date');
     if (row.children.length) bits.push(plural(row.children.length, 'step'));
     if (row.labels.includes(LABEL.deep)) bits.push(`Deep work${row.minutes ? `, ${formatMinutes(row.minutes)}` : ''}`);
@@ -1082,9 +1081,8 @@ function receiptHtml(entry) {
       </li>`;
   }).filter(Boolean);
   if (!lines.length) return '';
-  const lowered = entry.undo && entry.undo.lowered.length ? `<p class="fine">Moved down one place to make room: ${entry.undo.lowered.map((l) => esc(l.title)).join(', ')}</p>` : '';
   const sorted = entry.lines.some((l) => l.type !== 'change');
-  return `<ul class="plain receipt">${lines.join('')}</ul>${lowered}
+  return `<ul class="plain receipt">${lines.join('')}</ul>
     ${sorted ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
 }
 
@@ -1343,6 +1341,8 @@ function fixHtml() {
     <fieldset class="lengths"><legend>${legend}</legend>
       ${options.map(([value, label, on]) => `<label><input type="radio" name="${name}" value="${value}" ${on ? 'checked' : ''}><span>${label}</span></label>`).join('')}
     </fieldset>`;
+  const slide = (name, legend, value, from, to) => `
+    <label class="slide"><span>${legend}</span><input type="range" name="${name}" min="0" max="100" value="${value}"><small>${from}</small><small>${to}</small></label>`;
   const t = model.today;
   const days = row.thought
     ? [[7, 'Next week'], [21, 'In 3 weeks'], [60, 'In 2 months']]
@@ -1354,7 +1354,7 @@ function fixHtml() {
       <form id="fix-form" class="stack">
         ${pick('side', 'Side', [['work', 'Work', row.area === 'work'], ['personal', 'Personal', row.area === 'personal']])}
         ${pick('thought', 'What it is', [['no', 'To do', !row.thought], ['yes', 'A thought for later', row.thought]])}
-        ${row.thought ? '' : pick('priority', 'Where it ranks', [4, 3, 2, 1].map((p) => [p, PLACE[p], row.priority === p]))}
+        ${row.thought ? '' : `${slide('impact', 'How much it matters', row.point.impact, 'a little', 'a lot')}${slide('urgent', 'How soon', row.urgent, 'whenever', 'right now')}`}
         ${pick('day', row.thought ? 'Look at it again' : 'When', days.map(([n, label]) => [n, label, row.day === addDays(t, n)]))}
         <label class="pick">Another day<input type="date" name="date" min="${t}" value="${esc(row.day || '')}"></label>
       </form>
@@ -2246,13 +2246,14 @@ document.addEventListener('change', (e) => {
     const patch = {
       side: { side: value },
       thought: { thought: value === 'yes' },
-      priority: { priority: Number(value) },
+      impact: { impact: Number(value) },
+      urgent: { urgent: Number(value) },
       day: { day: addDays(model.today, Number(value)) },
       date: value ? { day: value } : {},
     }[name] || {};
     sorter.fix(ui.fix.entry, ui.fix.id, patch);
     render();
-    const again = document.querySelector(name === 'date' ? '#fix-form [name="date"]' : `#fix-form [name="${name}"]:checked`);
+    const again = document.querySelector(['date', 'impact', 'urgent'].includes(name) ? `#fix-form [name="${name}"]` : `#fix-form [name="${name}"]:checked`);
     if (again) again.focus();
   } else if (e.target.id === 'pick-day' && e.target.value) {
     const id = e.target.dataset.id;
