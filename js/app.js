@@ -14,6 +14,8 @@ import { createSorter, placeText } from './triage.js';
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
+const coarse = () => window.matchMedia('(pointer: coarse)').matches; // a finger, so a keyboard on the screen
+const NO_VOICE = 'keel.novoice';
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // Task text can hold links and bold. Everything else is shown as plain text.
@@ -76,7 +78,7 @@ const ui = {
   asked: new Set(), // questions that already popped up once
   told: new Set(), // thoughts whose place was already said in a short message
   addDraft: '', // the words in the Add box on the lists
-  noVoice: false, // this browser has said that it cannot listen
+  noVoice: Date.now() - Number(localStorage.getItem(NO_VOICE) || 0) < 7 * 86400000, // this browser has said that it cannot listen
   fix: null, // the filed thing being put right
   allLessons: false,
   restOpen: false,
@@ -757,7 +759,6 @@ function todoistHtml() {
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 let hearing = null; // the speech recogniser while it listens
 let talk = { done: false, base: '' }; // one stretch of talking on Home
-const PENCIL = '<svg class="pencil" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></svg>';
 const LIST = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>';
 const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
 
@@ -799,7 +800,7 @@ function closeClaude() {
 function focusClaude() {
   const c = ui.claude;
   if (!c) return;
-  const touch = window.matchMedia('(pointer: coarse)').matches;
+  const touch = coarse();
   const el = c.phase === 'setup' ? $('#claude-key') : c.phase === 'plan' ? $('#claude-apply') : c.phase === 'ask' && !touch ? $('#claude-text') : null;
   if (el && !(touch && c.phase === 'setup')) el.focus();
 }
@@ -1126,25 +1127,35 @@ function homeAfter() {
   return parts.join('');
 }
 
-const goInner = () => (ui.talking ? `${MIC}<span>Listening</span>` : 'Làm Gì');
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
   const pill = store.trouble || model.audit.homeless.length ? statusPill() : '';
   return `${pill}<button class="home-list" data-act="view" data-view="now" aria-label="My list" title="My list">${LIST}</button>`;
 };
 
-// The one tap on Home: it listens right away. Where the browser cannot listen, it gets ready to type,
-// and the keyboard of a phone has a microphone of its own.
+// The one button on Home does the next thing: talk while the page is empty, save once there are words.
+// Where the browser cannot listen it is only there to save: the keyboard of a phone has a microphone of its own.
 function homeGo() {
-  if (!Speech || ui.noVoice) {
-    $('#dump').focus();
+  if (!ui.talking && ui.dump.trim()) {
+    sendDump();
     return;
   }
-  if (window.matchMedia('(pointer: coarse)').matches) $('#dump').blur(); // the keyboard makes way for talking
+  if (!ui.talking && coarse()) $('#dump').blur(); // the keyboard makes way for talking
   dumpTalk();
 }
-// While the box has the cursor on a phone, Home is drawn smaller. A tap on a button must not take the cursor
-// away first: everything would move under the finger and the tap would miss.
+function goButton() {
+  const el = $('#home-go');
+  if (!el) return;
+  const state = ui.talking ? 'listening' : ui.dump.trim() ? 'save' : 'talk';
+  el.hidden = state === 'talk' && (!Speech || ui.noVoice);
+  if (el.dataset.state === state) return;
+  el.dataset.state = state;
+  el.innerHTML = state === 'save' ? 'Save' : MIC;
+  el.setAttribute('aria-label', { talk: 'Talk', listening: 'Stop and save', save: 'Save' }[state]);
+  $('#dump').placeholder = ui.talking ? 'Listening' : 'Làm gì?';
+}
+// While the keyboard of a phone is up, the button sits above it. A tap on a button must not take the cursor away
+// first: the keyboard would close, everything would move under the finger and the tap would miss.
 document.addEventListener('mousedown', (e) => {
   if (e.target.closest('.home button') && document.activeElement && document.activeElement.id === 'dump') e.preventDefault();
 });
@@ -1155,15 +1166,11 @@ function viewHome() {
       <header class="home-bar" id="home-top">${homeTop()}</header>
       <main id="main">
         <form id="dump-form" autocomplete="off">
-          <button type="button" id="home-go" data-act="home-go">${goInner()}</button>
-          <div class="home-line">
-            ${PENCIL}
-            <textarea id="dump" rows="1" aria-label="What’s on your mind?" enterkeyhint="send" autocapitalize="sentences"></textarea>
-            <button class="primary" type="submit">Save</button>
-          </div>
+          <textarea id="dump" rows="1" placeholder="Làm gì?" aria-label="Làm gì? What’s on your mind" enterkeyhint="send" autocapitalize="sentences"></textarea>
         </form>
         <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
       </main>
+      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button></div>
     </div>`;
 }
 
@@ -1179,18 +1186,21 @@ function patchHome() {
   };
   put('#home-top', homeTop());
   put('#home-after', homeAfter());
-  $('#home-go').classList.toggle('is-on', ui.talking);
-  $('#home-go').setAttribute('aria-pressed', String(ui.talking));
-  put('#home-go', goInner());
+  goButton();
 }
 
 // The box grows with what is in it.
 function fitDump() {
   const el = $('#dump');
   if (!el) return;
+  const page = $('#main');
+  const at = page.scrollTop;
+  el.classList.toggle('is-long', el.value.length > 110); // a long thought is written smaller, so more of it stays in sight
   el.style.height = 'auto';
   el.style.height = `${el.scrollHeight}px`;
-  el.closest('form').classList.toggle('has-words', Boolean(el.value.trim()));
+  // Follow the words down the page, unless something in the middle is being changed.
+  page.scrollTop = el.selectionEnd === el.value.length ? Math.max(at, el.offsetTop + el.offsetHeight - page.clientHeight) : at;
+  goButton();
 }
 // The draft is kept on the device too, so closing the app halfway through a thought does not lose it.
 const DRAFT = 'keel.dump';
@@ -1262,7 +1272,10 @@ function dumpTalk() {
           end('');
           return;
         }
-        if (code === 'service-not-allowed') ui.noVoice = true;
+        if (code === 'service-not-allowed') {
+          ui.noVoice = true;
+          localStorage.setItem(NO_VOICE, String(Date.now())); // asked again in a week
+        }
         end(MIC_PROBLEMS[code] || 'Voice did not work this time. You can still type.');
         return;
       }
@@ -1299,7 +1312,7 @@ function popQuestion() {
   ui.asked.add(entry.id);
   ui.ask = entry.id;
   // On a touch screen the keyboard would cover the answers.
-  if (window.matchMedia('(pointer: coarse)').matches && document.activeElement) document.activeElement.blur();
+  if (coarse() && document.activeElement) document.activeElement.blur();
 }
 
 function askHtml() {
@@ -1734,6 +1747,7 @@ function render({ background = false } = {}) {
   compute();
   document.body.dataset.mode = model.mode;
   document.body.dataset.view = ui.view;
+  $('meta[name="theme-color"]').content = ui.view === 'home' ? '#FFFFFF' : '#E6ECF2';
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
   if ($('#capture')) ui.addDraft = $('#capture').value;
@@ -1746,8 +1760,7 @@ function render({ background = false } = {}) {
     if (!$('#dump')) {
       app.innerHTML = viewHome();
       setDump(ui.dump);
-      // With a real keyboard there is nothing to tap first. On a phone this would bring its keyboard up unasked.
-      if (!over && window.matchMedia('(hover: hover) and (pointer: fine)').matches) $('#dump').focus({ preventScroll: true });
+      if (!over) $('#dump').focus({ preventScroll: true }); // ready to type. A phone may hold its keyboard back until the first touch
     }
     patchHome();
   }
@@ -1776,6 +1789,18 @@ function render({ background = false } = {}) {
 }
 
 // ---------- events ----------
+
+// A phone does not let a page bring up the keyboard by itself, so the first touch anywhere on Home does it.
+// Where the box already has the cursor but no keyboard came, the cursor is taken off and put back within the touch.
+let held = false;
+document.addEventListener('pointerdown', () => {
+  held = coarse() && Boolean(document.activeElement) && document.activeElement.id === 'dump' && !document.documentElement.classList.contains('kb-up');
+});
+document.addEventListener('click', (e) => {
+  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a') || ui.talking || String(window.getSelection())) return;
+  if (held) $('#dump').blur();
+  $('#dump').focus();
+});
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
@@ -2346,6 +2371,30 @@ async function start() {
 //   while the app is on screen.
 let lastLook = 0;
 let leftAt = 0; // when the app was last put away
+
+// How much of the screen the keyboard covers, so Home ends right above it. Some phones make the page
+// shorter by themselves, others lay the keyboard over it.
+let tallest = 0;
+let wide = 0;
+function fitScreen() {
+  const seen = window.visualViewport;
+  const root = document.documentElement;
+  if (!seen || seen.scale > 1.01) return; // zoomed in: leave everything where it is
+  if (window.innerWidth !== wide) {
+    wide = window.innerWidth;
+    tallest = 0;
+  }
+  tallest = Math.max(tallest, window.innerHeight, seen.height);
+  root.style.setProperty('--seen-top', `${Math.max(0, seen.offsetTop)}px`);
+  root.style.setProperty('--kb', `${Math.max(0, window.innerHeight - seen.height - seen.offsetTop)}px`);
+  root.classList.toggle('kb-up', tallest - seen.height > 120);
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', fitScreen);
+  window.visualViewport.addEventListener('scroll', fitScreen);
+  fitScreen();
+}
+
 function look() {
   if (!store.signedIn) return;
   // Back after a while: a new visit, so Home starts clean.
@@ -2355,6 +2404,7 @@ function look() {
     render({ background: true });
   }
   leftAt = 0;
+  if ($('#dump') && !$('#overlay').innerHTML && !ui.talking) $('#dump').focus({ preventScroll: true });
   lastLook = Date.now();
   store.refresh().then(() => {
     checkWelcome();

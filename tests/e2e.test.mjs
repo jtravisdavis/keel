@@ -1720,7 +1720,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
   assert.equal(await page.locator('.tabs').count(), 0);
   assert.equal(await page.locator('.pill').count(), 0, 'nothing else asks for attention');
-  assert.equal(await page.locator('.home button:visible').count(), 2, 'Làm Gì and the way to the lists');
+  assert.equal(await page.locator('.home button:visible').count(), 2, 'the round button and the way to the lists');
 
   await page.fill('#dump', 'plan the team retreat, rooms go early. also learn to bake someday');
   await page.press('#dump', 'Enter');
@@ -1743,7 +1743,7 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   assert.match(await page.locator('.thoughts').innerText(), /Thoughts kept for later[\s\S]*Learn to bake/);
   await page.goBack();
   await page.goBack();
-  await page.waitForSelector('#home-go');
+  await page.waitForSelector('#dump');
   assert.equal(await page.locator('.receipt').count(), 0, 'Home is empty again');
   assert.deepEqual(errors, []);
   await ctx.close();
@@ -1879,7 +1879,7 @@ test('talking on Home carries on through a pause and saves when the person is do
   // A phone that will not listen again after a pause: what was said is saved, with no error.
   await page.evaluate(() => { window.__say = ['only this much', 'BLOCKED']; });
   await page.click('#home-go');
-  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#home-go').getAttribute('aria-pressed') === 'false');
+  await page.waitForFunction(() => document.querySelector('#dump').value === '' && document.querySelector('#home-go').dataset.state === 'talk');
   assert.equal(await page.locator('#dump-error').count(), 0);
   await settle(page);
   assert.match(asks(claude)[1].body.messages[0].content, /only this much/);
@@ -1888,12 +1888,12 @@ test('talking on Home carries on through a pause and saves when the person is do
   await page.click('#home-go');
   await page.waitForSelector('#dump-error');
   assert.match(await page.locator('#dump-error').innerText(), /microphone is blocked/);
-  assert.equal(await page.locator('#home-go').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('#home-go').getAttribute('data-state'), 'talk');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('the first page says only Làm Gì: one tap listens, stopping talking saves it, and typing needs no tap', async () => {
+test('the first page asks only Làm gì?: typing needs no tap, and one tap listens and saves when the talking stops', async () => {
   const api = fakeSheet();
   const speech = `
     window.__say = ['call the bank', ''];
@@ -1910,8 +1910,9 @@ test('the first page says only Làm Gì: one tap listens, stopping talking saves
       abort() {}
     };`;
   const { ctx, page, errors } = await open(api, { init: speech, view: 'home' });
-  assert.equal((await page.locator('body').innerText()).trim(), 'Làm Gì', 'no other words');
-  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'with a real keyboard it is ready to type');
+  assert.equal((await page.locator('body').innerText()).trim(), '', 'no other words');
+  assert.equal(await page.locator('#dump').getAttribute('placeholder'), 'Làm gì?');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump', 'ready to type');
 
   // One tap, talk, stop talking: saved. There is no second tap.
   await page.click('#home-go');
@@ -1919,37 +1920,60 @@ test('the first page says only Làm Gì: one tap listens, stopping talking saves
   await settle(page);
   assert.deepEqual(api.items.map((t) => t.content), ['call the bank']);
 
-  // Typing goes into the line wherever the cursor was, with no letter lost.
+  // Typing goes onto the page wherever the cursor was, with no letter lost, and the button turns into Save.
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.type('buy soap');
   assert.equal(await page.inputValue('#dump'), 'buy soap');
-  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#home-go').innerText(), 'Save');
+  await page.click('#home-go');
   await settle(page);
   assert.deepEqual(api.items.map((t) => t.content), ['call the bank', 'buy soap']);
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('on a phone one tap is enough: nothing moves away under the finger while the keyboard is up', async () => {
+// A phone that lays its keyboard over the page, as an iPhone does, and brings it up only for a touch.
+const PHONE_KEYBOARD = `
+  const seen = new EventTarget();
+  Object.assign(seen, { height: 844, width: 390, offsetTop: 0, scale: 1 });
+  Object.defineProperty(window, 'visualViewport', { value: seen });
+  let touched = false;
+  const set = (h) => { if (seen.height !== h) { seen.height = h; seen.dispatchEvent(new Event('resize')); } };
+  addEventListener('pointerdown', () => { touched = true; setTimeout(() => { touched = false; }, 400); }, true);
+  addEventListener('focusin', (e) => { if (touched && e.target.id === 'dump') set(508); });
+  addEventListener('focusout', () => set(844));`;
+
+test('on a phone the first touch anywhere brings the keyboard, and the button sits right above it', async () => {
   const api = fakeSheet();
   const speech = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
     start() { window.__starts = (window.__starts || 0) + 1; }
     stop() { this.onend(); }
     abort() {}
   };`;
-  const { ctx, page, errors } = await open(api, { init: speech, view: 'home', touch: true });
+  const { ctx, page, errors } = await open(api, { init: PHONE_KEYBOARD + speech, view: 'home', touch: true });
   const focus = () => page.evaluate(() => document.activeElement.id);
-  assert.notEqual(await focus(), 'dump', 'the keyboard does not come up unasked');
-  await page.tap('#dump');
+  const button = () => page.evaluate(() => Math.round(document.querySelector('#home-go').getBoundingClientRect().bottom));
+  const keyboard = () => page.evaluate(() => window.visualViewport.height === 508);
+  await page.reload(); // opened again: nothing has been touched yet
+  await page.waitForSelector('#dump');
+  assert.equal(await focus(), 'dump');
+  assert.equal(await keyboard(), false);
+  await page.touchscreen.tap(200, 420); // the empty middle of the page
+  assert.equal(await keyboard(), true);
+  assert.equal(await focus(), 'dump');
+  const at = await button();
+  assert.ok(at <= 508 && at > 470, `right above the keyboard: ${at}`);
   await page.keyboard.type('buy soap');
-  await page.tap('.home-line .primary');
+  await page.tap('#home-go');
   await settle(page);
   assert.deepEqual(api.items.map((t) => t.content), ['buy soap']);
-  assert.equal(await focus(), 'dump', 'ready for the next one');
+  assert.equal(await page.inputValue('#dump'), '');
+  assert.equal(await keyboard(), true, 'ready for the next one');
   // The button listens, and the keyboard makes way.
   await page.tap('#home-go');
   assert.equal(await page.evaluate(() => window.__starts), 1);
-  assert.notEqual(await focus(), 'dump');
+  assert.equal(await keyboard(), false);
+  assert.ok(await button() > 700);
   await page.tap('#home-go');
   await page.tap('#dump');
   await page.tap('[data-act="claude-connect"]');
@@ -1958,23 +1982,42 @@ test('on a phone one tap is enough: nothing moves away under the finger while th
   await ctx.close();
 });
 
-test('where the browser cannot listen, the button gets ready to type instead', async () => {
+test('a long thought stays in sight above the button while it is written', async () => {
+  const api = fakeSheet();
+  const { ctx, page, errors } = await open(api, { init: PHONE_KEYBOARD, view: 'home', touch: true });
+  await page.tap('#dump');
+  await page.keyboard.type('one more thing about the retreat '.repeat(16));
+  const r = await page.evaluate(() => {
+    const box = document.querySelector('#dump').getBoundingClientRect();
+    const main = document.querySelector('.home main').getBoundingClientRect();
+    return { below: Math.round(box.bottom - main.bottom), scrolled: document.querySelector('.home main').scrollTop > 0, foot: Math.round(document.querySelector('#home-go').getBoundingClientRect().bottom) };
+  });
+  assert.ok(r.below <= 0, `the last line is in sight: ${r.below}`);
+  assert.equal(r.scrolled, true);
+  assert.ok(r.foot <= 508);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('where the browser cannot listen, there is no button until there is something to save', async () => {
   const api = fakeSheet();
   const refuses = `window.SpeechRecognition = window.webkitSpeechRecognition = class {
     start() { window.__starts = (window.__starts || 0) + 1; setTimeout(() => { this.onerror({ error: 'service-not-allowed' }); this.onend(); }, 30); }
     stop() {}
     abort() {}
   };`;
-  for (const init of ['delete window.SpeechRecognition; delete window.webkitSpeechRecognition; window.SpeechRecognition = window.webkitSpeechRecognition = undefined;', refuses]) {
+  for (const init of ['window.SpeechRecognition = window.webkitSpeechRecognition = undefined;', refuses]) {
     const { ctx, page, errors } = await open(api, { init, view: 'home' });
     if (init === refuses) {
       await page.click('#home-go');
       assert.match(await page.locator('#dump-error').innerText(), /not available in this browser/);
     }
-    await page.evaluate(() => document.activeElement.blur());
-    await page.click('#home-go');
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
-    assert.equal(await page.evaluate(() => window.__starts || 0), init === refuses ? 1 : 0, 'it is not asked again');
+    assert.equal(await page.locator('#home-go').isVisible(), false);
+    await page.reload();
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('#home-go').isVisible(), false, 'it is remembered');
+    await page.keyboard.type('x');
+    assert.equal(await page.locator('#home-go').innerText(), 'Save');
     assert.deepEqual(errors, []);
     await ctx.close();
   }
@@ -2028,7 +2071,7 @@ test('with no connection a thought is kept, survives a reload, and is sorted onc
   await page.press('#dump', 'Enter');
   await page.waitForFunction(() => /sorted when you are back online/.test(document.querySelector('#home-after').innerText), null, { timeout: 20000 });
   await page.reload();
-  await page.waitForSelector('#home-go');
+  await page.waitForSelector('#dump');
   api.offline = false;
   claude.offline = false;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -2109,8 +2152,7 @@ test('typing takes over from talking, and half-typed words survive a visit to Ho
   await page.fill('#dump', 'call Lan about the invoice');
   await page.evaluate(() => window.__rec.onresult({ results: [[{ transcript: 'call lamb tonight' }]] }));
   assert.equal(await page.inputValue('#dump'), 'call Lan about the invoice');
-  assert.equal(await page.locator('#home-go').getAttribute('aria-pressed'), 'false');
-  assert.equal(await page.locator('.home-line .primary').isVisible(), true);
+  assert.equal(await page.locator('#home-go').innerText(), 'Save');
 
   await page.click('.home-list');
   await page.fill('#capture', 'half a thought');
@@ -2131,7 +2173,7 @@ test('a second window open on the same device does not file a thought again', as
   await page.press('#dump', 'Enter');
   const second = await ctx.newPage();
   await second.goto(base);
-  await second.waitForSelector('#home-go');
+  await second.waitForSelector('#dump');
   await page.waitForSelector('.receipt');
   await settle(page);
   await second.waitForTimeout(1200);

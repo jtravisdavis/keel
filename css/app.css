@@ -658,22 +658,27 @@ section > p { max-width: 34rem; }
 .lengths input:checked + span { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .lengths input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* ---------- Home: one button to talk, one line to type ---------- */
+/* ---------- Home: a blank page, and one button above the keyboard ---------- */
 
+body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 .home {
+  position: fixed;
+  top: var(--seen-top, 0px);
+  right: 0;
+  bottom: var(--kb, 0px);
+  left: 0;
   display: flex;
   flex-direction: column;
-  max-width: 34rem;
-  min-height: 100dvh;
+  max-width: 44rem;
   margin: 0 auto;
-  padding: 0 1.25rem calc(2rem + env(safe-area-inset-bottom));
 }
 .home-bar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 0.75rem;
-  padding: calc(0.75rem + env(safe-area-inset-top)) 0 0.75rem;
+  padding: calc(0.6rem + env(safe-area-inset-top)) 1.1rem 0 1.6rem;
 }
 .home-bar .pill { margin-right: auto; }
 .home-list {
@@ -681,71 +686,57 @@ section > p { max-width: 34rem; }
   place-items: center;
   width: 2.75rem;
   height: 2.75rem;
-  border-radius: 50%;
-  background: var(--wash);
-  color: var(--accent);
-}
-.home main { padding-top: 14dvh; }
-#home-go {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.6rem;
-  width: min(62vw, 42dvh, 17rem);
-  aspect-ratio: 1;
-  margin: 0 auto;
-  border-radius: 50%;
-  background: var(--accent);
-  color: var(--accent-ink);
-  font: 700 min(11vw, 7.5dvh, 3.1rem)/1.2 var(--display);
-  letter-spacing: -0.03em;
-  text-align: center;
-}
-#home-go.is-on {
-  background: var(--wash);
-  color: var(--accent);
-  box-shadow: inset 0 0 0 3px var(--accent);
-  font-size: 1.4rem;
-  letter-spacing: 0;
-}
-#home-go .mic { width: 2.6rem; height: 2.6rem; }
-.home-line {
-  display: flex;
-  align-items: flex-end;
-  gap: 0.7rem;
-  margin-top: 2.25rem;
-  padding: 0.35rem 0.45rem 0.35rem 1rem;
-  border: 1.5px solid var(--muted);
-  border-radius: 1.6rem;
   color: var(--muted);
-  cursor: text;
 }
-.home-line:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.pencil { flex: none; align-self: flex-start; margin-top: 0.72rem; }
-#dump {
+.home main {
   flex: 1;
-  min-width: 0;
-  max-height: 36dvh;
-  padding: 0.5rem 0;
+  min-height: 0;
+  padding: 0.75rem 1.6rem 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  cursor: text;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (pointer: coarse) {
+  .home main { cursor: pointer; } /* without this an iPhone does not report a touch on the empty page */
+}
+#dump {
+  display: block;
+  width: 100%;
+  padding: 0;
   border: 0;
   background: none;
   color: var(--ink);
-  font: 400 1.2rem/1.45 var(--text);
+  caret-color: var(--accent);
+  font: 500 clamp(1.8rem, 9.2vw, 2.25rem)/1.28 var(--text);
+  letter-spacing: -0.015em;
   resize: none;
-  overflow-y: auto;
+  overflow: hidden;
 }
+#dump.is-long { font-size: 1.5rem; }
 #dump:focus { outline: none; }
-/* Save is there once there is something to save, and not while it is still listening. */
-.home-line .primary { flex: none; visibility: hidden; min-height: 2.75rem; padding: 0 1.1rem; border-radius: 1.3rem; }
-.has-words .home-line .primary { visibility: visible; }
-#home-go.is-on ~ .home-line .primary { visibility: hidden; }
-/* On a phone the keyboard takes half the screen: make room, so the line and what comes under it stay in sight. */
-@media (pointer: coarse) {
-  .home:has(#dump:focus) main { padding-top: 0; }
-  .home:has(#dump:focus) #home-go { width: 6.5rem; font-size: 1.25rem; }
-  .home:has(#dump:focus) .home-line { margin-top: 1.25rem; }
+#dump::placeholder { color: color-mix(in srgb, var(--muted) 78%, var(--bg)); opacity: 1; }
+.home-foot {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
 }
+.kb-up .home-foot { padding-bottom: 0.85rem; }
+#home-go {
+  display: grid;
+  place-items: center;
+  width: 6rem;
+  height: 6rem;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: 700 1.5rem/1.2 var(--display);
+  letter-spacing: -0.03em;
+}
+#home-go[hidden] { display: none; }
+#home-go .mic { width: 2.2rem; height: 2.2rem; }
+#home-go[data-state='listening'] { background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 3px var(--accent); }
 
 .home-after { margin-top: 1.75rem; }
 .home-note { display: flex; align-items: center; gap: 0.7rem; color: var(--muted); }
@@ -786,7 +777,7 @@ section > p { max-width: 34rem; }
 .next-step { overflow-wrap: anywhere; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .claude-mark.is-busy, #home-go.is-on .mic { animation: breathe 1.4s ease-in-out infinite; }
+  .claude-mark.is-busy, #home-go[data-state='listening'] .mic { animation: breathe 1.4s ease-in-out infinite; }
 }
 
 /* ---------- Tell Claude ---------- */
@@ -895,8 +886,8 @@ section > p { max-width: 34rem; }
 }
 .toast button { color: var(--bg); font-weight: 700; text-decoration: underline; text-underline-offset: 0.18em; }
 
-/* Home has no bars at the bottom to stay clear of. */
-body[data-view='home'] #toast { bottom: calc(1.25rem + env(safe-area-inset-bottom)); }
+/* On Home it stays clear of the button and the keyboard. */
+body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + env(safe-area-inset-bottom)); }
 
 /* ---------- first visit ---------- */
 
