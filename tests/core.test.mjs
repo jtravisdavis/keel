@@ -110,7 +110,7 @@ test('a subtask whose parent was finished does not vanish', () => {
   assert.equal(audit(rows, TODAY).ok, true);
 });
 
-test('ranking: what matters and is urgent, then hard deadlines, then people waiting, then carried', () => {
+test('ranking: what is about to be lost, then what matters and is urgent, then people waiting, then carried', () => {
   const items = [
     task('Tidy notes', { day: TODAY }),
     task('Carried a while', { day: addDays(TODAY, -4) }),
@@ -120,7 +120,7 @@ test('ranking: what matters and is urgent, then hard deadlines, then people wait
   ];
   const rows = derive(items, TODAY);
   const order = selectNow(rows, 'all');
-  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Placed by Claude', 'Survey', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
+  assert.deepEqual([...order.top, ...order.rest].map((r) => r.content), ['Survey', 'Placed by Claude', 'Reply to Dana', 'Carried a while', 'Tidy notes']);
   assert.equal(order.top.length, 3, 'never more than three on top');
 });
 

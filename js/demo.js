@@ -25,6 +25,10 @@ function fixtures() {
       at: o.at ? { focus: 25, act: 95, work: 90, weight: 40, sure: 80, ...o.at, on: d(o.added || 0) } : null,
       parent_id: o.parent || null,
       why: o.why || '',
+      step: o.step || '',
+      step_minutes: o.stepMinutes || 0,
+      bundle: o.bundle || '',
+      fixed: Boolean(o.fixed),
       status: 'open',
       checked: false,
       added_at: iso(o.added === undefined ? -6 : o.added),
@@ -35,18 +39,18 @@ function fixtures() {
   };
 
   // work, due now
-  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.', at: { urgent: 84, impact: 72 } });
+  task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.', step: 'Check your calendar for Mar 4 to 7', stepMinutes: 3, at: { urgent: 84, impact: 72, loss: 55, clock: 'slope' } });
   task('Fill in the mid-year survey', { day: 0, deadline: 2, labels: ['work'], minutes: 15, added: -2 });
   task('Message Priya to confirm the start date for the new hire', { day: -1, labels: ['work'], added: -4 });
-  task('Send the venue shortlist to the planning team', { day: -4, labels: ['work'], added: -9 });
+  task('Send the venue shortlist to the planning team', { day: -4, labels: ['work'], added: -9, bundle: 'March gathering', step: 'Pick the three best venues' });
   task('RSVP to the regional leads lunch', { day: 0, labels: ['work'], minutes: 5 });
   task('Email Marco the chapter link', { day: 0, labels: ['work'], minutes: 5, description: 'Draft is ready. Link: [the chapter](https://example.org/chapter)' });
-  task('Book flights for the March gathering', { day: 0, labels: ['work'], description: 'Dates are fixed: Mar 8 to 12. Morning flight if possible.' });
+  task('Book flights for the March gathering', { day: 0, labels: ['work'], bundle: 'March gathering', step: 'Look up morning flights for Mar 8', stepMinutes: 5, description: 'Dates are fixed: Mar 8 to 12. Morning flight if possible.' });
   task('Weekly review: open Planning and say "weekly review"', { day: 0, labels: ['work', 'claude'], minutes: 30 });
 
   // deep work
-  task('Write the annual report for the board', { day: 0, labels: ['work', 'deep'], minutes: 120, deadline: 9, description: 'What happened in each region, what is next, and what it costs.' });
-  task('Draft training outlines for day 1 and day 2', { day: 3, labels: ['work', 'deep'], minutes: 90 });
+  task('Write the annual report for the board', { day: 0, labels: ['work', 'deep'], minutes: 120, deadline: 9, step: 'Open last year’s report and copy its headings', stepMinutes: 5, description: 'What happened in each region, what is next, and what it costs.' });
+  task('Draft training outlines for day 1 and day 2', { day: 3, labels: ['work', 'deep'], minutes: 90, bundle: 'March gathering', step: 'Write down what people should be able to do after day 1' });
   task('Plan next year: step 4 (open Strategy, say "step 4")', { day: 6, time: '09:00', labels: ['work', 'deep'], minutes: 60 });
 
   // waiting on someone
@@ -56,7 +60,7 @@ function fixtures() {
 
   // personal
   task('Pay rent', { day: 0, every: 'every 22nd', labels: ['personal'] });
-  task('Book a dentist appointment', { day: -2, labels: ['personal'], added: -12 });
+  task('Book a dentist appointment', { day: -2, labels: ['personal'], added: -12, step: 'Find the dentist’s number', stepMinutes: 2 });
   task('Review last month of finances', { day: 0, every: 'every month', labels: ['personal'], minutes: 30 });
   const bday = task("Alex's birthday", { day: 40, every: 'every year', labels: ['personal'] });
   task('Vinyl record', { parent: bday.id });
@@ -65,10 +69,10 @@ function fixtures() {
   task('Pickup laundry', { day: 0, added: -0.3 });
 
   // ahead
-  task('Send figures and a story to the designer for the quarterly report', { day: 1, labels: ['work'] });
+  task('Send figures and a story to the designer for the quarterly report', { day: 1, labels: ['work'], bundle: 'Quarterly report', step: 'Copy last quarter’s figures into a new page' });
   task('Schedule the monthly call with the Lisbon team', { day: 2, every: 'every 10th', labels: ['work'] });
-  task('Review the designer draft of the quarterly report', { day: 8, labels: ['work'] });
-  task('Send the quarterly report to members', { day: 15, deadline: 19, labels: ['work'] });
+  task('Review the designer draft of the quarterly report', { day: 8, labels: ['work'], bundle: 'Quarterly report' });
+  task('Send the quarterly report to members', { day: 15, deadline: 19, labels: ['work'], bundle: 'Quarterly report' });
   task('Cancel the virtual office subscription before it renews', { day: 20, labels: ['personal'] });
   task('Reach out to Jordan (monthly catch-up)', { day: 12, every: 'every month', labels: ['personal'] });
   task('Check investments', { day: 28, every: 'every month', labels: ['personal'] });

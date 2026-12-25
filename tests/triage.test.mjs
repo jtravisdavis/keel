@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createSorter, readSorted, sortRequest, placeText, SORT_SCHEMA, PLACE_SCHEMA, SORT_INSTRUCTIONS } from '../js/triage.js';
 import { derive, dayString, addDays, audit, selectNow, selectAhead, selectThoughts, LABEL } from '../js/core.js';
 import { AssistantError } from '../js/assistant.js';
+import { applyOp } from '../js/sheet.js';
 
 const TODAY = dayString(new Date());
 const day = (n) => addDays(TODAY, n);
@@ -24,7 +25,7 @@ function fakeStore(seed = []) {
   const lessons = [];
   const ops = [];
   const put = (o) => {
-    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.repeat || '', is_recurring: Boolean(o.repeat) } : null, why: o.why || '',
+    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], step: o.step || '', step_minutes: o.stepMinutes || 0, bundle: o.bundle || '', fixed: Boolean(o.fixed), due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.repeat || '', is_recurring: Boolean(o.repeat) } : null, why: o.why || '',
       deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null, at: o.at || null, parent_id: o.parentId || null, child_order: o.order || 0, checked: false, added_at: new Date().toISOString() };
     items.set(t.id, t);
     return t.id;
@@ -42,14 +43,16 @@ function fakeStore(seed = []) {
     update(id, args) { ops.push(['update', id, args]); Object.assign(items.get(id), args); },
     close(id) { ops.push(['close', id]); items.get(id).checked = true; },
     restore(snap) { ops.push(['restore', snap.id]); items.set(snap.id, { ...snap, checked: false }); },
-    place(points, on) { ops.push(['place', points]); for (const [id, p] of Object.entries(points)) if (!(items.get(id).at || {}).on) items.get(id).at = { ...p, on }; },
+    // The real rule for laying a place over the sheet, so the two cannot drift apart.
+    place(points, on) { ops.push(['place', points]); const rows = new Map([...items].map(([id, t]) => [id, { status: t.checked ? 'done' : 'open', ...t }])); applyOp(rows, { kind: 'place', points, on }); for (const [id, t] of rows) items.set(id, t); },
     learn(text) { lessons.push({ id: `l${lessons.length + 1}`, text }); },
   };
   return store;
 }
 
-const POINT = { urgent: 41, impact: 37, focus: 28, act: 87, work: 83, weight: 22, sure: 71 };
-const item = (o) => ({ change: false, title: 'Something', ...POINT, steps: [], day: day(5), time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', already: null, ...o });
+const POINT = { urgent: 41, impact: 37, focus: 28, act: 87, work: 83, weight: 22, sure: 71, loss: 24, clock: 'flat' };
+const START = { step: '', step_minutes: 0, bundle: '', fixed_day: false };
+const item = (o) => ({ change: false, title: 'Something', ...POINT, ...START, bundle_with: [], steps: [], day: day(5), time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', already: null, ...o });
 const reply = (items, more = {}) => ({ items: [].concat(items), question: null, lesson: null, ...more });
 
 function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage(), store = fakeStore(seed), locks = null, places = () => [] } = {}) {
@@ -136,7 +139,7 @@ test('tasks that never got a place get one quietly, without anything else about 
     { id: 'step', content: 'A step inside', parentId: 'old' },
     { id: 'left', content: 'Claude skips this one', labels: ['personal'], day: TODAY },
   ];
-  const found = { urgent: 63, impact: 57, focus: 44, act: 82, work: 91, weight: 35, sure: 99 };
+  const found = { urgent: 63, impact: 57, focus: 44, act: 82, work: 91, weight: 35, sure: 99, loss: 48, clock: 'slope' };
   const { sorter, store, placing, done } = setup([reply(item({ title: 'New one' }))], seed, {
     places: (req) => [{ ref: refOf(req, 'Copied from before'), ...found }, { ref: refOf(req, 'Has its place'), ...found }, { ref: 't999', ...found }],
   });
@@ -151,6 +154,199 @@ test('tasks that never got a place get one quietly, without anything else about 
   assert.equal(store.any('left').at, null);
   assert.equal(JSON.stringify(store.any('old').due), before);
   assert.equal(sorter.entries.length, 1, 'it is no thought of its own and shows nowhere');
+});
+
+test('first steps and bundles are found quietly too, and never over what the person wrote', async () => {
+  const placed = { ...POINT, on: TODAY };
+  const seed = [
+    { id: 'old', content: 'From the version before', labels: ['work'], day: TODAY, at: { ...placed, loss: undefined, clock: undefined, urgent: 12 } },
+    { id: 'mine', content: 'With my own step', labels: ['work'], day: TODAY, step: 'My words', bundle: '-', at: { ...placed, loss: undefined } },
+    { id: 'next', content: 'One step done', labels: ['work'], day: TODAY, step: '?', at: placed },
+    { id: 'fine', content: 'Has everything', labels: ['work'], day: TODAY, at: placed },
+  ];
+  const answer = (req) => ['From the version before', 'With my own step', 'One step done'].map((title) => ({ ref: refOf(req, title), ...POINT, ...START, urgent: 77, loss: 66, clock: 'cliff', step: 'Claude’s step', step_minutes: 5, bundle: 'Big day', fixed_day: false }));
+  const { sorter, store, placing } = setup([], seed, { places: answer });
+  sorter.run();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(placing.length, 1, 'asked once, for all of them');
+  assert.match(placing[0].text, /these 3:/, 'the one that has everything is left alone');
+  const t = (id) => store.items.find((x) => x.id === id);
+  assert.deepEqual([t('old').at.urgent, t('old').at.loss, t('old').at.clock], [12, 66, 'cliff'], 'its place stays; only what was missing is filled in');
+  assert.deepEqual([t('old').step, t('old').bundle], ['Claude’s step', 'Big day']);
+  assert.deepEqual([t('mine').step, t('mine').bundle], ['My words', '-'], 'taken out of a bundle once is taken out for good');
+  assert.equal(t('next').step, 'Claude’s step');
+  sorter.run();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(placing.length, 1, 'and never again: each request costs money');
+
+  store.update('next', { step: '?' });
+  sorter.findStep('next');
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(placing.length, 2, 'the next time a step is done it is asked again, for that one');
+  assert.match(placing[1].text, /these 1:/);
+});
+
+test('a thought joins its bundle, and taking the sorting back takes out only what it put in', async () => {
+  const seed = [
+    { id: 'a', content: 'Order the cake', labels: ['personal'], day: TODAY, at: { ...POINT, on: TODAY } },
+    { id: 'b', content: 'Book the hall', labels: ['personal'], day: TODAY, at: { ...POINT, on: TODAY } },
+    { id: 'c', content: 'Call the band', labels: ['personal'], day: TODAY, bundle: '-', at: { ...POINT, on: TODAY } },
+  ];
+  const { sorter, store, done } = setup([(req) => reply(item({ title: 'Buy candles', step: 'Count them', step_minutes: 2, bundle: 'Party', bundle_with: ['Order the cake', 'Book the hall', 'Call the band'].map((t) => refOf(req, t)).concat('t999') }))], seed);
+  sorter.capture('candles for the party');
+  await done();
+  const of = (title) => store.items.find((t) => t.content === title);
+  assert.deepEqual([of('Buy candles').step, of('Buy candles').step_minutes, of('Buy candles').bundle], ['Count them', 2, 'Party']);
+  assert.deepEqual(['a', 'b', 'c'].map((id) => store.items.find((t) => t.id === id).bundle), ['Party', 'Party', '-']);
+  store.update('b', { bundle: 'Wedding' }); // changed by hand since
+  sorter.undo(sorter.entries[0].id);
+  assert.deepEqual(['a', 'b', 'c'].map((id) => store.items.find((t) => t.id === id).bundle), ['', 'Wedding', '-']);
+});
+
+test('taking the sorting back is for good: the background job finds the place and nothing else', async () => {
+  const { sorter, store, done, placing } = setup([reply(item({ title: 'Buy candles', step: 'Count them', bundle: 'Party' }))], [], { places: (req) => [{ ref: refOf(req, 'candles'), ...POINT, ...START, step: 'Count them', step_minutes: 2, bundle: 'Party', fixed_day: true }] });
+  sorter.capture('candles');
+  await done();
+  sorter.undo(sorter.entries[0].id);
+  for (let i = 0; i < 20; i += 1) await tick();
+  sorter.run();
+  for (let i = 0; i < 20; i += 1) await tick();
+  const [t] = store.items;
+  assert.equal(placing.length, 1);
+  assert.deepEqual([t.content, t.step, t.bundle, Boolean(t.fixed)], ['candles', '', '', false]);
+  assert.equal(t.at.impact, POINT.impact);
+});
+
+test('a step or a bundle the person set themselves outlives the sorting, its Undo and a correction', async () => {
+  const claudes = { title: 'Write to Bob', step: 'Claude’s step', step_minutes: 3, bundle: 'Gala' };
+  const { sorter, store, done } = setup([reply(item(claudes)), reply(item(claudes))]);
+  sorter.capture('write bob');
+  store.update(store.items[0].id, { step: 'My own step', bundle: '-' }); // on the card, while Claude is still reading
+  await done();
+  const t = () => store.items[0];
+  assert.deepEqual([t().content, t().step, t().bundle], ['Write to Bob', 'My own step', '-']);
+  sorter.correct(sorter.entries[0].id, 'it is for tuesday');
+  await done();
+  assert.deepEqual([t().step, t().bundle], ['My own step', '-']);
+  store.update(t().id, { step: 'Another of mine' });
+  sorter.undo(sorter.entries[0].id);
+  assert.deepEqual([t().content, t().step, t().bundle], ['write bob', 'Another of mine', '-']);
+});
+
+test('what Claude cannot answer is not asked about forever, and a next step is asked for alone', async () => {
+  const seed = Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, content: `Task ${i}`, labels: ['work'], day: TODAY }));
+  seed.push({ id: 'long', content: 'Long one', labels: ['work'], day: TODAY, step: '?', at: { ...POINT, on: TODAY } });
+  seed.push({ id: 'kid', content: 'A step with its own day', labels: ['work'], day: TODAY, parentId: 'long', step: '?' });
+  const storage = fakeStorage();
+  const wait = async () => { for (let i = 0; i < 12; i += 1) await tick(); };
+  const { sorter, store, placing } = setup([], seed, { storage, places: () => new AssistantError('cutoff', 'too much') });
+  store.items.find((t) => t.id === 'kid').parent_id = 'long';
+  sorter.run();
+  await wait();
+  sorter.run();
+  await wait();
+  assert.equal(placing.length, 1, 'after a failure it rests');
+  for (let i = 0; i < 3; i += 1) {
+    sorter.findStep('long');
+    await wait();
+  }
+  assert.equal(placing.length, 4);
+  assert.ok(placing.slice(1).every((r) => /these 1:/.test(r.text)), 'only the one that needs it, not the whole batch again');
+
+  // Opened again and again, with an answer that always leaves everything out.
+  let asked = 0;
+  for (let i = 0; i < 8; i += 1) {
+    const again = setup([], [], { storage, store, places: () => [] });
+    again.sorter.run();
+    await wait();
+    await wait();
+    asked += again.placing.length;
+  }
+  assert.ok(asked <= 6, `three times for each and no more: ${asked} requests`);
+
+  const good = setup([], [], { storage, store, places: (req) => [{ ref: refOf(req, 'A step with its own day'), ...POINT, ...START, step: 'Open the form', step_minutes: 2, bundle: 'X' }] });
+  good.sorter.findStep('kid');
+  await wait();
+  const kid = store.items.find((t) => t.id === 'kid');
+  assert.deepEqual([kid.step, kid.bundle, kid.at || null], ['Open the form', '', null], 'a step goes where its task goes');
+});
+
+test('a bad patch does not cost a batch its place: the next try is with fewer, and it works out once Claude is well', async () => {
+  const seed = Array.from({ length: 10 }, (_, i) => ({ id: `s${i}`, content: `Task ${i}`, labels: ['work'], day: TODAY }));
+  const storage = fakeStorage();
+  const wait = async () => { for (let i = 0; i < 30; i += 1) await tick(); };
+  const { store } = setup([], seed, { storage });
+  const start = async (places) => {
+    const s = setup([], [], { storage, store, places });
+    s.sorter.run();
+    await wait();
+    return s;
+  };
+  const sizes = [];
+  for (const code of ['timeout', 'request', 'cutoff', 'offline', 'timeout']) sizes.push(Number((await start(() => new AssistantError(code, 'no'))).placing[0].text.match(/these (\d+)/)[1]));
+  assert.deepEqual(sizes, [10, 5, 5, 2, 2], 'fewer at once only when that may help');
+  const well = await start((req) => store.items.filter((t) => new RegExp(`\\b${refOf(req, t.content)}\\b`).test(req.text)).map((t) => ({ ref: refOf(req, t.content), ...POINT, ...START })));
+  assert.ok(store.items.every((t) => t.at && t.at.on), 'all of them got their place');
+  assert.deepEqual(well.sorter.unplaced, { count: 0, given: 0, problem: '' });
+});
+
+test('what was given up on is said in the Ledger, and can be tried again', async () => {
+  const storage = fakeStorage();
+  const wait = async () => { for (let i = 0; i < 12; i += 1) await tick(); };
+  const { store } = setup([], [{ id: 'odd', content: 'Odd one', labels: ['work'], day: TODAY }], { storage });
+  let s;
+  for (let i = 0; i < 4; i += 1) {
+    s = setup([], [], { storage, store, places: () => [] });
+    s.sorter.run();
+    await wait();
+  }
+  assert.equal(s.placing.length, 0, 'the fourth time it is not asked about');
+  assert.deepEqual(s.sorter.unplaced, { count: 1, given: 1, problem: '' });
+  s.sorter.placeAgain();
+  await wait();
+  assert.equal(s.placing.length, 1);
+});
+
+test('while another window finds places this one does not, but a next step somebody waits for takes its turn', async () => {
+  let held = true;
+  const queue = [];
+  const locks = { async request(name, options, work) {
+    const go = work || options;
+    if (!name.endsWith('.place')) return go({});
+    if (!held) return go({});
+    if (work) return go(null);
+    await new Promise((r) => queue.push(r));
+    return go({});
+  } };
+  const { sorter, placing } = setup([], [{ id: 'a', content: 'Long one', labels: ['work'], day: TODAY, step: '?', at: { ...POINT, on: TODAY } }], { locks });
+  sorter.run();
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 0);
+  sorter.findStep('a');
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 0);
+  held = false;
+  queue.forEach((r) => r());
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 1);
+});
+
+test('an answer that comes after the step was done does not bring that step back', async () => {
+  const seed = [{ id: 'r', content: 'Write the report', labels: ['work'], day: TODAY }];
+  let n = 0;
+  const { sorter, store, placing } = setup([], seed, { places: (req) => {
+    n += 1;
+    if (n === 1) store.update('r', { step: '?', description: 'Done: Open the old one' }); // finished while Claude was reading
+    return [{ ref: refOf(req, 'Write the report'), ...POINT, ...START, step: n === 1 ? 'Open the old one' : 'Write the first heading', step_minutes: 5 }];
+  } });
+  sorter.run();
+  for (let i = 0; i < 40; i += 1) await tick();
+  assert.equal(store.items[0].step, 'Write the first heading');
+  assert.equal(placing.length, 2);
+  store.update('r', { step: '?', description: 'Done: Open the old one\nDone: Write the first heading' });
+  sorter.findStep('r');
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(store.items[0].step, '', 'and one that is in the notes as done is not offered again');
 });
 
 test('when finding places goes wrong nobody hears of it, and thoughts are still sorted', async () => {
