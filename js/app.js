@@ -686,6 +686,21 @@ function timeAgo(iso) {
   return `${Math.round(mins / 1440)} days ago`;
 }
 
+// Tasks that Claude has not placed yet. Home never speaks of it, so this is where to see that it is stuck, and why.
+function unplacedHtml() {
+  const { count, problem } = sorter.unplaced;
+  if (!count || store.isDemo) return '';
+  const say = !assistant.hasKey
+    ? 'Claude is not connected on this device, so it cannot give them a first step or put them in order. Until then the order is a guess.'
+    : problem
+    ? `The last try did not work. ${esc(problem)}`
+    : 'Claude works through them while the app is open.';
+  const button = !assistant.hasKey ? '<button data-act="claude-connect">Connect Claude</button>' : problem ? '<button data-act="place-again">Try again now</button>' : '';
+  return `<section id="unplaced"><h3>Not sorted by Claude yet</h3>
+      <p>${plural(count, 'task')}. ${say}</p>
+      ${button ? `<div class="choices">${button}</div>` : ''}</section>`;
+}
+
 function viewLedger() {
   const a = model.audit;
   const unclear = selectUnclear(model.rows);
@@ -723,6 +738,8 @@ function viewLedger() {
     </section>
 
     ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in the sheet. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+
+    ${unplacedHtml()}
 
     ${carried.length ? `<section><h3>Carried over</h3>
       <p>${plural(carried.length, 'task')} passed ${carried.length === 1 ? 'its' : 'their'} date and moved forward. The longest has waited ${plural(carried[0].rolled, 'day')}.</p>
@@ -2124,6 +2141,11 @@ document.addEventListener('click', (e) => {
       if (next) sorter.findStep(next);
       break;
     }
+    case 'place-again':
+      sorter.placeAgain();
+      render();
+      toast('Claude is looking at them again.');
+      break;
     case 'step-find':
       closeSheet();
       render();
@@ -2349,6 +2371,7 @@ document.addEventListener('submit', (e) => {
       if (res.ok) sync.connect(res.cfg);
       render();
       if (!res.ok && $('#token')) $('#token').focus();
+      if (res.ok) sorter.run(); // the tasks that are there already want a place too, not only from the next visit on
     });
   } else if (form.id === 'todoist-form') {
     const button = form.querySelector('button[type="submit"]');
@@ -2360,6 +2383,7 @@ document.addEventListener('submit', (e) => {
       ui.todoistError = res.ok ? '' : `${res.message}. Nothing was copied.`;
       if (res.ok) toast('Copied. Your open tasks are all here.');
       render();
+      if (res.ok) sorter.run();
     });
   } else if (form.id === 'rekey-form') {
     if (ui.rekeyBusy) return;

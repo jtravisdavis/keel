@@ -689,6 +689,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   // sorted before the app knew about first steps. Claude finds them one quietly, a batch at a time and only while nothing else waits. Nothing on the screen speaks of it.
   let placing = false;
   let placeAfter = 0; // not again before this moment, after it went wrong
+  let placeProblem = ''; // why it went wrong the last time. Shown in the Ledger, and nowhere else
   let stepFor = null; // the task a next step was asked for just now. It is asked about alone, and at once
   const placeTried = new Set();
   const inVain = () => {
@@ -719,6 +720,8 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
 
   const doneBefore = (id, step) => Boolean(step) && String((taskNow(id) || {}).description || '').split('\n').includes(`Done: ${step}`);
 
+  const lacksPlace = (r) => !(r.placed && r.placed.on) || (r.placed.loss === undefined && !r.thought);
+
   async function placeRest() {
     if (placing) return;
     const one = stepFor;
@@ -729,7 +732,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     const busy = new Set(entries.filter((e) => e.state === 'new' || e.state === 'asking').map((e) => e.taskId));
     const wanted = [...now.rows.values()]
       .filter((r) => (one ? r.id === one && r.finding : (!r.parentId || r.finding) && !busy.has(r.id) && !placeTried.has(r.id) && !(vain[r.id] >= PLACE_TRIES)))
-      .filter((r) => r.finding || !(r.placed && r.placed.on) || (r.placed.loss === undefined && !r.thought))
+      .filter((r) => r.finding || lacksPlace(r))
       .sort((a, b) => Number(Boolean(b.finding)) - Number(Boolean(a.finding)))
       .slice(0, PLACE_MOST)
       .map((r) => r.id);
@@ -739,6 +742,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       const sent = new Map(wanted.map((id) => [id, stepStamp(id)]));
       const { system, text: words, refs } = placeRequest(wanted, { ...now, now: new Date() });
       const points = readPlaces(await assistant.answer({ system, text: words, schema: PLACE_SCHEMA, effort: 'medium' }), { refs, wanted });
+      placeProblem = '';
       countVain(wanted, (id) => id in points);
       const undone = new Set(entries.filter((e) => e.undone).map((e) => e.taskId));
       for (const id of wanted) {
@@ -765,6 +769,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     } catch (err) {
       if (!NOT_ASKED.includes(err.code)) countVain(wanted, () => false);
       placeAfter = Date.now() + PLACE_PAUSE;
+      placeProblem = err.message || 'Something went wrong.';
     }
     placing = false;
     run();
@@ -874,6 +879,18 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     capture,
     run,
     findStep,
+    /** Tasks still without a place, and why, for the Ledger. */
+    get unplaced() {
+      return { count: [...view().rows.values()].filter((r) => !r.parentId && lacksPlace(r)).length, problem: placeProblem };
+    },
+    /** The person asked for another try, so what was given up on counts again too. */
+    placeAgain() {
+      placeAfter = 0;
+      placeProblem = '';
+      placeTried.clear();
+      storage.removeItem(PLACE_KEY);
+      run();
+    },
     undo,
     answer,
     decide,

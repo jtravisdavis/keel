@@ -2382,6 +2382,41 @@ test('the steps inside a task come one by one, and the first step can be put in 
   await ctx.close();
 });
 
+test('the Ledger says how many tasks Claude has not sorted yet, and why, with a way to put it right', async () => {
+  const api = fakeSheet();
+  api.add('Copied from before', { day: day(0), labels: ['work'] });
+  api.add('Placed', { day: day(0), labels: ['work'], at: AT });
+  const claude = fakeClaude();
+  const plain = await open(api, { claude, view: 'ledger' });
+  assert.match(await plain.page.locator('#unplaced').innerText(), /1 task\. Claude is not connected on this device/);
+  await plain.page.click('#unplaced [data-act="claude-connect"]');
+  await plain.page.waitForSelector('#overlay .sheet');
+  assert.deepEqual(plain.errors, []);
+  await plain.ctx.close();
+
+  let broken = true;
+  claude.places = (body) => {
+    if (broken) throw new Error('no');
+    return [{ ref: claude.ref(body, 'Copied from before'), ...AT, on: undefined, step: 'Open it', step_minutes: 2, bundle: '', fixed_day: false }];
+  };
+  claude.key = 'another';
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'ledger' });
+  await settle(page);
+  await page.click('.tab[data-view="now"]');
+  await page.click('.tab[data-view="ledger"]');
+  assert.match(await page.locator('#unplaced').innerText(), /The last try did not work\. Anthropic did not accept the API key/);
+  claude.key = 'sk-ant-good-key';
+  broken = false;
+  await page.click('[data-act="place-again"]');
+  await settle(page);
+  assert.equal(api.find('Copied from before').step, 'Open it');
+  await page.click('.tab[data-view="now"]');
+  await page.click('.tab[data-view="ledger"]');
+  assert.equal(await page.locator('#unplaced').count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('a bundle is one line in the list, opens with a tap, and a task can be taken out of it', async () => {
   const api = fakeSheet();
   const names = ['Pick the three venues', 'Order lunch', 'Print the name tags'];
