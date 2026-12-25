@@ -1,7 +1,10 @@
 // Pure logic: dates, sorting tasks into places, ranking, and the ledger audit.
 // No DOM and no network here, so every rule can be tested on its own.
 
-import { pointOf, pullOf, urgentNow, onBothSides } from './space.js';
+import { AT_RISK, pointOf, tideOf, urgentNow, onBothSides } from './space.js';
+
+export const FIND = '?'; // in First step: one step is done and Claude is to find the next
+export const ALONE = '-'; // in Bundle: the person took it out of one, so nothing puts it back
 
 export const LABEL = {
   work: 'work',
@@ -247,6 +250,12 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
         : claudeSession(t.content, t.description),
       why: t.why || null,
       placed: t.at || null,
+      step: t.step && t.step !== FIND ? t.step : '',
+      stepMinutes: t.step_minutes || 0,
+      finding: t.step === FIND,
+      fixed: Boolean(t.fixed),
+      bundleName: t.bundle && t.bundle !== ALONE ? t.bundle : '',
+      bundle: null,
       children: [],
       pending: Boolean(t._pending),
     });
@@ -273,10 +282,21 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
     if (row.children.length > 1) row.children.sort((a, b) => rows.get(a).order - rows.get(b).order);
   }
 
+  // A bundle is there once two open tasks carry its name. A step travels with its task, and a thought is not work yet.
+  const bundles = new Map();
+  for (const row of rows.values()) {
+    if (!row.bundleName || row.parentId || row.thought) continue;
+    const key = row.bundleName.toLowerCase();
+    if (!bundles.has(key)) bundles.set(key, { key, name: row.bundleName, size: 0 });
+    row.bundle = bundles.get(key);
+    row.bundle.size += 1;
+  }
+  for (const row of rows.values()) if (row.bundle && row.bundle.size < 2) row.bundle = null;
+
   for (const row of rows.values()) {
     row.rolled = row.day && row.day < today ? diffDays(today, row.day) : 0;
     row.bucket = bucketOf(row, rows, today);
-    place(row, today);
+    place(row, rows, today);
     row.reason = reasonFor(row, today);
   }
   return rows;
@@ -303,8 +323,23 @@ function bucketOf(row, rows, today) {
 
 // ---------- ranking, with the reason shown to the user ----------
 
-// Works out where the task sits today and how hard it pulls. See space.js.
-function place(row, today) {
+/**
+ * The step inside a task that comes next, or null: the innermost one, so that nothing is finished along with it
+ * that was never seen. A step with a day of its own waits for that day.
+ */
+export function stepIn(row, rows, depth = 0) {
+  for (const id of row.children) {
+    const kid = rows.get(id);
+    if (!kid.ridesWithParent) continue;
+    if (!kid.children.length || depth > 8) return kid;
+    const deeper = stepIn(kid, rows, depth + 1);
+    if (deeper) return deeper;
+  }
+  return null;
+}
+
+// Works out where the task sits today and how much it is worth doing now. See space.js.
+function place(row, rows, today) {
   row.point = pointOf(row.placed, {
     area: row.area,
     thought: row.thought,
@@ -313,11 +348,19 @@ function place(row, today) {
     reply: REPLY_WORDS.test(row.content),
     money: MONEY_WORDS.test(row.content),
     message: OUTREACH_WORDS.test(row.content),
+    deadline: Boolean(row.deadline),
   });
   const on = row.placed && row.placed.on;
   const deadline = row.deadline ? diffDays(row.deadline, today) : null;
   row.urgent = Math.round(urgentNow(row.point, { since: on ? diffDays(today, on) : 0, deadline, timed: row.day === today && Boolean(row.time), carried: row.rolled }));
-  row.score = pullOf(row.point, { urgent: row.urgent, lastDay: deadline !== null && deadline <= 0 });
+  const first = stepIn(row, rows);
+  Object.assign(row, tideOf(row.point, {
+    urgent: row.urgent,
+    minutes: row.minutes || row.children.reduce((sum, id) => sum + rows.get(id).minutes, 0),
+    step: Boolean(first || row.step),
+    stepMinutes: first ? first.minutes : row.stepMinutes,
+    lastDay: deadline !== null && deadline <= 0,
+  }));
   row.both = onBothSides(row.point);
 }
 
@@ -361,17 +404,38 @@ export function byRank(a, b) {
 // ---------- the lists each screen shows ----------
 
 // Something that truly belongs to both sides shows on both.
-const inMode = (row, mode) => mode === 'all' || row.area === mode || row.both;
+export const inMode = (row, mode) => mode === 'all' || row.area === mode || row.both;
 const shown = (row) => !row.ridesWithParent;
 
 // A thought kept for later is never ranked against tasks, so it cannot take a place among them.
 const isThought = (row) => row.thought && (row.bucket === 'now' || row.bucket === 'ahead');
 
+/**
+ * Tasks of one bundle show as one thing: the first of them stands in the list and holds the others in `more`.
+ * Something that is about to be lost is never tucked away. It stands in the list by itself.
+ */
+export function fold(list) {
+  const leads = new Map();
+  const out = [];
+  for (const row of list) {
+    const lead = row.bundle && leads.get(row.bundle.key);
+    if (lead && row.risk < AT_RISK) lead.more.push(row);
+    else if (lead || !row.bundle) out.push(row);
+    else {
+      const copy = { ...row, more: [] };
+      leads.set(row.bundle.key, copy);
+      out.push(copy);
+    }
+  }
+  return out;
+}
+/** The same tasks with nothing tucked away. */
+export const unfold = (list) => list.flatMap((r) => [r, ...(r.more || [])]);
+
 export function selectNow(rows, mode) {
-  const all = [...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && !isThought(r) && inMode(r, mode));
-  const quick = all.filter((r) => !r.deep).sort(byRank);
-  const deep = all.filter((r) => r.deep).sort(byRank);
-  return { top: quick.slice(0, 3), rest: quick.slice(3), deep };
+  const all = fold([...rows.values()].filter((r) => r.bucket === 'now' && shown(r) && !isThought(r) && inMode(r, mode)).sort(byRank));
+  const quick = all.filter((r) => !r.deep);
+  return { top: quick.slice(0, 3), rest: quick.slice(3), deep: all.filter((r) => r.deep) };
 }
 
 export function selectWaiting(rows, mode, today) {
@@ -400,9 +464,9 @@ export function selectDeep(rows, mode, today) {
 }
 
 export function selectAhead(rows, mode, today) {
-  const all = [...rows.values()]
+  const all = fold([...rows.values()]
     .filter((r) => r.bucket === 'ahead' && shown(r) && !isThought(r) && inMode(r, mode))
-    .sort((a, b) => a.day.localeCompare(b.day) || byRank(a, b));
+    .sort((a, b) => a.day.localeCompare(b.day) || byRank(a, b)));
   const groups = [];
   const push = (label, row) => {
     let g = groups[groups.length - 1];
@@ -442,7 +506,7 @@ export function audit(rows, today) {
   const homeless = [];
   const visible = new Set();
 
-  const collect = (list) => list.forEach((r) => visible.add(r.id));
+  const collect = (list) => unfold(list).forEach((r) => visible.add(r.id));
   const now = selectNow(rows, 'all');
   collect(now.top);
   collect(now.rest);

@@ -23,11 +23,17 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 | Deadline | The day it must be finished, when there is one. |
 | Minutes | How long it takes. |
 | Labels | `waiting`, `deep`, `thought`, `claude`, separated by commas. |
+| Fixed day | `yes` when the person chose the day in Due themselves. The app then never offers the task before it. Leave it empty for a day you worked out. |
+| First step | The small act that begins it, in a few words: `Open last year's report`. Leave it empty when the title already is one. `?` means a step was just done and the app will ask Claude for the next one. |
+| Step minutes | How long that first step takes. |
+| Bundle | A name shared by tasks that belong together, spelled the same on each. `-` means the person took it out of a bundle: never fill it in again. |
 | Why | One sentence: why it sits where it sits. It shows under the task. |
 | Notes | What was decided, where the draft is, the next physical step. |
 | Comments | Comments copied from Todoist. |
 | Urgent, Impact, Focus, Action, Work, Weight | Where it sits on six scales from 0 to 100. See "The map" below. |
 | Sure | How sure that place is, 0 to 100. 95 and up means the person set it: never change that one. |
+| Loss | How much is lost if it is left too long, 0 to 100. |
+| Clock | How that happens: `cliff` (fine until a moment, then lost), `slope` (a little worse each day), `grows` (better for waiting) or `flat`. |
 | Placed | The day the place was given, `YYYY-MM-DD`. Urgent is as of this day; the app moves it on from there. |
 | Step of | The Id of the task this is a step of. |
 | Order | The order of steps inside a task. |
@@ -43,13 +49,14 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 5. **Done inside a Claude session?** Write the task as `open <Project> and say "<phrase>"` and put the thread link in Notes. Làm Gì turns this into a button.
 6. **A real deadline?** Use Deadline. Due is when to work on it.
 7. **Only an idea, with nothing to do yet?** Add the label `thought` and set Due to the day to look at it again.
-8. **Give it a place on the map, or leave all eight columns empty.** With them empty the app finds the place by itself the next time it is open. Never fill in only a guess as if it were sure.
+8. **Give it a place on the map, or leave all ten columns empty** (the six scales, Sure, Loss, Clock and Placed)**.** With them empty the app finds the place by itself the next time it is open. Never fill in only a guess as if it were sure.
+9. **Belongs to something bigger?** Use the bundle name that is already there. Start a new bundle only for tasks that end in one result, such as one event or one report. Being about the same subject is not enough.
 
 While the app still checks Todoist, a new task added there is copied over within a few minutes when the app is open. A task finished in Todoist is finished in the sheet too. Any other edit in Todoist to a task that was already copied does not come over.
 
 ## The map
 
-There are no levels and no boxes. Every task is a point on six scales, and its order in the app follows from that point, today's date and nothing else. The full wording is `MAP` in `js/triage.js`; the arithmetic is `js/space.js`.
+There are no levels and no boxes. Every task is a point on six scales, and its order in the app follows from that point, what waiting would cost, today's date and how small its first step is. The full wording is `MAP` in `js/triage.js`; the arithmetic is `js/space.js`.
 
 | Scale | 0 | 100 |
 |---|---|---|
@@ -67,7 +74,7 @@ Find a number by comparing: look for the task just below it and the one just abo
 Once a day, review the open tasks and:
 
 1. Do not rank. The app works the order out again every day. Move a task on the map only when something real changed: a date was set, somebody is now stuck, or it stopped mattering. Set Placed to today when you change Urgent.
-2. Give the few tasks that pull hardest a Why.
+2. Give the first few tasks in the order a Why, and a First step where the title does not say how to begin.
 3. Add a side to any task that has none.
 4. For each `waiting` task, check whether the reply has arrived. If it has, say so in Notes and set Due to today. If the check date has passed with no reply, leave it due today so it shows under "Check today".
 5. Leave tasks labelled `thought` alone: they are not work to rank. Leave rows with the status `learned` alone too.

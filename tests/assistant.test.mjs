@@ -21,7 +21,7 @@ const rows = () => derive(ITEMS, TODAY, DEFAULT_SETTINGS);
 const item = (id) => ITEMS.find((t) => t.id === id) || null;
 const listing = () => describeTasks(rows(), { today: TODAY, now: new Date(2026, 11, 22, 14, 5), settings: DEFAULT_SETTINGS, zone: 'America/New_York' });
 const refOf = (id) => listing().ids.get(id);
-const NOTHING = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null };
+const NOTHING = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null, step: '', bundle: '' };
 const edit = (id, input) => readStep({ id: 'toolu_1', name: 'edit_task', input: { task: refOf(id), ...NOTHING, ...input } }, { refs: listing().refs, item, today: TODAY });
 
 test('Claude is shown every open task once, with a short ref instead of its id', () => {
@@ -46,6 +46,9 @@ test('the tools are strict: every field is required and nothing else is allowed'
     assert.deepEqual([...tool.input_schema.required].sort(), Object.keys(tool.input_schema.properties).sort());
     assert.ok(!JSON.stringify(tool).includes('nullable'));
   }
+  // The API refuses a request with more than 16 fields that may be null.
+  const loose = TOOLS.flatMap((t) => Object.values(t.input_schema.properties)).filter((p) => Array.isArray(p.type) || p.anyOf);
+  assert.ok(loose.length <= 16, `${loose.length} fields may be null`);
   assert.ok(!INSTRUCTIONS.includes('\u2014'), 'no em dashes');
 });
 
@@ -55,9 +58,9 @@ const sent = (id, input) => resolveEdit(item(id), edit(id, input)).args;
 test('moving a task keeps its time, and a repeating task keeps its rule', () => {
   const moved = edit('B2', { day: '2026-12-25' });
   assert.equal(moved.ok, true);
-  assert.deepEqual(moved.args, { due: { date: '2026-12-25T09:30:00' } });
+  assert.deepEqual(moved.args, { due: { date: '2026-12-25T09:30:00' }, fixed: true }, 'a day they chose is kept, not offered before');
   assert.deepEqual(moved.lines, ['Day: tomorrow, Wed Dec 23 at 09:30 → Fri Dec 25 at 09:30']);
-  assert.deepEqual(resolveEdit(item('B2'), moved), { args: { due: { date: '2026-12-25T09:30:00' } }, before: { due: { date: '2026-12-23T09:30:00' } } });
+  assert.deepEqual(resolveEdit(item('B2'), moved), { args: { due: { date: '2026-12-25T09:30:00' }, fixed: true }, before: { due: { date: '2026-12-23T09:30:00' }, fixed: false } });
 
   assert.deepEqual(sent('C3', { day: '2026-12-29' }), { due: { date: '2026-12-29', string: 'every mon', is_recurring: true } });
 
@@ -115,8 +118,22 @@ test('labels, length, deadline, note, title and rank each change only what was a
   const both = edit('A1', { day: '2026-12-26', waiting: true, note: 'Left a voicemail' });
   assert.equal(both.lines.length, 3);
   const { args, before } = resolveEdit(item('A1'), both);
-  assert.deepEqual(args, { due: { date: '2026-12-26' }, description: 'Left a voicemail', labels: ['personal', 'waiting'] });
-  assert.deepEqual(before, { due: { date: '2026-12-22' }, description: '', labels: ['personal'] }, 'Undo puts back exactly what changed');
+  assert.deepEqual(args, { due: { date: '2026-12-26' }, fixed: true, description: 'Left a voicemail', labels: ['personal', 'waiting'] });
+  assert.deepEqual(before, { due: { date: '2026-12-22' }, fixed: false, description: '', labels: ['personal'] }, 'Undo puts back exactly what changed');
+});
+
+test('a first step and a bundle are changed by saying so, and only then', () => {
+  assert.deepEqual(sent('A1', { step: 'Find the number' }), { step: 'Find the number', step_minutes: 0 });
+  assert.deepEqual(edit('A1', { bundle: 'Move house' }).lines, ['Put with Move house']);
+  assert.deepEqual(sent('A1', { bundle: 'Move house' }), { bundle: 'Move house' });
+  assert.match(edit('A1', { bundle: 'none' }).problem, /already is that way/, 'it is in none');
+  const packed = { ...ITEMS[0], step: 'Find the number', bundle: 'Move house' };
+  const step = (input) => readStep({ id: 'x', name: 'edit_task', input: { task: refOf('A1'), ...NOTHING, ...input } }, { refs: listing().refs, item: () => packed, today: TODAY });
+  const out = resolveEdit(packed, step({ bundle: 'none' }));
+  assert.deepEqual(out, { args: { bundle: '-' }, before: { bundle: 'Move house' } }, 'marked as taken out, so nothing puts it back');
+  assert.match(step({ step: 'Find the number', bundle: 'Move house' }).problem, /already is that way/);
+  const text = describeTasks(derive([packed], TODAY), { today: TODAY }).text;
+  assert.match(text, /in bundle "Move house" \| first step "Find the number"/);
 });
 
 test('two changes to one task do not undo each other', () => {
@@ -158,13 +175,13 @@ test('finishing, dropping and adding are described in plain words', () => {
   const drop = readStep({ id: 'c', name: 'drop_task', input: { task: refOf('A1') } }, ctx);
   assert.match(drop.lines[0], /stays in your history/);
 
-  const add = readStep({ id: 'd', name: 'add_task', input: { title: 'Email Sarah the report', day: '2026-12-23', time: '10:00', repeat: '', side: 'work', waiting: false, deep: true, minutes: 45, deadline: '2026-12-24', note: 'Use the Q4 numbers' } }, ctx);
+  const add = readStep({ id: 'd', name: 'add_task', input: { title: 'Email Sarah the report', day: '2026-12-23', time: '10:00', repeat: '', side: 'work', waiting: false, deep: true, minutes: 45, deadline: '2026-12-24', note: 'Use the Q4 numbers', step: 'Open the draft', bundle: 'Year end' } }, ctx);
   assert.equal(add.ok, true);
-  assert.deepEqual(add.add, { content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'], day: '2026-12-23', time: '10:00', repeat: '', minutes: 45, deadline: '2026-12-24' });
-  assert.deepEqual(add.lines, ['tomorrow, Wed Dec 23 at 10:00, Work, needs a block of time, 45 min', 'Deadline: Thu Dec 24', 'Note: Use the Q4 numbers']);
+  assert.deepEqual(add.add, { content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'], day: '2026-12-23', time: '10:00', repeat: '', minutes: 45, deadline: '2026-12-24', fixed: true, step: 'Open the draft', bundle: 'Year end' });
+  assert.deepEqual(add.lines, ['tomorrow, Wed Dec 23 at 10:00, Work, needs a block of time, 45 min', 'Deadline: Thu Dec 24', 'First step: Open the draft', 'Put with Year end', 'Note: Use the Q4 numbers']);
 
   const bare = readStep({ id: 'e', name: 'add_task', input: { title: 'Buy stamps', day: 'none', time: '09:00', repeat: '', side: 'personal', waiting: false, deep: false, minutes: null, deadline: null, note: null } }, ctx);
-  assert.deepEqual(bare.add, { content: 'Buy stamps', description: '', labels: ['personal'], day: null, time: null, repeat: '', minutes: 0, deadline: null });
+  assert.deepEqual(bare.add, { content: 'Buy stamps', description: '', labels: ['personal'], day: null, time: null, repeat: '', minutes: 0, deadline: null, fixed: false, step: '', bundle: '' });
   assert.match(readStep({ id: 'f', name: 'add_task', input: { title: '', day: TODAY, time: null, repeat: '', side: 'work', waiting: false, deep: false, minutes: null, deadline: null, note: null } }, ctx).problem, /no title/);
 
   assert.equal(whenText(null, null, TODAY), 'no date');

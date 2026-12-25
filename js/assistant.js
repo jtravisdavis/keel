@@ -8,10 +8,10 @@
 
 import {
   LABEL, dayString, parseDay, addDays, diffDays, parseDue, dueFor, weekdayName, shortDate, formatMinutes,
-  durationMinutes,
+  durationMinutes, ALONE,
 } from './core.js';
 import { cleanRepeat, firstRepeat } from './repeat.js';
-import { AXES, BY_HAND, clamp } from './space.js';
+import { AXES, BY_HAND, clamp, reclock } from './space.js';
 
 export const MODEL = 'claude-sonnet-5-6';
 export const KEY_URL = 'https://platform.claude.com/keys/api-keys';
@@ -37,6 +37,8 @@ What the fields mean in this app
 - deep: work that needs a block of time. A task of 45 minutes or more counts as deep on its own.
 - impact and urgent: how much the task matters and how soon it has to happen, each from 0 to 100. The app works out the order from these two. When they want something first, raise both to 90 or more. When they say it matters more or less, or can wait, move the one they mean clearly above or below where it is, measured against the other tasks.
 - side: work or personal. A question mark after the side in the list means the app guessed it.
+- step: the first small act that gets a task moving. The app shows it in big letters when it is their turn to do it.
+- bundle: the name of the one undertaking that several tasks are pieces of, such as one event or one report. The app shows a bundle as one thing. When they want tasks together, give each the same name, and use a name from the list exactly as it stands there.
 - repeat: how a task comes back, in words such as "every day", "every weekday", "every monday", "every 2 weeks", "every 15th", "every month on the last friday" or "every may 1". Only set it when they say something repeats.
 - finish_task is for work that is done. drop_task is for work they decided not to do. On a repeating task, both move it to its next date.
 - New tasks: write the title the way they would, short and starting with a verb. Use today when they give no day. Choose the side from what the task is about.
@@ -71,8 +73,11 @@ export const TOOLS = [
         note: maybe('string', 'Replaces the whole note under the task. An empty string clears it. Null keeps the note.'),
         impact: maybe('integer', 'How much it matters, from 0 to 100. Null keeps it.'),
         urgent: maybe('integer', 'How soon it has to happen, from 0 (never) to 100 (within hours). Null keeps it.'),
+        // Plain text, because the API takes only so many fields that may be null.
+        step: text('New first step. Empty keeps the one it has.'),
+        bundle: text('The bundle it belongs to. "none" takes it out of its bundle. Empty keeps it as it is.'),
       },
-      required: ['task', 'title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'impact', 'urgent'],
+      required: ['task', 'title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'impact', 'urgent', 'step', 'bundle'],
       additionalProperties: false,
     },
   },
@@ -106,8 +111,10 @@ export const TOOLS = [
         minutes: maybe('integer', 'How long it takes, in minutes, or null.'),
         deadline: maybe('string', 'The day it must be finished by, as YYYY-MM-DD, or null.'),
         note: maybe('string', 'Context to keep under the task, or null.'),
+        step: text('The first small act that gets it moving, such as "Open the lease and find the end date". Empty when the task is one small act already.'),
+        bundle: text('The bundle it belongs to, as named in the list. Empty when it stands on its own.'),
       },
-      required: ['title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note'],
+      required: ['title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'step', 'bundle'],
       additionalProperties: false,
     },
   },
@@ -139,6 +146,8 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
     if (row.labels.includes(LABEL.deep)) bits.push('deep');
     if (row.minutes) bits.push(`${row.minutes} min`);
     if (row.deadline) bits.push(`deadline ${row.deadline}`);
+    if (row.bundleName) bits.push(`in bundle "${oneLine(row.bundleName)}"`);
+    if (!ranks && row.step) bits.push(`first step "${oneLine(row.step)}"`);
     if (ranks && row.thought) bits.push('a thought kept for later');
     // The whole point for sorting, the two that can be changed for Tell Claude. The app's own guesses are left out
     // when sorting: they are all alike, and new places would gather around them. What someone gave by hand is not.
@@ -224,6 +233,9 @@ function readEdit(step, item, input, today) {
     }
     if (day !== cur.day || time !== cur.time || repeat != null) {
       args.due = day ? dueFor(item, day, time, repeat) : null;
+      // A day they choose is kept: the task is not offered before it. What repeats keeps to its days anyway.
+      const fixed = Boolean(day) && day > today;
+      if (day !== cur.day && !recurring && !repeat && fixed !== Boolean(item.fixed)) args.fixed = fixed;
       if (repeat) lines.push(`Repeats ${repeat}`);
       else if (repeat === '' && day) lines.push('Stop repeating');
       if (day === cur.day && time === cur.time && day) { /* only the rule changes */ } else if (!day) lines.push(recurring ? 'Remove the date. It stops repeating.' : 'Remove the date');
@@ -277,6 +289,23 @@ function readEdit(step, item, input, today) {
     }
   }
 
+  const own = oneLine(input.step);
+  if (own && own !== item.step) {
+    Object.assign(args, { step: own, step_minutes: 0 });
+    lines.push(`First step: ${own}`);
+  }
+  const bundle = oneLine(input.bundle);
+  const inside = item.bundle && item.bundle !== ALONE ? item.bundle : '';
+  if (bundle.toLowerCase() === 'none') {
+    if (inside) {
+      args.bundle = ALONE;
+      lines.push(`Take out of ${inside}`);
+    }
+  } else if (bundle && bundle !== inside) {
+    args.bundle = bundle;
+    lines.push(`Put with ${bundle}`);
+  }
+
   const at = {};
   const shift = (key, now, more, less) => {
     if (input[key] == null) return;
@@ -310,7 +339,10 @@ export function resolveEdit(item, step) {
     // One that has no place yet keeps these two when Claude finds the rest of it.
     const { on, ...moved } = args.at;
     const now = item.at || {};
-    if (now.on) args.at = { ...now, ...moved, sure: BY_HAND, on: moved.urgent === undefined ? now.on : on };
+    if (now.on) {
+      args.at = { ...now, ...moved, sure: BY_HAND, on: moved.urgent === undefined ? now.on : on };
+      if (moved.urgent !== undefined && now.loss !== undefined) args.at = reclock(args.at);
+    }
     else args.at = now.sure === undefined ? { ...now, ...moved } : moved;
   }
   const was = {
@@ -320,6 +352,10 @@ export function resolveEdit(item, step) {
     duration: item.duration || null,
     deadline: item.deadline || null,
     description: item.description || '',
+    fixed: Boolean(item.fixed),
+    step: item.step || '',
+    step_minutes: item.step_minutes || 0,
+    bundle: item.bundle || '',
     at: item.at || null,
   };
   const before = {};
@@ -351,13 +387,17 @@ function readAdd(step, input, today) {
   const lines = [bits.join(', ')];
   if (repeat) lines.push(`Repeats ${repeat}`);
   if (input.deadline) lines.push(`Deadline: ${whenText(input.deadline, null, today)}`);
+  const first = oneLine(input.step);
+  const bundle = oneLine(input.bundle).toLowerCase() === 'none' ? '' : oneLine(input.bundle);
+  if (first) lines.push(`First step: ${first}`);
+  if (bundle) lines.push(`Put with ${bundle}`);
   if (note) lines.push(`Note: ${note}`);
   return {
     ...step,
     ok: true,
     title,
     lines,
-    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null },
+    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null, fixed: Boolean(day && day > today), step: first, bundle },
   };
 }
 

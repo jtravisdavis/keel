@@ -55,7 +55,7 @@ export function fakeGitHub({ isPrivate = true, login = 'someone', repo = 'lam-gi
       id: o.id || `id${count}`, content, status: 'open', checked: false, labels: o.labels || [], at: o.at || null,
       due: o.day === undefined || o.day === null ? null : { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.every || '', is_recurring: Boolean(o.every) },
       deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
-      why: o.why || '', description: o.description || '', comments: '', parent_id: o.parent || null, child_order: o.order || 0,
+      why: o.why || '', step: o.step || '', step_minutes: o.stepMinutes || 0, bundle: o.bundle || '', fixed: Boolean(o.fixed), description: o.description || '', comments: '', parent_id: o.parent || null, child_order: o.order || 0,
       added_at: o.added_at || '2026-12-15T03:00:00.000Z', updated_at: o.updated_at || '2026-12-15T03:00:00.000Z', finished_at: null,
     };
     gh.edit((rows) => rows.set(t.id, t));
