@@ -166,7 +166,7 @@ export function fromCsv(text) {
       deadline: deadline ? { date: deadline.day } : null,
       duration: minutes ? { amount: minutes, unit: 'minute' } : null,
       fixed: said('Fixed day', readYes) || false,
-      step: get('First step'),
+      step: get('First step').replace(/\s+/g, ' ').trim(),
       step_minutes: stepMinutes || 0,
       bundle: get('Bundle'),
       why: c.Why || '',
@@ -257,6 +257,8 @@ export function applyOp(rows, op) {
     // One step of it is done. Only that line is added to the notes and only that step is taken away, so notes and
     // steps written on another device in the meantime stay. Undo takes back the same two things.
     if (!t || t.checked) return;
+    // An Undo only goes over a step that came from here. One written elsewhere since stands, with its notes.
+    if (op.back && !op.over.includes(t.step || '')) return;
     const line = `Done: ${op.done}`;
     const lines = t.description ? t.description.split('\n') : [];
     const next = { ...t, updated_at: at, _pending: true };

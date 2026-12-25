@@ -9,7 +9,7 @@
 // Two things make that safe. A save whose answer never came back is looked up before anything is sent again (see
 // findLost). And all windows of the app on one device share one outbox (see saveOutbox).
 
-import { dayString } from './core.js';
+import { FIND, dayString } from './core.js';
 import { fromCsv, toCsv, project, inside, shelvable, SheetError } from './sheet.js';
 import { checkToken, config, createFiles } from './github.js';
 import { readTodoist, rowsFromTodoist, opsFromWaiting, finishedInTodoist } from './todoist.js';
@@ -472,9 +472,17 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
     return full;
   }
 
+  // The steps this device has given each task since it was opened, by hand or from Claude. See stepDone().
+  const stepsHere = new Map();
+  function noteSteps(op) {
+    const given = op.kind === 'place' ? Object.entries(op.points) : op.kind === 'update' ? [[op.id, op.args]] : [];
+    for (const [id, a] of given) if (a.step) stepsHere.set(id, [...(stepsHere.get(id) || []), a.step]);
+  }
+
   function enqueue(op) {
     // Disconnected in another window: there is no list to change here any more.
     if (follow() && !files) return null;
+    noteSteps(op);
     const full = queue({ ...op, today: dayString(now()) });
     onChange();
     flushSoon();
@@ -793,11 +801,11 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
     /** The first step of a task is done: it goes into the notes, and `next` takes its place. Returns how to undo it. */
     stepDone(id, next = '') {
       const t = item(id);
-      if (!t || !t.step) return null;
+      if (!t || !t.step || t.step === FIND) return null;
       const done = t.step;
       const back = { kind: 'step', id, done, minutes: t.step_minutes || 0, had: (t.description || '').split('\n').includes(`Done: ${done}`), back: true, label: `Undo a step of "${t.content}"` };
       enqueue({ kind: 'step', id, done, next, label: `One step of "${t.content}"` });
-      return () => enqueue(back);
+      return () => enqueue({ ...back, over: ['', FIND, ...(stepsHere.get(id) || []).filter((s) => s !== done)] });
     },
 
     close(id, label) {

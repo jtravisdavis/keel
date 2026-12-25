@@ -217,7 +217,8 @@ const actions = {
       const before = cardMemory();
       const shown = ui.card;
       let top = row;
-      while (top.ridesWithParent && model.rows.has(top.parentId)) top = model.rows.get(top.parentId);
+      // At most eight up: a sheet edited by hand can hold a task that is a step of itself.
+      for (let i = 0; i < 8 && top.ridesWithParent && model.rows.has(top.parentId); i += 1) top = model.rows.get(top.parentId);
       const last = row.parentId === top.id && top.children.length === 1;
       const snap = store.close(id);
       if (!snap) return;
@@ -266,7 +267,10 @@ const actions = {
       return;
     }
     const undo = store.stepDone(id, assistant.hasKey ? FIND : '');
-    if (!undo) return;
+    if (!undo) {
+      render(); // the step was changed on another device meanwhile: show what is there now
+      return;
+    }
     saveMemory({ ...before, run: 0 });
     ui.sheet = { type: 'step', id, next: true, at: Date.now() };
     render();
@@ -688,14 +692,16 @@ function timeAgo(iso) {
 
 // Tasks that Claude has not placed yet. Home never speaks of it, so this is where to see that it is stuck, and why.
 function unplacedHtml() {
-  const { count, problem } = sorter.unplaced;
+  const { count, problem, given } = sorter.unplaced;
   if (!count || store.isDemo) return '';
   const say = !assistant.hasKey
     ? 'Claude is not connected on this device, so it cannot give them a first step or put them in order. Until then the order is a guess.'
     : problem
     ? `The last try did not work. ${esc(problem)}`
+    : given
+    ? `Claude could not place ${given === count ? 'them' : `${given} of them`} after several tries.`
     : 'Claude works through them while the app is open.';
-  const button = !assistant.hasKey ? '<button data-act="claude-connect">Connect Claude</button>' : problem ? '<button data-act="place-again">Try again now</button>' : '';
+  const button = !assistant.hasKey ? '<button data-act="claude-connect">Connect Claude</button>' : problem || given ? '<button data-act="place-again">Try again now</button>' : '';
   return `<section id="unplaced"><h3>Not sorted by Claude yet</h3>
       <p>${plural(count, 'task')}. ${say}</p>
       ${button ? `<div class="choices">${button}</div>` : ''}</section>`;
@@ -2134,6 +2140,7 @@ document.addEventListener('click', (e) => {
       render();
       break;
     case 'close-sheet': {
+      if (ui.sheet && justNow(ui.sheet.at)) break; // the second half of a double tap
       // Closed without a word after a step was done: Claude finds the next one.
       const next = ui.sheet && ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       closeSheet();
@@ -2147,13 +2154,14 @@ document.addEventListener('click', (e) => {
       toast('Claude is looking at them again.');
       break;
     case 'step-find':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
       render();
       sorter.findStep(id);
       toast('Claude is finding the next step.');
       break;
     case 'sheet-step':
-      ui.sheet = { type: 'step', id };
+      ui.sheet = { type: 'step', id, at: Date.now() };
       render();
       if ($('#step-form')) $('#step-form [name="step"]').focus();
       break;
@@ -2341,8 +2349,9 @@ document.addEventListener('submit', (e) => {
     sorter.correct(form.dataset.entry, words);
     render();
   } else if (form.id === 'step-form') {
-    const { next } = ui.sheet || {};
+    const { next, at } = ui.sheet || {};
     const words = String(new FormData(form).get('step') || '').trim();
+    if (justNow(at) && words === form.step.defaultValue.trim()) return; // nothing typed yet: the second half of a double tap
     ui.sheet = null;
     if (words) actions.step(form.dataset.id, words, next);
     else if (next) sorter.findStep(form.dataset.id);

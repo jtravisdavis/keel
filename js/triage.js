@@ -22,9 +22,10 @@ const KEEP_MOST = 40;
 const REASON_FROM = 0.1; // how high in the order a task must stand before it gets a line saying why
 const PLACE_MOST = 25; // how many tasks to find a place for in one request
 const PLACE_PAUSE = 30 * 60000; // how long to leave it after that went wrong
-const PLACE_KEY = 'keel.place.v1'; // how often a task was asked about for nothing
-const PLACE_TRIES = 3; // after that many it is left alone, because every request costs money
-const NOT_ASKED = ['offline', 'busy', 'limit', 'auth', 'billing', 'permission', 'nokey', 'stopped']; // Claude never read it, so it does not count
+const PLACE_KEY = 'keel.place.v1'; // what was asked about for nothing, and how many to ask about at once
+const PLACE_TRIES = 3; // after that many a task is left alone for a week, because every request costs money
+const PLACE_WEEK = 7 * 86400000;
+const TOO_MUCH = ['cutoff', 'shape', 'timeout', 'refused']; // it may go better with fewer at once
 const TITLE_MOST = 300; // anything longer goes in the notes
 const LESSONS_MOST = 150;
 
@@ -692,26 +693,26 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   let placeProblem = ''; // why it went wrong the last time. Shown in the Ledger, and nowhere else
   let stepFor = null; // the task a next step was asked for just now. It is asked about alone, and at once
   const placeTried = new Set();
-  const inVain = () => {
+  // { vain: { task id: [times, when] }, most: how many at once }, kept on the device so that opening the app again
+  // does not start the count again.
+  const placeLog = () => {
     try {
-      return JSON.parse(storage.getItem(PLACE_KEY) || '{}') || {};
+      const log = JSON.parse(storage.getItem(PLACE_KEY) || '{}');
+      return { vain: Object.fromEntries(Object.entries(log.vain || {}).filter(([id, [, at]]) => taskNow(id) && Date.now() - at < PLACE_WEEK)), most: log.most || PLACE_MOST };
     } catch {
-      return {};
+      return { vain: {}, most: PLACE_MOST };
     }
   };
-  function countVain(ids, found) {
-    const n = inVain();
-    for (const id of ids) {
-      if (found(id)) delete n[id];
-      else n[id] = (n[id] || 0) + 1;
-    }
-    for (const id of Object.keys(n)) if (!taskNow(id)) delete n[id];
+  const keepLog = (log) => {
     try {
-      storage.setItem(PLACE_KEY, JSON.stringify(n));
+      storage.setItem(PLACE_KEY, JSON.stringify(log));
     } catch {
       /* no room left on the device: then it counts only until the app is closed */
     }
-  }
+  };
+  const countVain = (log, id) => { log.vain[id] = [((log.vain[id] || [0])[0]) + 1, Date.now()]; };
+  const givenUp = (log, id) => (log.vain[id] || [0])[0] >= PLACE_TRIES;
+
   // What a found step was looked for with. When this has changed the answer is about a step that is already done.
   const stepStamp = (id) => {
     const t = taskNow(id);
@@ -728,13 +729,13 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     if (!one && Date.now() < placeAfter) return;
     stepFor = null;
     const now = view();
-    const vain = inVain();
+    const log = placeLog();
     const busy = new Set(entries.filter((e) => e.state === 'new' || e.state === 'asking').map((e) => e.taskId));
     const wanted = [...now.rows.values()]
-      .filter((r) => (one ? r.id === one && r.finding : (!r.parentId || r.finding) && !busy.has(r.id) && !placeTried.has(r.id) && !(vain[r.id] >= PLACE_TRIES)))
+      .filter((r) => (one ? r.id === one && r.finding : (!r.parentId || r.finding) && !busy.has(r.id) && !placeTried.has(r.id) && !givenUp(log, r.id)))
       .filter((r) => r.finding || lacksPlace(r))
       .sort((a, b) => Number(Boolean(b.finding)) - Number(Boolean(a.finding)))
-      .slice(0, PLACE_MOST)
+      .slice(0, log.most)
       .map((r) => r.id);
     if (!wanted.length) return;
     placing = true;
@@ -743,16 +744,25 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       const { system, text: words, refs } = placeRequest(wanted, { ...now, now: new Date() });
       const points = readPlaces(await assistant.answer({ system, text: words, schema: PLACE_SCHEMA, effort: 'medium' }), { refs, wanted });
       placeProblem = '';
-      countVain(wanted, (id) => id in points);
+      const after = { ...placeLog(), most: PLACE_MOST };
+      for (const id of wanted) {
+        if (id in points) delete after.vain[id];
+        else countVain(after, id);
+      }
+      keepLog(after);
       const undone = new Set(entries.filter((e) => e.undone).map((e) => e.taskId));
       for (const id of wanted) {
-        const late = stepStamp(id) !== sent.get(id);
-        if (!late) placeTried.add(id);
+        // Changed while Claude was reading: this answer is about how it was. It is asked about once more.
+        if (stepStamp(id) !== sent.get(id)) {
+          delete points[id];
+          continue;
+        }
+        placeTried.add(id);
         const p = points[id];
         if (!p) continue;
         const { step, step_minutes: stepMinutes, bundle, fixed, ...spot } = p;
         const row = now.rows.get(id);
-        const alsoStep = !late && step !== undefined && (row.finding || !undone.has(id));
+        const alsoStep = step !== undefined && (row.finding || !undone.has(id));
         points[id] = {
           ...(row.parentId ? {} : spot), // a step goes where its task goes
           // A step that is in the notes as done is not the next one, whatever Claude says.
@@ -762,16 +772,28 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       }
       store.place(points, now.today);
     };
+    let elsewhere = false;
     try {
-      // Of two open windows only one does this.
-      if (locks) await locks.request(`${KEY}.place`, { ifAvailable: true }, (lock) => (lock ? ask() : wanted.forEach((id) => placeTried.add(id))));
-      else await ask();
+      // Of two open windows only one does this. A next step somebody is waiting for takes its turn.
+      if (!locks) await ask();
+      else if (one) await locks.request(`${KEY}.place`, ask);
+      else await locks.request(`${KEY}.place`, { ifAvailable: true }, (lock) => (lock ? ask() : (elsewhere = true)));
     } catch (err) {
-      if (!NOT_ASKED.includes(err.code)) countVain(wanted, () => false);
+      // Whose fault it was shows only when a task was asked about alone. Until then the next try is with fewer.
+      if (TOO_MUCH.includes(err.code)) {
+        const after = placeLog();
+        if (wanted.length === 1) countVain(after, wanted[0]);
+        else after.most = Math.max(1, Math.floor(wanted.length / 2));
+        keepLog(after);
+      }
       placeAfter = Date.now() + PLACE_PAUSE;
       placeProblem = err.message || 'Something went wrong.';
     }
     placing = false;
+    if (elsewhere) {
+      placeAfter = Date.now() + 60000;
+      return;
+    }
     run();
   }
 
@@ -871,6 +893,9 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   /** One step is done and nobody has said what comes next: Claude finds it. */
   function findStep(taskId) {
     placeTried.delete(taskId);
+    const log = placeLog();
+    delete log.vain[taskId];
+    keepLog(log);
     stepFor = taskId;
     run();
   }
@@ -881,7 +906,9 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     findStep,
     /** Tasks still without a place, and why, for the Ledger. */
     get unplaced() {
-      return { count: [...view().rows.values()].filter((r) => !r.parentId && lacksPlace(r)).length, problem: placeProblem };
+      const log = placeLog();
+      const without = [...view().rows.values()].filter((r) => !r.parentId && lacksPlace(r));
+      return { count: without.length, given: without.filter((r) => givenUp(log, r.id)).length, problem: placeProblem };
     },
     /** The person asked for another try, so what was given up on counts again too. */
     placeAgain() {

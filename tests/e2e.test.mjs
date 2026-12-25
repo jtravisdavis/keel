@@ -2351,6 +2351,50 @@ test('a step of something long: Done asks whether all of it is done, and keeps w
   await ctx.close();
 });
 
+test('the second half of a double tap does not skip the question what comes next', async () => {
+  const api = fakeSheet();
+  const t = api.add('Write the report', { day: day(0), labels: ['work'], minutes: 90, step: 'Open the old one', stepMinutes: 5, at: AT });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  for (const second of ['#step-form button[type="submit"]', '.scrim']) {
+    await page.click('[data-act="card-done"]');
+    await beat(page);
+    await page.evaluate((next) => {
+      document.querySelector('[data-act="part-more"]').click();
+      setTimeout(() => document.querySelector(next).click(), 150);
+    }, second);
+    await beat(page);
+    assert.equal(await page.locator('#step-form').count(), 1, `still asking after a second tap on ${second}`);
+    const toast = await page.evaluate(() => document.querySelector('#toast').getBoundingClientRect().bottom);
+    const sheet = await page.evaluate(() => document.querySelector('.sheet').getBoundingClientRect().top);
+    assert.ok(toast <= sheet, 'and the message stands clear of it');
+    await page.keyboard.press('Escape');
+    await page.click('#toast button');
+    await settle(page);
+    assert.equal(api.rows().get(t.id).step, 'Open the old one');
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a sheet broken by hand, with a task that is a step of itself, does not freeze the app', async () => {
+  const api = fakeSheet();
+  const a = api.add('Goes round', { labels: ['work'] });
+  const b = api.add('And round', { labels: ['work'], parent: a.id });
+  const c = api.add('By itself', { labels: ['work'] });
+  api.change(a.id, { parent_id: b.id });
+  api.change(c.id, { parent_id: c.id });
+  const { ctx, page, errors } = await open(api, { view: 'ledger' });
+  for (const t of [c, a]) {
+    await page.fill('#search', t.content);
+    await page.click(`[data-row="${t.id}"] .title`);
+    await page.locator(`[data-row="${t.id}"] [data-act="done"]`).first().click();
+    await settle(page);
+    assert.equal(api.rows().get(t.id).checked, true);
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('the steps inside a task come one by one, and the first step can be put in your own words', async () => {
   const api = fakeSheet();
   const trip = api.add('Plan the trip', { day: day(0), labels: ['work'], at: { ...AT, impact: 80 } });

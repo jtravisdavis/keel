@@ -271,6 +271,66 @@ test('what Claude cannot answer is not asked about forever, and a next step is a
   assert.deepEqual([kid.step, kid.bundle, kid.at || null], ['Open the form', '', null], 'a step goes where its task goes');
 });
 
+test('a bad patch does not cost a batch its place: the next try is with fewer, and it works out once Claude is well', async () => {
+  const seed = Array.from({ length: 10 }, (_, i) => ({ id: `s${i}`, content: `Task ${i}`, labels: ['work'], day: TODAY }));
+  const storage = fakeStorage();
+  const wait = async () => { for (let i = 0; i < 30; i += 1) await tick(); };
+  const { store } = setup([], seed, { storage });
+  const start = async (places) => {
+    const s = setup([], [], { storage, store, places });
+    s.sorter.run();
+    await wait();
+    return s;
+  };
+  const sizes = [];
+  for (const code of ['timeout', 'request', 'cutoff', 'offline', 'timeout']) sizes.push(Number((await start(() => new AssistantError(code, 'no'))).placing[0].text.match(/these (\d+)/)[1]));
+  assert.deepEqual(sizes, [10, 5, 5, 2, 2], 'fewer at once only when that may help');
+  const well = await start((req) => store.items.filter((t) => new RegExp(`\\b${refOf(req, t.content)}\\b`).test(req.text)).map((t) => ({ ref: refOf(req, t.content), ...POINT, ...START })));
+  assert.ok(store.items.every((t) => t.at && t.at.on), 'all of them got their place');
+  assert.deepEqual(well.sorter.unplaced, { count: 0, given: 0, problem: '' });
+});
+
+test('what was given up on is said in the Ledger, and can be tried again', async () => {
+  const storage = fakeStorage();
+  const wait = async () => { for (let i = 0; i < 12; i += 1) await tick(); };
+  const { store } = setup([], [{ id: 'odd', content: 'Odd one', labels: ['work'], day: TODAY }], { storage });
+  let s;
+  for (let i = 0; i < 4; i += 1) {
+    s = setup([], [], { storage, store, places: () => [] });
+    s.sorter.run();
+    await wait();
+  }
+  assert.equal(s.placing.length, 0, 'the fourth time it is not asked about');
+  assert.deepEqual(s.sorter.unplaced, { count: 1, given: 1, problem: '' });
+  s.sorter.placeAgain();
+  await wait();
+  assert.equal(s.placing.length, 1);
+});
+
+test('while another window finds places this one does not, but a next step somebody waits for takes its turn', async () => {
+  let held = true;
+  const queue = [];
+  const locks = { async request(name, options, work) {
+    const go = work || options;
+    if (!name.endsWith('.place')) return go({});
+    if (!held) return go({});
+    if (work) return go(null);
+    await new Promise((r) => queue.push(r));
+    return go({});
+  } };
+  const { sorter, placing } = setup([], [{ id: 'a', content: 'Long one', labels: ['work'], day: TODAY, step: '?', at: { ...POINT, on: TODAY } }], { locks });
+  sorter.run();
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 0);
+  sorter.findStep('a');
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 0);
+  held = false;
+  queue.forEach((r) => r());
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(placing.length, 1);
+});
+
 test('an answer that comes after the step was done does not bring that step back', async () => {
   const seed = [{ id: 'r', content: 'Write the report', labels: ['work'], day: TODAY }];
   let n = 0;

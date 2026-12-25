@@ -106,6 +106,24 @@ test('finishing one step leaves notes and steps from another device alone, and s
   await quiet(d);
   const t = gh.find('Write the report');
   assert.deepEqual([t.step, t.step_minutes, t.description], ['Open the old one', 5, 'For the board. Budget is 40k, ask Priya\nPriya says yes']);
+  // A step written on another device since is not written over by an Undo here.
+  const again = d.store.stepDone(id, '?');
+  await quiet(d);
+  gh.change(id, { step: 'Theirs' });
+  await d.sync({ full: true });
+  again();
+  await quiet(d);
+  assert.equal(gh.find('Write the report').step, 'Theirs');
+  // One from here is: the next step was typed, and then Undo was tapped.
+  const third = d.store.stepDone(id, '');
+  d.store.update(id, { step: 'What I typed next' });
+  third();
+  await quiet(d);
+  assert.equal(gh.find('Write the report').step, 'Theirs');
+  // A line break typed into the cell by hand does not end up in the notes twice.
+  const [h] = gh.files.get('tasks.csv').text.split('\n');
+  const broken = [...fromCsv(`${h}\n${h.split(',').map((c) => ({ Task: 'A', 'First step': '"Two\nlines"' }[c] || '')).join(',')}\n`).values()][0];
+  assert.equal(broken.step, 'Two lines');
   // Laid on twice it is the same as once.
   const rows = new Map([['x', { id: 'x', status: 'open', content: 'X', step: 'S', description: '' }]]);
   const op = { kind: 'step', id: 'x', done: 'S', next: '?', createdAt: `${TODAY}T10:00:00.000Z` };

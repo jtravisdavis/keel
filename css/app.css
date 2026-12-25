@@ -969,6 +969,8 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 /* On Home it stays clear of the button and the keyboard. */
 body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + var(--card, 0px) + env(safe-area-inset-bottom)); }
 .kb-up body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem); }
+/* While something is being asked, a message stands at the top, clear of the answers. */
+body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top)); bottom: auto; }
 
 /* ---------- first visit ---------- */
 
