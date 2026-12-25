@@ -59,8 +59,8 @@ test('the first device starts the sheet, and what is typed becomes a row anyone 
   assert.equal(row.description, 'Two\nlines');
   assert.equal(row.due.date, `${TODAY}T09:00:00`);
   const [head, first] = gh.files.get('tasks.csv').text.split('\n');
-  assert.match(head, /^Task,Status,Side,Due,Time,Repeats.*,Urgent,Impact,Focus,Action,Work,Weight,Sure,Placed,/);
-  assert.match(first, /^"Book flights, ""cheap"" ones",open,work,2026-12-24,09:00,,,20,,The price goes up tonight\./);
+  assert.match(head, /^Task,Status,Side,Due,Time,Repeats.*,Urgent,Impact,Focus,Action,Work,Weight,Sure,Loss,Clock,Placed,/);
+  assert.match(first, /^"Book flights, ""cheap"" ones",open,work,2026-12-24,09:00,,,20,,,,,,The price goes up tonight\./);
   assert.match(gh.writes()[0].body.message, /^app: 1 change \([0-9a-f]{8}\)$/, 'the note on the save says nothing about the task');
   assert.ok(![...gh.files.values()].some((f) => f.text.includes(gh.token)), 'the token is never written to the repository');
 });

@@ -752,11 +752,14 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       refresh();
     },
 
-    add({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, at = null, why = '', parentId = null, order = 0 }) {
+    add({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, at = null, why = '', fixed = false, step = '', stepMinutes = 0, bundle = '', parentId = null, order = 0 }) {
       const id = `t-${uuid()}`;
       const args = { content, description, labels, at, why, due: day ? { date: time ? `${day}T${time}:00` : day, string: repeat || '', is_recurring: Boolean(repeat) } : null };
       if (minutes) args.duration = { amount: minutes, unit: 'minute' };
       if (deadline) args.deadline = { date: deadline };
+      if (step) Object.assign(args, { step, step_minutes: stepMinutes });
+      if (bundle) args.bundle = bundle;
+      if (fixed) args.fixed = true;
       if (parentId) args.parent_id = parentId;
       if (order) args.child_order = order;
       enqueue({ kind: 'add', id, label: `Add "${content}"`, args });
@@ -781,7 +784,7 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       return enqueue({ kind: 'update', id, args, label: label || 'Update a task' });
     },
 
-    /** Give tasks their place on the map: { id: point }. Only those that have none yet take it. */
+    /** Give tasks their place on the map, a first step and a bundle: { id: { ...point, step, step_minutes, bundle } }. Each takes only what it has not got yet. */
     place(points, on) {
       const n = Object.keys(points).length;
       if (n) enqueue({ kind: 'place', points, on, label: `Work out what comes first for ${plural(n, 'task')}` });

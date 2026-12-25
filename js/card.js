@@ -1,0 +1,92 @@
+// The card on Home: one thing to do, with its first step. This decides which one.
+// It takes the order the lists have (Tideline, see space.js) and adds what an order alone cannot know: what
+// was just put aside, what has a time of its own, and what the last few cards were.
+// No DOM and no network here, so every rule can be tested on its own.
+
+import { diffDays, inMode, stepIn, byRank } from './core.js';
+import { AT_RISK } from './space.js';
+
+export const LOOK_AHEAD = 7; // days: how far before its day a task may be offered
+export const QUICK_RUN = 3; // after this many quick ones, one that needs real focus
+const REST_HOURS = 3; // how long "Not now" puts a card aside
+const EARLY = 15; // minutes before its time a task with a time comes up
+const LATE = 60; // minutes after it that it still goes before everything else
+
+const needsFocus = (row) => row.deep || row.point.focus >= 60 || row.minutes >= 90;
+// By its name, so that the last one left of a bundle still counts as part of it.
+const bundleOf = (row) => (row.bundleName ? row.bundleName.toLowerCase() : row.id);
+
+/** What the card shows of a task: the words in big letters, and which task a tap on Done finishes. */
+export function faceOf(row, rows) {
+  const inside = stepIn(row, rows);
+  if (inside) return { text: inside.content, of: row.content, id: inside.id, minutes: inside.minutes, part: false };
+  const up = row.parentId ? rows.get(row.parentId) : null;
+  if (!row.step || row.step === row.content) return { text: row.content, of: up ? up.content : '', id: row.id, minutes: row.minutes, part: false };
+  // Its step is not the whole of it when the task is much longer. Then Done asks what comes next.
+  const long = row.deep || row.minutes > Math.max(20, 2 * row.stepMinutes) || (!row.minutes && row.point.focus >= 50);
+  return { text: row.step, of: row.content, id: row.id, minutes: row.stepMinutes, part: long && !row.recurring };
+}
+
+function mayShow(row, rows, { mode, today, at, rest, now }) {
+  if (row.thought || row.ridesWithParent || !inMode(row, mode)) return false;
+  if (rest[row.id] && rest[row.id] > now.toISOString()) return false;
+  // Every step inside it waits for a day of its own: there is nothing to do on the task itself yet.
+  if (row.children.length && !stepIn(row, rows)) return false;
+  if (row.bucket === 'now') return !(row.time && row.day === today && minutesOf(row.time) > at + EARLY);
+  if (row.bucket !== 'ahead') return false;
+  // A day the person chose, a time or a repeat means that day and not before.
+  if (row.fixed || row.time || row.recurring) return false;
+  return diffDays(row.day, today) <= LOOK_AHEAD || row.risk >= AT_RISK;
+}
+
+const minutesOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+
+/**
+ * The one thing to show, or null.
+ * @param {Map} rows rows from derive()
+ * @param {object} o
+ * @param {string} o.mode 'work', 'personal' or 'all'
+ * @param {object} o.memory see freshMemory()
+ * @param {string|null} [o.held] the task on the card right now. It stays, unless something is about to be lost
+ * @returns {{row: object, focus: boolean}|null} focus: offered because of the quick ones before it
+ */
+export function pickCard(rows, { mode, today, now = new Date(), memory, held = null }) {
+  const at = now.getHours() * 60 + now.getMinutes();
+  const list = [...rows.values()].filter((r) => mayShow(r, rows, { mode, today, at, rest: memory.rest, now })).sort(byRank);
+  if (!list.length) return null;
+
+  const due = list.find((r) => r.day === today && r.time && at <= minutesOf(r.time) + LATE);
+  if (due) return { row: due, focus: false };
+  const risky = list[0].risk >= AT_RISK;
+  const kept = held && list.find((r) => r.id === held.id);
+  if (kept && (!risky || kept.risk >= AT_RISK)) return { row: kept, focus: held.focus };
+
+  if (memory.run >= QUICK_RUN && !list.some((r) => r.risk >= AT_RISK)) {
+    const deep = list.filter(needsFocus).sort((a, b) => b.worth - a.worth)[0];
+    if (deep) return { row: deep, focus: true };
+  }
+  // Two in a row from one bundle, then something else, so that one big thing does not take the whole day.
+  const [a, b] = memory.last;
+  const others = a && a === b ? list.filter((r) => bundleOf(r) !== a || r.risk >= AT_RISK) : list;
+  return { row: others[0] || list[0], focus: false };
+}
+
+// ---------- what the card remembers, on this device and for the day ----------
+
+/** run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. */
+export function freshMemory(saved, today, now = new Date()) {
+  const m = saved && typeof saved === 'object' ? saved : {};
+  const rest = Object.fromEntries(Object.entries(m.rest || {}).filter(([, until]) => until > now.toISOString()));
+  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], rest } : { day: today, run: 0, last: [], rest };
+}
+const seen = (memory, row) => [...memory.last, bundleOf(row)].slice(-2);
+
+/** A task or a step was finished. top: the task itself, when a step inside it was. */
+export function afterDone(memory, row, top = row) {
+  return { ...memory, run: needsFocus(row) ? 0 : memory.run + 1, last: seen(memory, top) };
+}
+/** "Not now": it rests, and nothing else about it changes. */
+export function afterRest(memory, { row, focus }, now = new Date()) {
+  const until = new Date(now.getTime() + REST_HOURS * 3600000).toISOString();
+  return { ...memory, run: focus ? 0 : memory.run, last: seen(memory, row), rest: { ...memory.rest, [row.id]: until } };
+}

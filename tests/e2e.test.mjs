@@ -101,12 +101,14 @@ function todoistRoute(td) {
 
 const traffic = new WeakMap();
 
-async function open(api, { signIn = true, todoist = null, claude = null, init = null, width = 390, view = 'now', touch = false } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height: 844 }, ...(touch ? { isMobile: true, hasTouch: true } : {}) });
+async function open(api, { signIn = true, todoist = null, claude = null, init = null, width = 390, height = 844, view = 'now', touch = false, mode = null } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, ...(touch ? { isMobile: true, hasTouch: true } : {}) });
   await ctx.route('https://api.github.com/**', api.route);
   if (todoist) await ctx.route('https://api.todoist.com/**', todoistRoute(todoist));
   if (claude) await ctx.route('https://api.anthropic.com/**', claude.handle);
   if (init) await ctx.addInitScript(init);
+  // Which side shows would otherwise depend on the hour the tests run.
+  if (mode) await ctx.addInitScript(`localStorage.getItem('keel.mode') || localStorage.setItem('keel.mode', JSON.stringify({ mode: '${mode}', until: '2099-01-01' }))`);
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -1277,7 +1279,7 @@ function fakeClaude() {
   return claude;
 }
 
-const KEEP = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null };
+const KEEP = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null, step: '', bundle: '' };
 const withKey = (key = 'sk-ant-good-key') => `localStorage.setItem('keel.claude.key', ${JSON.stringify(key)});`;
 test('Tell Claude: set up the key, type a change, approve it, and the sheet gets exactly that', async () => {
   const api = fakeSheet();
@@ -1707,7 +1709,7 @@ test('the held welcome back is shown when a try the app makes by itself is the f
 
 // ---------- Home: put it down, and it gets sorted ----------
 
-const ITEM = { change: false, title: '', urgent: 42, impact: 38, focus: 27, act: 86, work: 84, weight: 25, sure: 72, steps: [], day: null, time: null, deadline: null, minutes: null, waiting: false, repeat: null, note: '', why: '', already: null };
+const ITEM = { change: false, title: '', urgent: 42, impact: 38, focus: 27, act: 86, work: 84, weight: 25, sure: 72, loss: 20, clock: 'flat', step: '', step_minutes: 0, bundle: '', fixed_day: false, bundle_with: [], steps: [], day: null, time: null, deadline: null, minutes: null, waiting: false, repeat: null, note: '', why: '', already: null };
 const sorted = (items, more = {}) => ({ text: JSON.stringify({ items: [].concat(items).map((i) => ({ ...ITEM, day: day(1), ...i })), question: null, lesson: null, ...more }) });
 const asks = (claude) => claude.requests.filter((r) => r.path === '/v1/messages');
 
@@ -1719,10 +1721,10 @@ test('Home is one box and one button, and what is typed is filed with its side, 
     { title: 'Plan the team retreat', urgent: 48, impact: 77, why: 'Rooms go early.', steps: ['Call two venues', 'Set the budget'].map((title) => ({ title, minutes: 15, focus: 20, day: null })) },
     { title: 'Learn to bake', act: 14, work: 6, day: day(20) },
   ]);
-  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', mode: 'personal' });
   assert.equal(await page.locator('.tabs').count(), 0);
   assert.equal(await page.locator('.pill').count(), 0, 'nothing else asks for attention');
-  assert.equal(await page.locator('.home button:visible').count(), 2, 'the round button and the way to the lists');
+  assert.equal(await page.locator('.home button:visible').count(), 2, 'the round button and the way to the lists: with nothing to do on this side there is no card');
 
   await page.fill('#dump', 'plan the team retreat, rooms go early. also learn to bake someday');
   await page.press('#dump', 'Enter');
@@ -2210,12 +2212,210 @@ test('a thought comes back on its day, one at a time, to become a task, wait lon
   await ctx.close();
 });
 
+// ---------- the card on Home, first steps and bundles ----------
+
+const AT = { urgent: 50, impact: 50, focus: 25, act: 90, work: 90, weight: 20, sure: 80, loss: 10, clock: 'flat', on: day(0) };
+const card = (page) => page.locator('.card').innerText();
+
+test('the card shows one thing with its first step; Done, Undo and Not now each do only that', async () => {
+  const api = fakeSheet();
+  const dana = api.add('Reply to Dana', { day: day(0), labels: ['work'], step: 'Look at the calendar', stepMinutes: 3, at: { ...AT, impact: 90 } });
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 70 } });
+  api.add('Buy soap', { day: day(0), labels: ['personal'], at: { ...AT, work: 10, impact: 99 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  assert.equal(await page.locator('.card').count(), 1);
+  assert.match(await page.locator('.card-step').innerText(), /^Look at the calendar$/);
+  assert.match(await card(page), /Reply to Dana/);
+  assert.match(await card(page), /3 min/);
+  assert.doesNotMatch(await card(page), /venue|soap/i, 'one thing, and only from the side that shows');
+
+  await page.click('[data-act="card-done"]');
+  await settle(page);
+  assert.equal(api.rows().get(dana.id).checked, true);
+  assert.match(await page.locator('#toast').innerText(), /Done: Reply to Dana/, 'the big words were only the step, so it says what was finished');
+  assert.match(await card(page), /Book the venue/);
+  await page.click('#toast button');
+  await settle(page);
+  assert.equal(api.rows().get(dana.id).checked, false);
+  assert.match(await card(page), /Reply to Dana/, 'the same card is back');
+
+  const before = JSON.stringify(api.rows().get(dana.id));
+  await page.click('[data-act="card-rest"]');
+  await settle(page);
+  assert.match(await card(page), /Book the venue/);
+  assert.equal(JSON.stringify(api.rows().get(dana.id)), before, 'resting changes nothing about the task');
+  await page.reload();
+  await page.waitForSelector('.card');
+  assert.match(await card(page), /Book the venue/, 'it goes on resting when the app is opened again');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.card', { state: 'detached' });
+  await page.click('#toast button');
+  assert.match(await card(page), /Book the venue/);
+  assert.equal(api.rows().get(venue.id).checked, false);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the card makes way while something is typed or said, and comes back', async () => {
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const speech = 'window.SpeechRecognition = window.webkitSpeechRecognition = class { start() {} stop() { this.onend(); } abort() {} };';
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: PHONE_KEYBOARD + speech, touch: true });
+  const shown = () => page.locator('.card').isVisible();
+  await page.reload();
+  await page.waitForSelector('.card');
+  assert.equal(await shown(), true, 'the first thing there is when the app opens');
+  await page.touchscreen.tap(200, 250);
+  assert.equal(await shown(), false, 'the keyboard takes its place');
+  await page.keyboard.type('b');
+  assert.equal(await shown(), false);
+  await page.keyboard.press('Backspace');
+  await page.evaluate(() => document.activeElement.blur());
+  assert.equal(await shown(), true);
+  await page.tap('#home-go');
+  assert.equal(await shown(), false, 'nothing else is there while it listens');
+  await page.tap('#home-go');
+  assert.equal(await shown(), true);
+  await page.tap('.card-of, .card-bits, .card', { position: { x: 5, y: 5 } });
+  assert.notEqual(await page.evaluate(() => window.visualViewport.height), 508, 'a touch beside its buttons does not bring the keyboard');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a step of something long: Done asks whether all of it is done, and keeps what was', async () => {
+  const api = fakeSheet();
+  const t = api.add('Write the report', { day: day(0), labels: ['work', 'deep'], minutes: 120, step: 'Open the old one', stepMinutes: 5, description: 'For the board', at: { ...AT, focus: 80 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  const row = () => api.rows().get(t.id);
+  await page.click('[data-act="card-done"]');
+  assert.match(await page.locator('.sheet').innerText(), /Is all of “Write the report” done\?/);
+  await page.click('[data-act="part-more"]');
+  await page.fill('#step-form [name="step"]', 'Write the first heading');
+  await page.press('#step-form [name="step"]', 'Enter');
+  await settle(page);
+  assert.deepEqual([row().checked, row().step, row().description], [false, 'Write the first heading', 'For the board\nDone: Open the old one']);
+  assert.equal(await page.locator('.card-step').innerText(), 'Write the first heading');
+  assert.equal(api.lessons().length, 0, 'going on to the next step corrects nobody');
+
+  await page.click('[data-act="card-done"]');
+  await page.click('[data-act="part-more"]');
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert.equal(row().step, '');
+  await page.click('#toast button');
+  await settle(page);
+  assert.deepEqual([row().step, row().description], ['Write the first heading', 'For the board\nDone: Open the old one'], 'Undo puts the step back');
+  await page.click('[data-act="card-done"]');
+  await page.click('[data-act="part-all"]');
+  await settle(page);
+  assert.equal(row().checked, true);
+  assert.equal(await page.locator('.card').count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the steps inside a task come one by one, and the first step can be put in your own words', async () => {
+  const api = fakeSheet();
+  const trip = api.add('Plan the trip', { day: day(0), labels: ['work'], at: { ...AT, impact: 80 } });
+  const a = api.add('Pick a week', { parent: trip.id, order: 1 });
+  const b = api.add('Book a room', { parent: trip.id, order: 2 });
+  const form = api.add('Send the form', { day: day(0), labels: ['work'], step: 'Find the form', at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  const big = () => page.locator('.card-step').innerText();
+  assert.equal(await big(), 'Pick a week');
+  await page.click('[data-act="card-done"]');
+  await settle(page);
+  assert.equal(await big(), 'Book a room');
+  await page.click('[data-act="card-done"]');
+  await settle(page);
+  assert.match(await page.locator('#toast').innerText(), /That was the last step/);
+  assert.equal(await big(), 'Plan the trip');
+  assert.deepEqual([a, b, trip].map((t) => api.rows().get(t.id).checked), [true, true, false], 'finishing the steps does not finish the task behind their back');
+  await page.click('[data-act="card-done"]');
+  await settle(page);
+
+  await page.click('.card-step');
+  await page.fill('#step-form [name="step"]', 'Ask Priya for the form');
+  await page.click('#step-form button[type="submit"]');
+  await settle(page);
+  assert.equal(api.rows().get(form.id).step, 'Ask Priya for the form');
+  assert.equal(await big(), 'Ask Priya for the form');
+  assert.match(api.lessons()[0], /first step they want is “Ask Priya for the form”, not “Find the form”/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a bundle is one line in the list, opens with a tap, and a task can be taken out of it', async () => {
+  const api = fakeSheet();
+  const names = ['Pick the three venues', 'Order lunch', 'Print the name tags'];
+  const [, lunch] = names.map((n, i) => api.add(n, { day: day(0), labels: ['work'], bundle: 'March gathering', at: { ...AT, impact: 80 - i * 10 } }));
+  api.add('Reply to Dana', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api);
+  assert.match(await pill(page), /All 4 in place/, 'what is tucked away still counts');
+  assert.equal(await page.locator('.bundle').innerText(), 'March gathering: show 2 more');
+  assert.equal(await page.getByText('Order lunch').count(), 0);
+  await page.click('.bundle');
+  assert.equal(await page.locator('.mates > li').count(), 2);
+  await page.locator('.mates .title', { hasText: 'Order lunch' }).click();
+  await page.click('[data-act="unbundle"]');
+  await settle(page);
+  assert.equal(api.rows().get(lunch.id).bundle, '-');
+  assert.match(api.lessons()[0], /“Order lunch” is not part of “March gathering”/);
+  assert.equal(await page.locator('.mates > li').count(), 1);
+  await page.click('#toast button');
+  await settle(page);
+  assert.equal(api.rows().get(lunch.id).bundle, 'March gathering');
+  assert.equal(api.lessons().length, 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a new thought gets its first step and joins what it belongs to, and Undo takes both back', async () => {
+  const api = fakeSheet();
+  const cake = api.add('Order the cake', { day: day(1), labels: ['personal'], at: { ...AT, work: 10 } });
+  const claude = fakeClaude();
+  claude.answer = (body) => sorted({ title: 'Buy candles', work: 8, step: 'Count how many are needed', step_minutes: 2, bundle: 'Birthday party', bundle_with: [claude.ref(body, 'Order the cake')] });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', mode: 'personal' });
+  await page.fill('#dump', 'candles for the birthday');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  await settle(page);
+  const made = api.find('Buy candles');
+  assert.deepEqual([made.step, made.step_minutes, made.bundle], ['Count how many are needed', 2, 'Birthday party']);
+  assert.equal(api.rows().get(cake.id).bundle, 'Birthday party');
+  assert.match(await page.locator('.receipt').innerText(), /Birthday party/);
+  assert.match(await card(page), /Birthday party, 1 of 2/);
+  await page.click('[data-act="sort-undo"]');
+  await settle(page);
+  assert.equal(api.rows().get(cake.id).bundle, '', 'the one that was there before stands alone again');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a day you choose is kept: the card offers other things early, but not that one', async () => {
+  const api = fakeSheet();
+  const a = api.add('Call the bank', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  api.add('Draft the letter', { day: day(4), labels: ['work'], at: { ...AT, impact: 60 } });
+  const { ctx, page, errors } = await open(api);
+  await page.click(`[data-row="${a.id}"] .title`);
+  await page.click(`[data-row="${a.id}"] .detail [data-act="move"][data-days="1"]`);
+  await settle(page);
+  assert.equal(api.rows().get(a.id).fixed, true);
+  await page.click('.tab[data-view="home"]');
+  assert.match(await card(page), /Draft the letter/);
+  assert.match(await card(page), /Set for/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 for (const width of [320, 390, 1280]) {
   test(`Home fits a ${width}px screen: nothing scrolls sideways and every button can be tapped`, async () => {
     const api = fakeSheet();
+    api.add('Write down everything that the visiting team needs to know before they arrive', { day: day(0), labels: ['work', 'deep'], minutes: 90, deadline: day(2), step: 'Open last year’s document and copy the headings that still apply', stepMinutes: 5, bundle: 'The long planned visit of the team', why: 'They are packing this week and have asked twice.', at: { ...AT, focus: 80 } });
+    api.add('Book the van', { day: day(0), labels: ['work'], bundle: 'The long planned visit of the team', at: AT });
     const claude = fakeClaude();
     claude.answer = (body, n) => (n === 1 ? sorted({ title: 'A rather long title for one small thing that has to wrap onto lines', why: 'A reason.' }) : sorted({ title: 'X' }, { question: { ask: 'Which one do you mean by that?', options: [{ label: 'The first of the two', means: '' }, { label: 'The second', means: '' }] } }));
-    const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', width });
+    const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home', mode: 'work', width, height: width === 320 ? 568 : 844 });
     const check = async (where) => {
       const r = await page.evaluate(() => {
         const small = [...document.querySelectorAll('.home button, .sheet button, .sheet label')].filter((b) => b.offsetParent && b.getBoundingClientRect().height < 24).map((b) => b.innerText);
@@ -2223,7 +2423,17 @@ for (const width of [320, 390, 1280]) {
       });
       assert.deepEqual(r, { wide: 0, small: [] }, where);
     };
+    await page.waitForSelector('.card');
     await check('empty');
+    const room = await page.evaluate(() => ({ bottom: document.querySelector('#home-go').getBoundingClientRect().bottom, height: innerHeight, page: document.querySelector('.home main').clientHeight }));
+    assert.ok(room.bottom <= room.height, 'the button is not pushed off the screen');
+    assert.ok(room.page >= 80, `there is room to write above the card: ${room.page}`);
+    await page.click('.card-step');
+    await check('first step');
+    await page.keyboard.press('Escape');
+    await page.click('[data-act="card-done"]');
+    await check('all of it?');
+    await page.keyboard.press('Escape');
     await page.fill('#dump', 'averyveryveryveryveryveryveryveryverylongwordwithoutanyspaces and more');
     await check('typing');
     await page.press('#dump', 'Enter');

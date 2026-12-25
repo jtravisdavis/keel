@@ -2,16 +2,16 @@
 // spreadsheet can open. This file turns tasks into that text and back, and knows how one change alters it.
 // No DOM and no network here, so every rule can be tested on its own.
 
-import { LABEL, dayString } from './core.js';
+import { FIND, LABEL, dayString } from './core.js';
 import { nextRepeat, pinRepeat } from './repeat.js';
-import { cleanPoint } from './space.js';
+import { CLOCKS, cleanPoint } from './space.js';
 
 export const COLUMNS = [
-  'Task', 'Status', 'Side', 'Due', 'Time', 'Repeats', 'Deadline', 'Minutes', 'Labels', 'Why', 'Notes', 'Comments',
-  'Urgent', 'Impact', 'Focus', 'Action', 'Work', 'Weight', 'Sure', 'Placed', 'Step of', 'Order', 'Added', 'Changed', 'Finished', 'Id',
+  'Task', 'Status', 'Side', 'Due', 'Time', 'Repeats', 'Deadline', 'Minutes', 'Labels', 'Fixed day', 'First step', 'Step minutes', 'Bundle', 'Why', 'Notes', 'Comments',
+  'Urgent', 'Impact', 'Focus', 'Action', 'Work', 'Weight', 'Sure', 'Loss', 'Clock', 'Placed', 'Step of', 'Order', 'Added', 'Changed', 'Finished', 'Id',
 ];
 // Where the task sits, on scales from 0 to 100, and the day it was put there. See space.js.
-const SCALES = { Urgent: 'urgent', Impact: 'impact', Focus: 'focus', Action: 'act', Work: 'work', Weight: 'weight', Sure: 'sure' };
+const SCALES = { Urgent: 'urgent', Impact: 'impact', Focus: 'focus', Action: 'act', Work: 'work', Weight: 'weight', Sure: 'sure', Loss: 'loss' };
 // open: to do. done and dropped: finished, kept as history. learned: something the app has learned about the person.
 const STATUS = ['open', 'done', 'dropped', 'learned'];
 const SIDES = [LABEL.work, LABEL.personal];
@@ -89,6 +89,8 @@ const STATUS_WORDS = {
   learned: ['learned'],
 };
 const readStatus = (s) => STATUS.find((k) => STATUS_WORDS[k].includes(s.toLowerCase())) || null;
+const readYes = (s) => ({ yes: true, y: true, x: true, true: true, no: false, n: false, false: false }[s.toLowerCase()] ?? null);
+const readClock = (s) => (CLOCKS.includes(s.toLowerCase()) ? s.toLowerCase() : null);
 const readScore = (s) => (/^\d{1,3}(\.\d+)?$/.test(s) && Number(s) <= 100 ? Number(s) : null);
 /** 2026-12-31, 2026-1-5, 12/31/2026 (month first, as a spreadsheet writes it), with or without a time behind it. */
 function readDay(s) {
@@ -149,7 +151,9 @@ export function fromCsv(text) {
     const deadline = said('Deadline', readDay);
     const minutes = said('Minutes', readMinutes);
     const at = Object.fromEntries(Object.entries(SCALES).map(([name, key]) => [key, said(name, readScore)]));
+    const clock = said('Clock', readClock);
     const placed = said('Placed', readDay);
+    const stepMinutes = said('Step minutes', readMinutes);
     const extra = Object.fromEntries(names.filter((n) => n && !COLUMNS.includes(n) && c[n] !== '').map((n) => [n, c[n]]));
     rows.set(id, {
       id,
@@ -157,10 +161,14 @@ export function fromCsv(text) {
       status,
       checked: status === 'done' || status === 'dropped',
       labels,
-      at: cleanPoint({ ...at, on: placed ? placed.day : null }),
+      at: cleanPoint({ ...at, clock, on: placed ? placed.day : null }),
       due: day || every ? { date: day ? (time ? `${day}T${time}:00` : day) : null, string: every, is_recurring: Boolean(every) } : null,
       deadline: deadline ? { date: deadline.day } : null,
       duration: minutes ? { amount: minutes, unit: 'minute' } : null,
+      fixed: said('Fixed day', readYes) || false,
+      step: get('First step'),
+      step_minutes: stepMinutes || 0,
+      bundle: get('Bundle'),
       why: c.Why || '',
       description: [c.Notes, ...lost].filter(Boolean).join('\n'),
       comments: c.Comments || '',
@@ -190,10 +198,15 @@ function cellsOf(t) {
     Deadline: t.deadline ? t.deadline.date : '',
     Minutes: t.duration ? (t.duration.unit === 'day' ? t.duration.amount * 480 : t.duration.amount) : '',
     Labels: labels.filter((l) => l !== side).map((l) => l.replace(/,/g, ' ')).join(', '),
+    'Fixed day': t.fixed ? 'yes' : '',
+    'First step': t.step,
+    'Step minutes': t.step_minutes || '',
+    Bundle: t.bundle,
     Why: t.why,
     Notes: t.description,
     Comments: t.comments,
     ...Object.fromEntries(Object.entries(SCALES).map(([name, key]) => [name, t.at ? t.at[key] : ''])),
+    Clock: t.at ? t.at.clock : '',
     Placed: t.at ? t.at.on : '',
     'Step of': t.parent_id,
     Order: t.child_order || '',
@@ -233,7 +246,7 @@ export function applyOp(rows, op) {
     const a = op.args;
     put(id, {
       id, content: a.content, status: 'open', checked: false, labels: a.labels || [], at: a.at || null, due: a.due || null, deadline: a.deadline || null,
-      duration: a.duration || null, why: a.why || '', description: a.description || '', comments: '', parent_id: a.parent_id || null, child_order: a.child_order || 0,
+      duration: a.duration || null, fixed: Boolean(a.fixed), step: a.step || '', step_minutes: a.step_minutes || 0, bundle: a.bundle || '', why: a.why || '', description: a.description || '', comments: '', parent_id: a.parent_id || null, child_order: a.child_order || 0,
       added_at: at, updated_at: at, finished_at: null, _pending: true,
     });
   } else if (op.kind === 'update') {
@@ -280,12 +293,21 @@ export function applyOp(rows, op) {
   } else if (op.kind === 'forget') {
     if (t && t.status === 'learned') rows.delete(id);
   } else if (op.kind === 'place') {
-    // Claude found a place for tasks that had none. One that has got its place in the meantime keeps it, and so
-    // does a score somebody typed in by hand. Nothing about the task itself changes, so it does not count as touched.
+    // Claude found a place, a first step or a bundle for tasks that had none. What a task has got in the meantime
+    // it keeps, and so does a score somebody typed in by hand. The task itself stays as it is, so it does not count as touched.
     for (const [key, p] of Object.entries(op.points)) {
       const task = rows.get(key);
-      if (!task || task.status !== 'open' || (task.at && task.at.on)) continue;
-      put(key, { ...task, at: { ...p, ...(task.at && task.at.sure === undefined ? task.at : {}), on: op.on } });
+      if (!task || task.status !== 'open') continue;
+      const { step, step_minutes: stepMinutes, bundle, fixed, ...spot } = p;
+      const next = { ...task };
+      if (Object.keys(spot).length) {
+        if (!task.at || !task.at.on) next.at = { ...spot, ...(task.at && task.at.sure === undefined ? task.at : {}), on: op.on };
+        else if (task.at.loss === undefined && spot.loss !== undefined) next.at = { ...task.at, loss: spot.loss, clock: spot.clock };
+        if (fixed && next.at !== task.at) next.fixed = true;
+      }
+      if (step !== undefined && (!task.step || task.step === FIND)) Object.assign(next, { step, step_minutes: stepMinutes || 0 });
+      if (bundle && !task.bundle) next.bundle = bundle;
+      put(key, next);
     }
   } else if (op.kind === 'bring') {
     // Tasks brought over from Todoist, each once.

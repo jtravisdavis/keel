@@ -744,6 +744,46 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 #dump.is-long { font-size: 1.2rem; }
 #dump:focus { outline: none; }
 #dump::placeholder { color: color-mix(in srgb, var(--muted) 78%, var(--bg)); opacity: 1; }
+/* The card: the next thing to do. It makes way for the keyboard and for words being put down. */
+#home-card { flex: none; padding: 0 1.1rem 0.7rem; }
+#home-card:empty, #home-card[hidden], .kb-up #home-card { display: none; }
+.card {
+  padding: 1.1rem 1.15rem 1.15rem;
+  border-radius: 1.1rem;
+  background: var(--wash);
+  font-family: var(--display);
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+.card.is-leaving { opacity: 0; transform: translateX(0.75rem); }
+.card button { font-family: inherit; }
+.card-why { margin-bottom: 0.6rem; color: var(--accent); font-size: 0.85rem; font-weight: 600; line-height: 1.4; }
+.card-step {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  text-align: left;
+  font-size: 1.3rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+}
+.card-of { margin-top: 0.35rem; font-size: 0.9rem; line-height: 1.45; overflow-wrap: anywhere; }
+.card-bits { display: flex; flex-wrap: wrap; gap: 0.1rem 0.9rem; margin-top: 0.35rem; color: var(--muted); font-size: 0.85rem; line-height: 1.45; }
+.card-do { display: flex; gap: 0.6rem; margin-top: 1rem; }
+.card-do > button { min-height: 2.75rem; padding: 0.5rem 1.4rem; border-radius: var(--radius); font-size: 0.95rem; }
+.card-do > button:not(.primary) { border: 1px solid var(--line); background: var(--surface); }
+/* Long words are cut, not the space to write in. All of it is one tap away. */
+.card-step, .card-of { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.card-of { -webkit-line-clamp: 2; }
+@media (max-height: 700px) {
+  .card { padding: 0.8rem 1rem 0.9rem; }
+  .card-step { font-size: 1.1rem; min-height: 0; -webkit-line-clamp: 2; }
+  .card-of { -webkit-line-clamp: 1; }
+  .card-why { display: none; }
+  .card-do { margin-top: 0.7rem; }
+}
+
 .home-foot {
   flex: none;
   display: flex;
@@ -803,7 +843,18 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 .lessons li { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
 .lessons span { min-width: 0; overflow-wrap: anywhere; }
 .lessons .link { flex: none; }
-.next-step { overflow-wrap: anywhere; }
+.next-step, .part-of { overflow-wrap: anywhere; }
+.bundle {
+  padding: 0.35rem 0;
+  color: var(--accent);
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 0.2em;
+  overflow-wrap: anywhere;
+}
+.mates { margin: 0.25rem 0 0.75rem 1.1rem; padding-left: 0.9rem; border-left: 2px solid var(--line); }
+.start-with { margin-top: 0.5rem; }
 
 @media (prefers-reduced-motion: no-preference) {
   .claude-mark.is-busy, #home-go[data-state='listening'] .mic { animation: breathe 1.4s ease-in-out infinite; }
@@ -916,7 +967,8 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 .toast button { color: var(--bg); font-weight: 700; text-decoration: underline; text-underline-offset: 0.18em; }
 
 /* On Home it stays clear of the button and the keyboard. */
-body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + env(safe-area-inset-bottom)); }
+body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + var(--card, 0px) + env(safe-area-inset-bottom)); }
+.kb-up body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem); }
 
 /* ---------- first visit ---------- */
 

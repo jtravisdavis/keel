@@ -1,13 +1,14 @@
 import {
   LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
   formatMinutes, autoMode, nextBoundary, derive, audit, reentry, waitingWho, waitingSince, dueFor,
-  selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
+  FIND, ALONE, unfold, selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
 import { createSync, cleanSettings } from './sync.js';
 import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
+import { afterDone, afterRest, faceOf, freshMemory, pickCard } from './card.js';
 
 // ---------- small helpers ----------
 
@@ -96,6 +97,8 @@ const ui = {
   rekeyError: '',
   rekeyBusy: false,
   leaving: new Set(),
+  card: null, // what the card on Home shows: { id, focus }. It stays until it is dealt with
+  bundles: new Set(), // bundles that are open on the lists
 };
 
 // What the last draw put on the page, to tell whether a background draw would change anything.
@@ -204,16 +207,87 @@ function leave(id, then) {
 }
 
 const actions = {
-  done(id) {
+  done(id, { say = 'Done.' } = {}) {
     const row = model.rows.get(id);
     if (!row) return;
     leave(id, () => {
+      // Looked up first: closing it draws the screen again, with the next card and one step less.
+      const before = cardMemory();
+      const shown = ui.card;
+      const top = row.ridesWithParent ? model.rows.get(row.parentId) || row : row;
+      const last = top !== row && top.children.length === 1;
       const snap = store.close(id);
       if (!snap) return;
       bump('done');
+      saveMemory(afterDone(before, row, top));
+      if (!last && top === row) ui.card = null;
       const next = store.item(id);
       const comesBack = next && next.due && next.due.date;
-      toast(!next ? 'Done.' : comesBack ? 'Done. It will come back on its next date.' : 'Done. Give it its next date, because the app cannot read how it repeats.', () => store.restore(snap));
+      toast(last ? 'Done. That was the last step.' : !next ? say : comesBack ? 'Done. It will come back on its next date.' : 'Done. Give it its next date, because the app cannot read how it repeats.', () => {
+        saveMemory(before);
+        ui.card = shown; // the same card comes back, not the next one in the order
+        store.restore(snap);
+      });
+      render();
+    });
+  },
+  // "Not now" on the card: this one rests, and nothing about the task changes.
+  rest(id) {
+    const row = model.rows.get(id);
+    if (!row) return;
+    const before = cardMemory();
+    const shown = ui.card;
+    saveMemory(afterRest(before, { row, focus: Boolean(shown && shown.focus) }));
+    ui.card = null;
+    render();
+    toast('It rests for 3 hours.', () => {
+      saveMemory(before);
+      ui.card = shown;
+      render();
+    });
+  },
+  // The first step of something longer is done. What was done goes in the notes, and the next one is needed.
+  stepDone(id) {
+    const item = store.item(id);
+    if (!item) return;
+    const before = store.snapshot(id);
+    const find = assistant.hasKey ? FIND : '';
+    const description = [item.description, `Done: ${item.step}`].filter(Boolean).join('\n');
+    store.update(id, { description, step: find, step_minutes: 0 }, `One step of "${item.content}"`);
+    saveMemory({ ...cardMemory(), run: 0 });
+    ui.card = { id, focus: false }; // stay with it: getting back in later costs more than going on
+    ui.sheet = { type: 'step', id, next: true };
+    render();
+    toast('Step done. It is in the notes.', () => {
+      ui.sheet = null;
+      store.update(id, { description: before.description || '', step: before.step || '', step_minutes: before.step_minutes || 0 }, 'Undo finishing a step');
+      render();
+    });
+  },
+  step(id, words, next = false) {
+    const item = store.item(id);
+    const text = words.replace(/\s+/g, ' ').trim();
+    if (!item) return;
+    const row = model.rows.get(id);
+    if (row && row.ridesWithParent) {
+      if (text && text !== item.content) store.update(id, { content: text }, `Reword "${item.content}"`);
+      return;
+    }
+    const was = row ? row.step : '';
+    if (text === was) return;
+    store.update(id, { step: text, step_minutes: 0 }, `First step of "${item.content}"`);
+    // Changing what Claude wrote is a correction, and it is learned like any other.
+    if (was && text && !next) store.learn(`For “${clipped(item.content, 80)}” the first step they want is “${clipped(text, 100)}”, not “${clipped(was, 100)}”.`);
+  },
+  unbundle(id) {
+    const item = store.item(id);
+    if (!item || !item.bundle) return;
+    const name = item.bundle;
+    store.update(id, { bundle: ALONE }, `Take "${item.content}" out of ${name}`);
+    const lesson = store.learn(`“${clipped(item.content, 80)}” is not part of “${name}”.`);
+    toast('It stands on its own now.', () => {
+      store.update(id, { bundle: name }, `Put "${item.content}" back in ${name}`);
+      if (lesson) store.forget(lesson);
     });
   },
   move(id, day, label) {
@@ -221,8 +295,8 @@ const actions = {
     if (!item) return;
     const before = store.snapshot(id);
     leave(id, () => {
-      store.update(id, { due: dueFor(item, day) }, `Move "${item.content}"`);
-      toast(`Moved to ${label || relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due }, 'Undo move'));
+      store.update(id, { due: dueFor(item, day), fixed: day > model.today }, `Move "${item.content}"`);
+      toast(`Moved to ${label || relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due, fixed: Boolean(before.fixed) }, 'Undo move'));
     });
   },
   waiting(id, days = 3) {
@@ -329,6 +403,10 @@ function doneToday() {
   return t && t.day === dayString(new Date()) ? t.done : 0;
 }
 
+// What the card remembers: what was put aside, and what the last few were. Only on this device, and only for the day.
+const cardMemory = () => freshMemory(local.get('keel.card', null), dayString(new Date()));
+const saveMemory = (memory) => local.set('keel.card', memory);
+
 // ---------- pieces of screen ----------
 
 function areaTag(row, mode) {
@@ -354,6 +432,16 @@ function metaBits(row, { showDay = false } = {}) {
   return bits.join('');
 }
 
+// The bundle a row belongs to. When others of it are tucked away behind this row, a tap brings them out.
+function bundleTag(row) {
+  if (!row.bundle || row.tucked) return '';
+  const n = (row.more || []).length;
+  if (!n) return `<span class="part-of">Part of ${esc(row.bundle.name)}</span>`;
+  const open = ui.bundles.has(row.bundle.key);
+  return `<button class="bundle" data-act="bundle" data-key="${esc(row.bundle.key)}" aria-expanded="${open}">${esc(row.bundle.name)}: ${open ? 'hide' : 'show'} ${n} more</button>`;
+}
+const mates = (row, draw) => ((row.more || []).length && ui.bundles.has(row.bundle.key) ? `<ul class="plain mates">${row.more.map((m) => draw({ ...m, tucked: true })).join('')}</ul>` : '');
+
 function claudeLine(row) {
   if (!row.claude) return '';
   const c = row.claude;
@@ -367,6 +455,7 @@ function detail(row) {
     <div class="detail">
       ${row.description ? `<p class="desc">${block(row.description)}</p>` : ''}
       ${row.recurring ? `<p class="fine">Repeats ${esc(row.dueString)}.</p>` : ''}
+      ${row.step && !kids.length ? `<p class="start-with">Start with: ${esc(row.step)} <button class="link" data-act="sheet-step" data-id="${esc(row.id)}" aria-label="Change the first step">Change</button></p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span></li>`).join('')}</ul>` : ''}
       <div class="choices">
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
@@ -379,6 +468,7 @@ function detail(row) {
         ${row.waiting && !row.waitingGuessed ? `<button data-act="not-waiting" data-id="${esc(row.id)}">Stop waiting</button>` : `<button data-act="waiting" data-id="${esc(row.id)}">Waiting on someone</button>`}
         <button data-act="deep" data-id="${esc(row.id)}" data-on="${row.labels.includes(LABEL.deep) ? '0' : '1'}">${row.labels.includes(LABEL.deep) ? 'Not deep work' : 'Needs a block of time'}</button>
         <button data-act="sheet-area" data-id="${esc(row.id)}">${row.area === 'work' ? 'Work' : 'Personal'}</button>
+        ${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}
         <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop'}</button>
       </div>
     </div>`;
@@ -394,12 +484,13 @@ function taskRow(row, { reason = true, showDay = false, number = null, lead = fa
         <div class="task-body">
           <button class="title" data-act="toggle" data-id="${esc(row.id)}" aria-expanded="${open}">${inline(row.content)}</button>
           ${reason ? `<p class="reason${row.why ? ' from-claude' : ''}">${esc(row.reason)}</p>` : ''}
-          <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}</p>
+          <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}${bundleTag(row)}</p>
           ${claudeLine(row)}
           ${lead ? `<div class="lead-actions"><button class="primary" data-act="done" data-id="${esc(row.id)}">Done</button><button data-act="sheet-later" data-id="${esc(row.id)}">Not now</button></div>` : ''}
         </div>
       </div>
       ${open ? detail(row) : ''}
+      ${mates(row, (m) => taskRow(m))}
     </li>`;
 }
 
@@ -413,7 +504,7 @@ function viewNow() {
   const unclear = selectUnclear(rows);
   const carried = selectCarried(rows, mode);
   const thoughts = selectThoughts(rows, mode, today).due;
-  const burstPool = [...now.top, ...now.rest];
+  const burstPool = unfold([...now.top, ...now.rest]).filter((r) => !r.deep);
   const burstMinutes = burstPool.reduce((sum, r) => sum + (r.minutes || settings.burstMinutes), 0);
   const finished = doneToday();
 
@@ -457,7 +548,7 @@ function viewNow() {
 
   const restPart = now.rest.length
     ? `<section class="rest">
-        <button class="disclose" data-act="rest" aria-expanded="${ui.restOpen}">${ui.restOpen ? 'Hide' : 'Show'} ${plural(now.rest.length, 'more task')} for today</button>
+        <button class="disclose" data-act="rest" aria-expanded="${ui.restOpen}">${ui.restOpen ? 'Hide' : 'Show'} ${plural(unfold(now.rest).length, 'more task')} for today</button>
         ${ui.restOpen ? `<ul class="plain">${now.rest.map((r) => taskRow(r)).join('')}</ul>` : ''}
       </section>`
     : '';
@@ -486,12 +577,13 @@ function deepRow(r) {
         <button class="check" data-act="done" data-id="${esc(r.id)}" aria-label="Finish ${esc(r.content)}"></button>
         <div class="task-body">
           <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
-          <p class="meta">${areaTag(r, model.mode)}<span>${r.minutes ? formatMinutes(r.minutes) : 'No length set'}</span>${blocked ? `<span>Blocked at ${r.time}</span>` : r.day > model.today ? `<span>${esc(relativeDay(r.day, model.today))}${r.time ? ` ${r.time}` : ''}</span>` : r.rolled ? `<span>Carried from ${esc(relativeDay(r.day, model.today))}</span>` : ''}${r.deadline ? `<span class="deadline">Deadline ${esc(relativeDay(r.deadline, model.today))}</span>` : ''}</p>
+          <p class="meta">${areaTag(r, model.mode)}<span>${r.minutes ? formatMinutes(r.minutes) : 'No length set'}</span>${blocked ? `<span>Blocked at ${r.time}</span>` : r.day > model.today ? `<span>${esc(relativeDay(r.day, model.today))}${r.time ? ` ${r.time}` : ''}</span>` : r.rolled ? `<span>Carried from ${esc(relativeDay(r.day, model.today))}</span>` : ''}${r.deadline ? `<span class="deadline">Deadline ${esc(relativeDay(r.deadline, model.today))}</span>` : ''}${bundleTag(r)}</p>
           ${claudeLine(r)}
         </div>
         <button class="block-btn" data-act="sheet-block" data-id="${esc(r.id)}">${blocked ? 'Change' : 'Block time'}</button>
       </div>
       ${ui.open.has(r.id) ? detail(r) : ''}
+      ${mates(r, (m) => taskRow(m))}
     </li>`;
 }
 
@@ -552,7 +644,7 @@ function viewAhead() {
     return `<header class="day"><h1>Ahead</h1></header><div class="clear"><h2>Nothing is scheduled ahead.</h2><p>Tasks with a future date wait here and move to Now on their day.</p></div>`;
   }
   return `
-    <header class="day"><h1>Ahead</h1><p class="tally">These come to Now on their day. Nothing to do until then.</p></header>
+    <header class="day"><h1>Ahead</h1><p class="tally">These come to Now on their day. Home may offer one a little sooner.</p></header>
     ${groups.map((g) => `<section><h3>${g.label}</h3><ul class="plain ahead">${g.rows.map((r) => aheadRow(r)).join('')}</ul></section>`).join('')}
     ${thoughts.length ? `<section class="thoughts"><h3>Thoughts kept for later</h3><ul class="plain ahead">${thoughts.map((r) => aheadRow(r)).join('')}</ul></section>` : ''}`;
 }
@@ -564,10 +656,11 @@ function aheadRow(r) {
         <span class="when">${esc(diffDays(r.day, model.today) <= 7 ? weekdayName(r.day).slice(0, 3) : shortDate(r.day))}</span>
         <div class="task-body">
           <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
-          <p class="meta">${areaTag(r, model.mode)}${r.deep ? '<span>Deep work</span>' : ''}${metaBits(r)}</p>
+          <p class="meta">${areaTag(r, model.mode)}${r.deep ? '<span>Deep work</span>' : ''}${metaBits(r)}${bundleTag(r)}</p>
         </div>
       </div>
       ${ui.open.has(r.id) ? detail(r) : ''}
+      ${mates(r, aheadRow)}
     </li>`;
 }
 
@@ -1042,6 +1135,7 @@ function go(view, { push = true } = {}) {
     sorter.seen();
     stopHearing();
   }
+  ui.card = null;
   ui.view = view;
   ui.open.clear();
   if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
@@ -1060,6 +1154,7 @@ function filedPlace(row) {
     if (row.labels.includes(LABEL.deep)) bits.push(`Deep work${row.minutes ? `, ${formatMinutes(row.minutes)}` : ''}`);
     if (row.waiting && !row.waitingGuessed) bits.push('Waiting on someone');
     if (row.deadline) bits.push(`Deadline ${relativeDay(row.deadline, model.today)}`);
+    if (row.bundle) bits.push(row.bundle.name);
   }
   return bits.map(esc).join(' <span aria-hidden="true">·</span> ');
 }
@@ -1145,6 +1240,9 @@ function goButton() {
   const el = $('#home-go');
   if (!el) return;
   const state = ui.talking ? 'listening' : ui.dump.trim() ? 'save' : 'talk';
+  $('#home-card').hidden = state !== 'talk';
+  // Short messages stand above the card, so they never cover its buttons.
+  document.documentElement.style.setProperty('--card', `${$('#home-card').offsetHeight}px`);
   el.hidden = state === 'talk' && (!Speech || ui.noVoice);
   if (el.dataset.state === state) return;
   el.dataset.state = state;
@@ -1158,6 +1256,34 @@ document.addEventListener('mousedown', (e) => {
   if (e.target.closest('.home button') && document.activeElement && document.activeElement.id === 'dump') e.preventDefault();
 });
 
+// The card: one thing to do, its first step in big letters. It makes way while something is being put down.
+function cardHtml() {
+  const memory = cardMemory();
+  const pick = pickCard(model.rows, { mode: model.mode, today: model.today, memory, held: ui.card });
+  ui.card = pick ? { id: pick.row.id, focus: pick.focus } : null;
+  if (!pick) return '';
+  const { row } = pick;
+  const face = faceOf(row, model.rows);
+  const bits = [];
+  if (row.bundle) bits.push(`${esc(row.bundle.name)}, 1 of ${row.bundle.size}`);
+  if (row.bucket === 'ahead') bits.push(`Set for ${esc(relativeDay(row.day, model.today))}`);
+  else if (row.time && row.day === model.today) bits.push(row.time);
+  if (row.deadline) bits.push(`Deadline ${esc(relativeDay(row.deadline, model.today))}`);
+  if (face.minutes) bits.push(formatMinutes(face.minutes));
+  return `
+    <div class="card" data-row="${esc(face.id)}">
+      ${pick.focus ? '<p class="card-why">A few quick ones done. This one needs focus.</p>' : ''}
+      <button class="card-step" data-act="sheet-step" data-id="${esc(face.id)}" aria-label="${esc(face.text)}. Tap to change it.">${inline(face.text)}</button>
+      ${face.of ? `<p class="card-of">${inline(face.of)}</p>` : ''}
+      ${bits.length ? `<p class="card-bits">${bits.map((b) => `<span>${b}</span>`).join('')}</p>` : ''}
+      ${claudeLine(row)}
+      <div class="card-do">
+        <button class="primary" data-act="card-done">Done</button>
+        <button data-act="card-rest">Not now</button>
+      </div>
+    </div>`;
+}
+
 function viewHome() {
   return `
     <div class="home">
@@ -1168,6 +1294,7 @@ function viewHome() {
         </form>
         <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
       </main>
+      <section id="home-card" aria-label="Do this next" aria-live="polite"></section>
       <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button></div>
     </div>`;
 }
@@ -1184,6 +1311,7 @@ function patchHome() {
   };
   put('#home-top', homeTop());
   put('#home-after', homeAfter());
+  put('#home-card', cardHtml());
   goButton();
 }
 
@@ -1362,7 +1490,7 @@ function fixHtml() {
         <input class="field" name="text" type="text" placeholder="Or tell Claude what you meant" aria-label="Tell Claude what you meant" enterkeyhint="send" autocomplete="off">
         <button class="primary" type="submit">Send</button>
       </form>` : ''}
-      <div class="choices quiet"><button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
+      <div class="choices quiet">${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}<button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
     </div>`;
 }
 
@@ -1411,6 +1539,24 @@ function sheetHtml() {
         <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
         <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
       </div>`;
+  } else if (s.type === 'part') {
+    body = `
+      <h2>That step is done</h2>
+      <p class="sheet-title">Is all of “${inline(row.content)}” done?</p>
+      <div class="stack">
+        <button data-act="part-more" data-id="${esc(row.id)}">More to do</button>
+        <button data-act="part-all" data-id="${esc(row.id)}">All of it is done</button>
+      </div>`;
+  } else if (s.type === 'step') {
+    const value = s.next ? '' : row.ridesWithParent ? row.content : row.step;
+    body = `
+      <h2>${s.next ? 'What comes next?' : row.ridesWithParent ? 'This step' : 'The first step'}</h2>
+      ${row.ridesWithParent ? '' : `<p class="sheet-title">${inline(row.content)}</p>`}
+      <form id="step-form" class="stack" data-id="${esc(row.id)}">
+        <input class="field" name="step" type="text" value="${esc(value)}" placeholder="One small act to begin with" aria-label="${s.next ? 'The next step' : 'The first step'}" enterkeyhint="done" autocomplete="off" autocapitalize="sentences">
+        <button class="primary" type="submit">Save</button>
+        ${s.next && assistant.hasKey ? `<button type="button" data-act="step-find" data-id="${esc(row.id)}">Let Claude find it</button>` : ''}
+      </form>`;
   } else if (s.type === 'area') {
     body = `
       <h2>Work or personal</h2>
@@ -1525,7 +1671,7 @@ function sweepDo(what) {
   const item = store.item(id);
   const row = model.rows.get(id);
   if (item && row) {
-    const setDay = (days) => store.update(id, { due: dueFor(item, addDays(model.today, days)) }, `Move "${item.content}"`);
+    const setDay = (days) => store.update(id, { due: dueFor(item, addDays(model.today, days)), fixed: days > 0 }, `Move "${item.content}"`);
     if (what === 'today') setDay(0);
     else if (what === 'tomorrow') setDay(1);
     else if (what === 'week') setDay(7);
@@ -1583,7 +1729,7 @@ function burstHtml() {
 let burstTimer = null;
 function startBurst() {
   const now = selectNow(model.rows, model.mode);
-  const queue = [...now.top, ...now.rest].map((r) => r.id);
+  const queue = unfold([...now.top, ...now.rest]).filter((r) => !r.deep).map((r) => r.id);
   if (!queue.length) return;
   ui.burst = { queue, i: 0, done: 0, skipped: 0, startedAt: Date.now(), endsAt: 0, at: Date.now() };
   armBurst();
@@ -1618,7 +1764,7 @@ function burstDo(what) {
     bump('done');
     b.done += 1;
   } else if (what === 'tomorrow' && item) {
-    store.update(id, { due: dueFor(item, addDays(model.today, 1)) }, `Move "${item.content}"`);
+    store.update(id, { due: dueFor(item, addDays(model.today, 1)), fixed: true }, `Move "${item.content}"`);
     b.skipped += 1;
   } else {
     b.skipped += 1;
@@ -1797,7 +1943,7 @@ document.addEventListener('pointerdown', () => {
   held = coarse() && Boolean(document.activeElement) && document.activeElement.id === 'dump' && !document.documentElement.classList.contains('kb-up');
 });
 document.addEventListener('click', (e) => {
-  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a') || ui.talking || String(window.getSelection())) return;
+  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a, #home-card') || ui.talking || String(window.getSelection())) return;
   if (held) $('#dump').blur();
   $('#dump').focus();
 });
@@ -1950,9 +2096,55 @@ document.addEventListener('click', (e) => {
       ui.sheet = { type: 'block', id };
       render();
       break;
-    case 'close-sheet':
+    case 'close-sheet': {
+      // Closed without a word after a step was done: Claude finds the next one.
+      const next = ui.sheet && ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       closeSheet();
       render();
+      if (next) sorter.findStep(next);
+      break;
+    }
+    case 'step-find':
+      closeSheet();
+      render();
+      sorter.findStep(id);
+      toast('Claude is finding the next step.');
+      break;
+    case 'sheet-step':
+      ui.sheet = { type: 'step', id };
+      render();
+      if ($('#step-form')) $('#step-form [name="step"]').focus();
+      break;
+    case 'card-done': {
+      const row = ui.card && model.rows.get(ui.card.id);
+      if (!row) break;
+      const face = faceOf(row, model.rows);
+      if (face.part) {
+        ui.sheet = { type: 'part', id: row.id };
+        render();
+      } else actions.done(face.id, face.of && face.id === row.id ? { say: `Done: ${clipped(row.content, 60)}` } : {}); // the big words were only its first step
+      break;
+    }
+    case 'card-rest':
+      if (ui.card) actions.rest(ui.card.id);
+      break;
+    case 'part-all':
+      closeSheet();
+      render();
+      actions.done(id);
+      break;
+    case 'part-more':
+      closeSheet();
+      actions.stepDone(id);
+      if ($('#step-form')) $('#step-form [name="step"]').focus();
+      break;
+    case 'bundle':
+      if (ui.bundles.has(el.dataset.key)) ui.bundles.delete(el.dataset.key);
+      else ui.bundles.add(el.dataset.key);
+      render();
+      break;
+    case 'unbundle':
+      actions.unbundle(id);
       break;
     case 'claude': {
       const row = model.rows.get(id);
@@ -2103,6 +2295,13 @@ document.addEventListener('submit', (e) => {
     if (!words) return;
     ui.fix = null;
     sorter.correct(form.dataset.entry, words);
+    render();
+  } else if (form.id === 'step-form') {
+    const { next } = ui.sheet || {};
+    const words = String(new FormData(form).get('step') || '').trim();
+    ui.sheet = null;
+    if (words) actions.step(form.dataset.id, words, next);
+    else if (next) sorter.findStep(form.dataset.id);
     render();
   } else if (form.id === 'teach-form') {
     const words = String(new FormData(form).get('text') || '').trim();
@@ -2283,8 +2482,10 @@ document.addEventListener('keydown', (e) => {
     } else if (ui.fix) {
       closeFix();
     } else if (ui.sheet) {
+      const next = ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       ui.sheet = null;
       render();
+      if (next) sorter.findStep(next);
     }
     return;
   }
@@ -2402,6 +2603,7 @@ function look() {
   if (leftAt && Date.now() - leftAt > 20 * 60000) {
     sorter.seen();
     ui.since = Date.now();
+    ui.card = null;
     render({ background: true });
   }
   leftAt = 0;

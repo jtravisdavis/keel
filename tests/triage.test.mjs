@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createSorter, readSorted, sortRequest, placeText, SORT_SCHEMA, PLACE_SCHEMA, SORT_INSTRUCTIONS } from '../js/triage.js';
 import { derive, dayString, addDays, audit, selectNow, selectAhead, selectThoughts, LABEL } from '../js/core.js';
 import { AssistantError } from '../js/assistant.js';
+import { applyOp } from '../js/sheet.js';
 
 const TODAY = dayString(new Date());
 const day = (n) => addDays(TODAY, n);
@@ -24,7 +25,7 @@ function fakeStore(seed = []) {
   const lessons = [];
   const ops = [];
   const put = (o) => {
-    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.repeat || '', is_recurring: Boolean(o.repeat) } : null, why: o.why || '',
+    const t = { id: o.id || `t${(n += 1)}`, content: o.content, description: o.description || '', labels: o.labels || [], step: o.step || '', step_minutes: o.stepMinutes || 0, bundle: o.bundle || '', fixed: Boolean(o.fixed), due: o.day ? { date: o.time ? `${o.day}T${o.time}:00` : o.day, string: o.repeat || '', is_recurring: Boolean(o.repeat) } : null, why: o.why || '',
       deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null, at: o.at || null, parent_id: o.parentId || null, child_order: o.order || 0, checked: false, added_at: new Date().toISOString() };
     items.set(t.id, t);
     return t.id;
@@ -42,14 +43,16 @@ function fakeStore(seed = []) {
     update(id, args) { ops.push(['update', id, args]); Object.assign(items.get(id), args); },
     close(id) { ops.push(['close', id]); items.get(id).checked = true; },
     restore(snap) { ops.push(['restore', snap.id]); items.set(snap.id, { ...snap, checked: false }); },
-    place(points, on) { ops.push(['place', points]); for (const [id, p] of Object.entries(points)) if (!(items.get(id).at || {}).on) items.get(id).at = { ...p, on }; },
+    // The real rule for laying a place over the sheet, so the two cannot drift apart.
+    place(points, on) { ops.push(['place', points]); const rows = new Map([...items].map(([id, t]) => [id, { status: t.checked ? 'done' : 'open', ...t }])); applyOp(rows, { kind: 'place', points, on }); for (const [id, t] of rows) items.set(id, t); },
     learn(text) { lessons.push({ id: `l${lessons.length + 1}`, text }); },
   };
   return store;
 }
 
-const POINT = { urgent: 41, impact: 37, focus: 28, act: 87, work: 83, weight: 22, sure: 71 };
-const item = (o) => ({ change: false, title: 'Something', ...POINT, steps: [], day: day(5), time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', already: null, ...o });
+const POINT = { urgent: 41, impact: 37, focus: 28, act: 87, work: 83, weight: 22, sure: 71, loss: 24, clock: 'flat' };
+const START = { step: '', step_minutes: 0, bundle: '', fixed_day: false };
+const item = (o) => ({ change: false, title: 'Something', ...POINT, ...START, bundle_with: [], steps: [], day: day(5), time: null, deadline: null, minutes: null, waiting: false, note: '', why: '', already: null, ...o });
 const reply = (items, more = {}) => ({ items: [].concat(items), question: null, lesson: null, ...more });
 
 function setup(answers = [], seed = [], { hasKey = true, storage = fakeStorage(), store = fakeStore(seed), locks = null, places = () => [] } = {}) {
@@ -136,7 +139,7 @@ test('tasks that never got a place get one quietly, without anything else about 
     { id: 'step', content: 'A step inside', parentId: 'old' },
     { id: 'left', content: 'Claude skips this one', labels: ['personal'], day: TODAY },
   ];
-  const found = { urgent: 63, impact: 57, focus: 44, act: 82, work: 91, weight: 35, sure: 99 };
+  const found = { urgent: 63, impact: 57, focus: 44, act: 82, work: 91, weight: 35, sure: 99, loss: 48, clock: 'slope' };
   const { sorter, store, placing, done } = setup([reply(item({ title: 'New one' }))], seed, {
     places: (req) => [{ ref: refOf(req, 'Copied from before'), ...found }, { ref: refOf(req, 'Has its place'), ...found }, { ref: 't999', ...found }],
   });
