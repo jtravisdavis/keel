@@ -271,6 +271,16 @@ export function applyOp(rows, op) {
       if (t.step === op.done) Object.assign(next, { step: op.next || '', step_minutes: 0 });
     }
     put(id, next);
+  } else if (op.kind === 'note') {
+    // One line for the notes. Only that line is added or, with Undo, taken away: what another device wrote there stays.
+    if (!t) return;
+    const lines = t.description ? t.description.split('\n') : [];
+    const i = lines.lastIndexOf(op.line);
+    if (op.back ? i < 0 : i >= 0) return;
+    if (op.back) lines.splice(i, 1);
+    // The empty line that was put in front of it goes with it.
+    if (op.back && i > 0 && lines[i - 1] === '') lines.splice(i - 1, 1);
+    put(id, { ...t, description: op.back ? lines.join('\n') : [t.description, op.line].filter(Boolean).join('\n\n'), updated_at: at, _pending: true });
   } else if (op.kind === 'close') {
     if (!t || t.checked) return;
     // A step of a repeating task that has come back since: this finish was for the round before.

@@ -404,7 +404,7 @@ function sayFiled() {
   const item = line && sorter.taskNow(line.id);
   const row = item && model.rows.get(item.id);
   if (line && line.type === 'change') toast('That changes something already on your list. Open Home to see it.');
-  else if (row) toast(`${line.type === 'already' ? 'Already on your list' : 'Sorted'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
+  else if (row) toast(`${line.type !== 'already' ? 'Sorted' : line.added ? 'Already on your list, your words added' : 'Already on your list'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
 }
 
 // A small local tally so a burst day shows what got done. Resets each day.
@@ -1201,7 +1201,7 @@ function receiptHtml(entry) {
     const item = sorter.taskNow(l.id);
     const row = item && model.rows.get(item.id);
     if (!row) return '';
-    if (l.type === 'already') return `<li class="filed"><p class="filed-title">${inline(row.content)}</p><p class="filed-place">Already on your list. ${filedPlace(row)}</p></li>`;
+    if (l.type === 'already') return `<li class="filed"><p class="filed-title">${inline(row.content)}</p><p class="filed-place">Already on your list${l.added ? ', and your words are in its notes' : ''}. ${filedPlace(row)}</p></li>`;
     return `<li class="filed">
         <button data-act="fix" data-entry="${esc(entry.id)}" data-id="${esc(row.id)}">
           <span class="filed-title">${esc(row.content)}</span>

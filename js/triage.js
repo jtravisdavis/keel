@@ -84,7 +84,7 @@ Those are the corners. Most things lie between them, and so does their day.
 If they named a day or a time, use it. A day it must be finished by goes in "deadline", and "day" is then the day to start. Set "fixed_day" to true when they named the day to do it, or when it cannot be done before that day; the app may offer anything else a few days early.
 If they said it comes back (every month, on Fridays, each birthday), give the rule in "repeat" and the first day in "day". Do not make something repeat that they did not say repeats.
 
-6. Is it already there? Only when finishing the listed task would finish this too, and their words add nothing new, put that task's ref in "already". Otherwise null. A date or an event on the list (a birthday, a trip, a meeting) is not the errand that comes before it: buying the gift is a task of its own, on a day early enough to be in time.
+6. Is it already there? Only when finishing the listed task would finish this too, or when it is a thought on the list said once more, put that ref in "already". Otherwise null. A thought about the same subject that says something of its own is not the same thought. What they said is added to the notes of the one on the list. A date or an event on the list (a birthday, a trip, a meeting) is not the errand that comes before it: buying the gift is a task of its own, on a day early enough to be in time.
 
 7. Are you sure enough? File it with your best judgement. Ask only when two readings lie far apart on the map and nothing in the words, the list or the lessons settles which. A bare name or a bare "call" or "message" someone is such a case when the list holds more than one open matter with that person: offer those matters as the answers. When it holds just one, take it to be that one. Never ask about details such as the exact day, the length, the wording or a number on a scale. When you do ask, fill in "items" with your best guess all the same, and give two to four answers that are a few words each, cover the likely readings and could each be tapped without thinking.
 
@@ -475,6 +475,15 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     store.close(item.id, label);
   };
 
+  // Words that say nothing by themselves about whether something new was said.
+  const SMALL = new Set('a an the to for of and or in on at is are it its i my me we our need want have some please idea thought task remember note'.split(' '));
+  const wordsIn = (text) => String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  /** The line that keeps what they said with the task it repeats, or '' when that task says all of it already. */
+  function moreOf(twin, words) {
+    const has = new Set(wordsIn(`${twin.content} ${twin.description || ''}`));
+    return wordsIn(words).some((w) => !SMALL.has(w) && !has.has(w)) ? `Also: ${oneLine(words)}` : '';
+  }
+
   function labelsFor(it) {
     const labels = [it.side];
     if (it.type === 'thought') labels.push(LABEL.thought);
@@ -486,14 +495,18 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   /** Put a sorted thought in its place. Everything done here is written down so that Undo can take it back. */
   function file(entry, items) {
     const { today } = view();
-    const undo = { before: null, dropped: null, added: [], joined: [] };
+    const undo = { before: null, dropped: null, added: [], joined: [], noted: [] };
     const lines = [];
     let raw = taskNow(entry.taskId);
 
     for (const it of items) {
       const twin = it.already && it.type !== 'change' ? taskNow(it.already) : null;
       if (twin) {
-        lines.push({ type: 'already', id: twin.id, title: twin.content });
+        // It is one task, but nothing they said may get lost: it goes with the one that is there.
+        const more = moreOf(twin, items.length === 1 ? entry.said : [it.title, it.note].filter(Boolean).join('. '));
+        const added = Boolean(more) && store.note(twin.id, more);
+        if (added) undo.noted.push({ id: twin.id, line: more });
+        lines.push({ type: 'already', id: twin.id, title: twin.content, added });
         continue;
       }
       if (it.type === 'change') {
@@ -510,7 +523,9 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       if (raw && !undo.before) {
         // The first new thing takes over the task the words were saved in.
         const same = oneLine(entry.said).toLowerCase() === it.title.toLowerCase();
-        const description = [it.note, same ? '' : `As you put it: ${entry.said}`].filter(Boolean).join('\n\n');
+        // Claude sometimes copies that line from other notes. Once is enough.
+        const note = it.note.split('\n').filter((l) => !/^as you put it:/i.test(l.trim())).join('\n').trim();
+        const description = [note, same ? '' : `As you put it: ${entry.said}`].filter(Boolean).join('\n\n');
         undo.before = {
           content: raw.content,
           description: raw.description || '',
@@ -583,6 +598,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       const item = taskNow(id);
       if (item && item.bundle === bundle) store.update(id, { bundle: '' }, `Undo putting "${item.content}" with ${bundle}`);
     }
+    for (const { id, line } of u.noted || []) store.unnote(id, line);
     if (u.dropped) store.restore(u.dropped);
     const raw = taskNow(entry.taskId);
     if (raw && u.before) {

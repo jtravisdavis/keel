@@ -808,6 +808,20 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       return () => enqueue({ ...back, over: ['', FIND, ...(stepsHere.get(id) || []).filter((s) => s !== done)] });
     },
 
+    /** Add one line to the notes of a task. False when it is there already, so that Undo leaves it alone. */
+    note(id, line) {
+      const t = item(id);
+      if (!t || (t.description || '').split('\n').includes(line)) return false;
+      enqueue({ kind: 'note', id, line, label: `Add your words to "${t.content}"` });
+      return true;
+    },
+
+    /** Take that line out again. */
+    unnote(id, line) {
+      const t = item(id);
+      if (t) enqueue({ kind: 'note', id, line, back: true, label: `Undo adding your words to "${t.content}"` });
+    },
+
     close(id, label) {
       const t = item(id);
       // Nothing here to finish. A second tap on a task that is already gone must not finish a
