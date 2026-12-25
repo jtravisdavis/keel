@@ -2216,10 +2216,44 @@ test('a thought comes back on its day, one at a time, to become a task, wait lon
 
 const AT = { urgent: 50, impact: 50, focus: 25, act: 90, work: 90, weight: 20, sure: 80, loss: 10, clock: 'flat', on: day(0) };
 const card = (page) => page.locator('.card').innerText();
+const beat = (page) => page.waitForTimeout(450); // a tap that lands the moment something appears is ignored on purpose
+
+test('a double tap on the card finishes or puts aside one task, never the next one too', async () => {
+  const api = fakeSheet();
+  ['One', 'Two', 'Three', 'Four'].forEach((n, i) => api.add(n, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - i * 10 } }));
+  api.add('Close the month', { day: day(0), every: 'every month', labels: ['work'], step: 'Open the bank', at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  for (const gap of [40, 120, 320]) {
+    await page.evaluate((ms) => {
+      const tap = () => document.querySelector('[data-act="card-done"]').click();
+      tap();
+      setTimeout(tap, ms);
+    }, gap);
+    await settle(page);
+  }
+  assert.deepEqual(api.open().map((t) => t.content).sort(), ['Close the month', 'Four']);
+  await page.dblclick('[data-act="card-rest"]');
+  await settle(page);
+  assert.match(await card(page), /Close the month/, 'only the first of the two rests');
+
+  // What repeats: its first step done is not this month done, and next month begins with that step again.
+  await page.click('[data-act="card-done"]');
+  await beat(page);
+  await page.click('[data-act="part-more"]');
+  await settle(page);
+  assert.equal(await page.locator('.card-step').innerText(), 'Close the month');
+  const month = () => api.find('Close the month');
+  assert.deepEqual([month().step, month().due.date, month().description], ['Open the bank', day(0), '']);
+  await page.click('[data-act="card-done"]');
+  await settle(page);
+  assert.ok(month().due.date > day(0));
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
 
 test('the card shows one thing with its first step; Done, Undo and Not now each do only that', async () => {
   const api = fakeSheet();
-  const dana = api.add('Reply to Dana', { day: day(0), labels: ['work'], step: 'Look at the calendar', stepMinutes: 3, at: { ...AT, impact: 90 } });
+  const dana = api.add('Reply to Dana', { day: day(0), labels: ['work'], step: 'Look at the calendar', stepMinutes: 3, minutes: 5, at: { ...AT, impact: 90 } });
   const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 70 } });
   api.add('Buy soap', { day: day(0), labels: ['personal'], at: { ...AT, work: 10, impact: 99 } });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
@@ -2289,6 +2323,7 @@ test('a step of something long: Done asks whether all of it is done, and keeps w
   const row = () => api.rows().get(t.id);
   await page.click('[data-act="card-done"]');
   assert.match(await page.locator('.sheet').innerText(), /Is all of “Write the report” done\?/);
+  await beat(page);
   await page.click('[data-act="part-more"]');
   await page.fill('#step-form [name="step"]', 'Write the first heading');
   await page.press('#step-form [name="step"]', 'Enter');
@@ -2298,6 +2333,7 @@ test('a step of something long: Done asks whether all of it is done, and keeps w
   assert.equal(api.lessons().length, 0, 'going on to the next step corrects nobody');
 
   await page.click('[data-act="card-done"]');
+  await beat(page);
   await page.click('[data-act="part-more"]');
   await page.keyboard.press('Escape');
   await settle(page);
@@ -2306,6 +2342,7 @@ test('a step of something long: Done asks whether all of it is done, and keeps w
   await settle(page);
   assert.deepEqual([row().step, row().description], ['Write the first heading', 'For the board\nDone: Open the old one'], 'Undo puts the step back');
   await page.click('[data-act="card-done"]');
+  await beat(page);
   await page.click('[data-act="part-all"]');
   await settle(page);
   assert.equal(row().checked, true);
@@ -2319,7 +2356,7 @@ test('the steps inside a task come one by one, and the first step can be put in 
   const trip = api.add('Plan the trip', { day: day(0), labels: ['work'], at: { ...AT, impact: 80 } });
   const a = api.add('Pick a week', { parent: trip.id, order: 1 });
   const b = api.add('Book a room', { parent: trip.id, order: 2 });
-  const form = api.add('Send the form', { day: day(0), labels: ['work'], step: 'Find the form', at: { ...AT, impact: 40 } });
+  const form = api.add('Send the form', { day: day(0), labels: ['work'], step: 'Find the form', stepMinutes: 5, minutes: 5, at: { ...AT, impact: 40 } });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
   const big = () => page.locator('.card-step').innerText();
   assert.equal(await big(), 'Pick a week');

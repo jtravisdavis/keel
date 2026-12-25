@@ -790,6 +790,16 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       if (n) enqueue({ kind: 'place', points, on, label: `Work out what comes first for ${plural(n, 'task')}` });
     },
 
+    /** The first step of a task is done: it goes into the notes, and `next` takes its place. Returns how to undo it. */
+    stepDone(id, next = '') {
+      const t = item(id);
+      if (!t || !t.step) return null;
+      const done = t.step;
+      const back = { kind: 'step', id, done, minutes: t.step_minutes || 0, had: (t.description || '').split('\n').includes(`Done: ${done}`), back: true, label: `Undo a step of "${t.content}"` };
+      enqueue({ kind: 'step', id, done, next, label: `One step of "${t.content}"` });
+      return () => enqueue(back);
+    },
+
     close(id, label) {
       const t = item(id);
       // Nothing here to finish. A second tap on a task that is already gone must not finish a

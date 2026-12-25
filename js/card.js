@@ -16,15 +16,19 @@ const needsFocus = (row) => row.deep || row.point.focus >= 60 || row.minutes >= 
 // By its name, so that the last one left of a bundle still counts as part of it.
 const bundleOf = (row) => (row.bundleName ? row.bundleName.toLowerCase() : row.id);
 
-/** What the card shows of a task: the words in big letters, and which task a tap on Done finishes. */
-export function faceOf(row, rows) {
+/**
+ * What the card shows of a task: the words in big letters, and which task a tap on Done finishes.
+ * @param {string[]} [begun] repeating tasks whose first step was already done today
+ */
+export function faceOf(row, rows, begun = []) {
   const inside = stepIn(row, rows);
   if (inside) return { text: inside.content, of: row.content, id: inside.id, minutes: inside.minutes, part: false };
   const up = row.parentId ? rows.get(row.parentId) : null;
-  if (!row.step || row.step === row.content) return { text: row.content, of: up ? up.content : '', id: row.id, minutes: row.minutes, part: false };
-  // Its step is not the whole of it when the task is much longer. Then Done asks what comes next.
-  const long = row.deep || row.minutes > Math.max(20, 2 * row.stepMinutes) || (!row.minutes && row.point.focus >= 50);
-  return { text: row.step, of: row.content, id: row.id, minutes: row.stepMinutes, part: long && !row.recurring };
+  if (!row.step || row.step === row.content || begun.includes(row.id)) return { text: row.content, of: up ? up.content : '', id: row.id, minutes: row.minutes, part: false };
+  // The big words are only how it begins, so Done has to ask whether the rest is done too. Only when the step is
+  // known to be most of the job does it go without asking.
+  const most = row.minutes > 0 && row.stepMinutes > 0 && row.minutes <= 2 * row.stepMinutes;
+  return { text: row.step, of: row.content, id: row.id, minutes: row.stepMinutes, part: !most };
 }
 
 function mayShow(row, rows, { mode, today, at, rest, now }) {
@@ -73,11 +77,11 @@ export function pickCard(rows, { mode, today, now = new Date(), memory, held = n
 
 // ---------- what the card remembers, on this device and for the day ----------
 
-/** run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. */
+/** run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. begun: see faceOf(). */
 export function freshMemory(saved, today, now = new Date()) {
   const m = saved && typeof saved === 'object' ? saved : {};
   const rest = Object.fromEntries(Object.entries(m.rest || {}).filter(([, until]) => until > now.toISOString()));
-  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], rest } : { day: today, run: 0, last: [], rest };
+  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], begun: m.begun || [], rest } : { day: today, run: 0, last: [], begun: [], rest };
 }
 const seen = (memory, row) => [...memory.last, bundleOf(row)].slice(-2);
 

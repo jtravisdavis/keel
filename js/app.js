@@ -98,6 +98,8 @@ const ui = {
   rekeyBusy: false,
   leaving: new Set(),
   card: null, // what the card on Home shows: { id, focus }. It stays until it is dealt with
+  cardAt: 0, // when it last changed
+  cardWas: '', // and what it showed
   bundles: new Set(), // bundles that are open on the lists
 };
 
@@ -214,8 +216,9 @@ const actions = {
       // Looked up first: closing it draws the screen again, with the next card and one step less.
       const before = cardMemory();
       const shown = ui.card;
-      const top = row.ridesWithParent ? model.rows.get(row.parentId) || row : row;
-      const last = top !== row && top.children.length === 1;
+      let top = row;
+      while (top.ridesWithParent && model.rows.has(top.parentId)) top = model.rows.get(top.parentId);
+      const last = row.parentId === top.id && top.children.length === 1;
       const snap = store.close(id);
       if (!snap) return;
       bump('done');
@@ -248,19 +251,29 @@ const actions = {
   },
   // The first step of something longer is done. What was done goes in the notes, and the next one is needed.
   stepDone(id) {
-    const item = store.item(id);
-    if (!item) return;
-    const before = store.snapshot(id);
-    const find = assistant.hasKey ? FIND : '';
-    const description = [item.description, `Done: ${item.step}`].filter(Boolean).join('\n');
-    store.update(id, { description, step: find, step_minutes: 0 }, `One step of "${item.content}"`);
-    saveMemory({ ...cardMemory(), run: 0 });
+    const row = model.rows.get(id);
+    if (!row) return;
+    const before = cardMemory();
     ui.card = { id, focus: false }; // stay with it: getting back in later costs more than going on
-    ui.sheet = { type: 'step', id, next: true };
+    if (row.recurring) {
+      // Next time it begins with the same step again, so the step stays and only today's card moves on.
+      saveMemory({ ...before, run: 0, begun: [...before.begun, id] });
+      render();
+      toast('Step done.', () => {
+        saveMemory(before);
+        render();
+      });
+      return;
+    }
+    const undo = store.stepDone(id, assistant.hasKey ? FIND : '');
+    if (!undo) return;
+    saveMemory({ ...before, run: 0 });
+    ui.sheet = { type: 'step', id, next: true, at: Date.now() };
     render();
     toast('Step done. It is in the notes.', () => {
       ui.sheet = null;
-      store.update(id, { description: before.description || '', step: before.step || '', step_minutes: before.step_minutes || 0 }, 'Undo finishing a step');
+      saveMemory(before);
+      undo();
       render();
     });
   },
@@ -1263,7 +1276,11 @@ function cardHtml() {
   ui.card = pick ? { id: pick.row.id, focus: pick.focus } : null;
   if (!pick) return '';
   const { row } = pick;
-  const face = faceOf(row, model.rows);
+  const face = faceOf(row, model.rows, memory.begun);
+  // When the card has just changed under the finger, a second tap was meant for the one before.
+  const key = `${row.id} ${face.id} ${face.text}`;
+  if (ui.cardWas && ui.cardWas !== key) ui.cardAt = Date.now();
+  ui.cardWas = key;
   const bits = [];
   if (row.bundle) bits.push(`${esc(row.bundle.name)}, 1 of ${row.bundle.size}`);
   if (row.bucket === 'ahead') bits.push(`Set for ${esc(relativeDay(row.day, model.today))}`);
@@ -1657,6 +1674,9 @@ function startSweep(kind) {
 
 // One tap, one task. A second tap that lands on the next task's buttons before they can be read is ignored.
 // The clock starts when the sweep or burst opens, so a double tap on the button that opens it does nothing more.
+// Something appeared under the finger this very moment, so the tap was meant for what was there before.
+const justNow = (at) => Date.now() - (at || 0) < 400;
+
 function tooSoon(step) {
   const now = Date.now();
   if (now - (step.at || 0) < 350) return true;
@@ -2117,23 +2137,25 @@ document.addEventListener('click', (e) => {
       break;
     case 'card-done': {
       const row = ui.card && model.rows.get(ui.card.id);
-      if (!row) break;
-      const face = faceOf(row, model.rows);
+      if (!row || justNow(ui.cardAt)) break;
+      const face = faceOf(row, model.rows, cardMemory().begun);
       if (face.part) {
-        ui.sheet = { type: 'part', id: row.id };
+        ui.sheet = { type: 'part', id: row.id, at: Date.now() };
         render();
       } else actions.done(face.id, face.of && face.id === row.id ? { say: `Done: ${clipped(row.content, 60)}` } : {}); // the big words were only its first step
       break;
     }
     case 'card-rest':
-      if (ui.card) actions.rest(ui.card.id);
+      if (ui.card && !justNow(ui.cardAt) && !ui.leaving.size) actions.rest(ui.card.id);
       break;
     case 'part-all':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
       render();
       actions.done(id);
       break;
     case 'part-more':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
       actions.stepDone(id);
       if ($('#step-form')) $('#step-form [name="step"]').focus();

@@ -94,22 +94,27 @@ test('the card stays put while the list changes around it, except when something
 
 test('the big words are the first step, or the next one inside, or the task itself', () => {
   const list = [
-    task('one', {}, { content: 'Book flights', step: 'Look up the dates', stepMinutes: 5 }),
+    task('one', {}, { content: 'Book flights', step: 'Look up the dates', stepMinutes: 5, minutes: 10 }),
+    task('vague', {}, { content: 'Thank the twelve', step: 'Write down their names', stepMinutes: 5 }),
     task('long', { focus: 80 }, { content: 'Write the report', step: 'Open the old one', stepMinutes: 5, minutes: 120 }),
     task('bare', {}, { content: 'Pay rent' }),
     task('again', { focus: 80 }, { content: 'Close the month', step: 'Open the bank', minutes: 90, every: 'every month' }),
     { ...task('trip', {}, { content: 'Plan the trip' }), step: 'unused' },
     { ...task('s2', {}, { content: 'Book a room', parent: 'trip', order: 2 }), due: null },
-    { ...task('s1', {}, { content: 'Pick a week', parent: 'trip', order: 1 }), due: null },
+    { ...task('s1', {}, { content: 'Travel', parent: 'trip', order: 1 }), due: null },
+    { ...task('s1a', {}, { content: 'Pick a week', parent: 's1', order: 1 }), due: null },
+    { ...task('s1b', {}, { content: 'Book the train', parent: 's1', order: 2 }), due: null },
     task('dated', {}, { content: 'Send the form', parent: 'trip' }),
   ];
   const rows = derive(list, TODAY);
   const face = (id) => faceOf(rows.get(id), rows);
   assert.deepEqual(face('one'), { text: 'Look up the dates', of: 'Book flights', id: 'one', minutes: 5, part: false });
   assert.equal(face('long').part, true, 'its first step is not the whole of it, so Done has to ask');
-  assert.equal(face('again').part, false, 'what repeats starts from the same step next time');
+  assert.equal(face('vague').part, true, 'and when nobody knows how long the whole takes');
+  assert.equal(face('again').part, true);
+  assert.equal(faceOf(rows.get('again'), rows, ['again']).text, 'Close the month', 'what repeats shows the rest of it once its step is done today');
   assert.deepEqual([face('bare').text, face('bare').of], ['Pay rent', '']);
-  assert.deepEqual([face('trip').text, face('trip').of, face('trip').id], ['Pick a week', 'Plan the trip', 's1'], 'Done finishes the step, not the trip');
+  assert.deepEqual([face('trip').text, face('trip').of, face('trip').id], ['Pick a week', 'Plan the trip', 's1a'], 'the innermost step: Done finishes nothing that was not shown');
   assert.equal(face('dated').of, 'Plan the trip');
 });
 

@@ -253,6 +253,22 @@ export function applyOp(rows, op) {
     // An Undo carries a picture of the task, so it works even when the row is not in the sheet any more.
     const from = t || op.snapshot;
     if (from) put(id, { ...from, ...op.args, id, updated_at: at, _pending: true });
+  } else if (op.kind === 'step') {
+    // One step of it is done. Only that line is added to the notes and only that step is taken away, so notes and
+    // steps written on another device in the meantime stay. Undo takes back the same two things.
+    if (!t || t.checked) return;
+    const line = `Done: ${op.done}`;
+    const lines = t.description ? t.description.split('\n') : [];
+    const next = { ...t, updated_at: at, _pending: true };
+    if (op.back) {
+      const i = op.had ? -1 : lines.lastIndexOf(line);
+      if (i >= 0) next.description = lines.filter((_, n) => n !== i).join('\n');
+      Object.assign(next, { step: op.done, step_minutes: op.minutes || 0 });
+    } else {
+      if (!lines.includes(line)) next.description = [...lines, line].join('\n');
+      if (t.step === op.done) Object.assign(next, { step: op.next || '', step_minutes: 0 });
+    }
+    put(id, next);
   } else if (op.kind === 'close') {
     if (!t || t.checked) return;
     // A step of a repeating task that has come back since: this finish was for the round before.
@@ -302,7 +318,7 @@ export function applyOp(rows, op) {
       const next = { ...task };
       if (Object.keys(spot).length) {
         if (!task.at || !task.at.on) next.at = { ...spot, ...(task.at && task.at.sure === undefined ? task.at : {}), on: op.on };
-        else if (task.at.loss === undefined && spot.loss !== undefined) next.at = { ...task.at, loss: spot.loss, clock: spot.clock };
+        else if (task.at.loss === undefined && spot.loss !== undefined) next.at = { ...task.at, loss: spot.loss, clock: task.at.clock || spot.clock };
         if (fixed && next.at !== task.at) next.fixed = true;
       }
       if (step !== undefined && (!task.step || task.step === FIND)) Object.assign(next, { step, step_minutes: stepMinutes || 0 });

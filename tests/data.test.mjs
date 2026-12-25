@@ -65,6 +65,55 @@ test('the first device starts the sheet, and what is typed becomes a row anyone 
   assert.ok(![...gh.files.values()].some((f) => f.text.includes(gh.token)), 'the token is never written to the repository');
 });
 
+test('a first step, a bundle, a chosen day and what waiting costs are columns, and come back as they were', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  const at = { urgent: 81, impact: 64, focus: 30, act: 95, work: 88, weight: 20, sure: 75, loss: 60, clock: 'cliff', on: TODAY };
+  d.store.add({ content: 'Order the cake', labels: ['personal'], day: TOMORROW, fixed: true, step: 'Find the number, "again"', stepMinutes: 3, bundle: 'Party, 9 Jan', at });
+  await quiet(d);
+  const other = device(gh);
+  await other.join();
+  const t = other.get('Order the cake');
+  assert.deepEqual([t.step, t.step_minutes, t.bundle, t.fixed, t.at], ['Find the number, "again"', 3, 'Party, 9 Jan', true, at]);
+  // Typed by hand: any case, odd words, a number that is none.
+  const [head] = gh.files.get('tasks.csv').text.split('\n');
+  const cols = head.split(',');
+  const cell = (o) => cols.map((c) => o[c] || '').join(',');
+  const typed = fromCsv(`${head}\n${cell({ Task: 'A', 'Fixed day': 'YES', Clock: 'Cliff', Loss: '60', 'Step minutes': 'soon', Bundle: ' Party ' })}\n${cell({ Task: 'B', 'Fixed day': 'no', Clock: 'later' })}\n`);
+  const [a, b] = [...typed.values()];
+  assert.deepEqual([a.fixed, a.at.clock, a.at.loss, a.step_minutes, a.bundle], [true, 'cliff', 60, 0, 'Party']);
+  assert.deepEqual([b.fixed, b.at ? b.at.clock : undefined], [false, undefined]);
+});
+
+test('finishing one step leaves notes and steps from another device alone, and so does its Undo', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  const id = d.store.add({ content: 'Write the report', labels: ['work'], day: TODAY, description: 'For the board', step: 'Open the old one', stepMinutes: 5 });
+  await quiet(d);
+  gh.offline = true;
+  const undo = d.store.stepDone(id, '?');
+  assert.deepEqual([d.get('Write the report').step, d.get('Write the report').description], ['?', 'For the board\nDone: Open the old one']);
+  gh.offline = false;
+  gh.change(id, { description: 'For the board. Budget is 40k, ask Priya' });
+  await d.sync({ full: true });
+  await quiet(d);
+  assert.equal(gh.find('Write the report').description, 'For the board. Budget is 40k, ask Priya\nDone: Open the old one');
+  gh.change(id, { description: `${gh.find('Write the report').description}\nPriya says yes` });
+  await d.sync({ full: true });
+  undo();
+  await quiet(d);
+  const t = gh.find('Write the report');
+  assert.deepEqual([t.step, t.step_minutes, t.description], ['Open the old one', 5, 'For the board. Budget is 40k, ask Priya\nPriya says yes']);
+  // Laid on twice it is the same as once.
+  const rows = new Map([['x', { id: 'x', status: 'open', content: 'X', step: 'S', description: '' }]]);
+  const op = { kind: 'step', id: 'x', done: 'S', next: '?', createdAt: `${TODAY}T10:00:00.000Z` };
+  const once = project(rows, [op]);
+  assert.deepEqual([...project(once, [op])], [...once]);
+  assert.equal(d.store.stepDone('nobody'), null);
+});
+
 test('a bundle keeps its steps in order, and quick taps go out as one save', async () => {
   const gh = fakeGitHub();
   const d = device(gh);

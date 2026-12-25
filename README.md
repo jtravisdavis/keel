@@ -8,16 +8,17 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. Below it, one card: the next thing to do, with its first step in big letters. |
 | Now | The top 3 tasks for today, ranked, each with the reason it ranks there. Deep work is listed apart. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |
-| Ahead | Tasks with a future date, and thoughts kept for later. They come back on their day. |
+| Ahead | Tasks with a future date, and thoughts kept for later. They come back on their day, though the card on Home may offer a task up to a week sooner. |
 | Ledger | The count of every open task and where each one is shown, what is in the saved sheet, and the settings. |
 
 Other parts:
 
 - **Work, Personal, Both.** The page follows your work hours and changes colour so you know which side you are on. A manual switch holds until the next change of hours.
+- **Bundles.** Tasks that belong together stand in a list as one line, with the one to do next in front. A tap brings out the rest. See below.
 - **Carried over, never overdue.** A task that passes its date moves forward quietly. After 3 days it asks you to do it, move it or drop it. Nothing is shown in red.
 - **Burst.** One task at a time with a countdown, for days when a lot gets done at once.
 - **Welcome back.** After 36 hours away, a short summary of what moved, then the carried tasks one at a time.
@@ -78,6 +79,8 @@ A Claude session that adds or reviews tasks uses the same marks. See [docs/claud
 | label `dropped` | Decided against. Completed, kept in history. |
 | label `thought` | An idea kept for later, not a task. The due date is the day to look at it again. |
 | six scores from 0 to 100 | Where the task sits: how urgent, how much it matters, how much focus it takes, how ready it is to be done, home or work, and how much it weighs on the mind. They are in the sheet, not on the screen. See "Where a thought sits". |
+| first step | The small act that begins it. The card on Home shows it in big letters. |
+| bundle | The name that tasks which belong together share. |
 | why | The reason shown under the task. |
 
 ## Run and test
@@ -92,7 +95,7 @@ The browser tests need Playwright with Chromium. There is no build step: the fil
 ## Home: how a thought gets sorted
 
 1. The words are saved to the list at once, as an ordinary task.
-2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; where it sits on six scales, by comparing it with what is there; whether it takes several steps; the day it should come up, given how full the days are; whether it repeats; and whether it is on the list already.
+2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; where it sits on six scales, by comparing it with what is there; whether it takes several steps; the small act that begins it; which bundle it belongs to, if any; the day it should come up, given how full the days are; whether it repeats; and whether it is on the list already.
 3. The app checks the answer, files it, and shows one line for each thing: where it went and why. "Change" puts it right and "Undo the sorting" puts back what you typed.
 4. When two readings would send it to clearly different places, a question pops up with two to four answers to tap. "You decide" files the best guess.
 
@@ -101,10 +104,28 @@ The browser tests need Playwright with Chromium. There is no build step: the fil
 Nothing goes into a box. Each thought is a point on six scales from 0 to 100, so fifty of them lie scattered, and no two pull quite alike.
 
 - **Urgent** is a clock: every 10 points halves the time left. It runs by itself, so a task drifts closer as the days pass, and all the way when it has a deadline.
-- **Impact** is mass: how different a year from now would be. The order follows mass first and closeness second, so what matters stays in front, and something small does not win by being loud.
-- **Focus** says whether it needs a block of its own, **action** whether it is a task or still a thought, **work** which side it belongs to (what sits in the middle shows on both), and **weight** how much it nags. A quick thing that nags moves up a little, so it can be let go of.
+- **Impact** is how different a year from now would be.
+- **Focus** says whether it needs a block of its own, **action** whether it is a task or still a thought, **work** which side it belongs to (what sits in the middle shows on both), and **weight** how much it nags.
 
-The first three on Now are the three that pull hardest today. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, up to 40 in one request. The arithmetic is in `js/space.js`.
+With the point go two things about waiting. **Loss** is how much is lost if it is left too long, and **clock** is how that happens: at a cliff (fine until a moment, then gone), down a slope (a little worse each day), growing (better for waiting) or flat (no difference).
+
+The order is called Tideline. What a task is worth and what waiting would cost pull it in; how hard it is to start holds it back, and there only its first step counts, not the size of the whole job. Something small does not win by being loud, but a quick thing that nags moves up a little, so it can be let go of. The first three on Now are the first three in that order. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, with a first step and a bundle where they fit, up to 25 in one request. The arithmetic is in `js/space.js`.
+
+### The card
+
+The card on Home shows one task, the first in the order that can be done now. The rules are in `js/card.js`.
+
+- It looks up to 7 days ahead, and further for something about to be lost. It never offers a task before a day you chose yourself, before its time, or ahead of a repeat. In simulations with made-up people, a card that waited for each day lost most of the benefit.
+- **Done** finishes the task. When the step was only the start of something long, it asks whether all of it is done. If not, the step goes into the notes and you say what comes next, or let Claude find it.
+- **Not now** puts that task aside for 3 hours on this device. Nothing about the task changes.
+- After three quick ones in a row it offers one that needs focus, unless something is about to be lost. After two in a row from one bundle, something else has a turn.
+- A tap on the big words changes them. Changing a step Claude wrote teaches it.
+
+### Bundles
+
+A bundle is a name that several tasks share. Two or more open tasks with the same name stand as one line, led by the first in the order, and one that is about to be lost is never tucked away behind it. Claude puts a new thought in a bundle when it clearly belongs to one. "Not part of" takes a task out for good.
+
+### What it learns
 
 Your answers and corrections become short lessons. They are kept in the sheet as rows of their own, so they reach every device, and they are read each time a thought is sorted. Ledger, then Settings, lists them; each can be forgotten, and you can add your own.
 
@@ -125,7 +146,7 @@ How it works:
 
 - The app calls the Claude API from the browser with the official SDK. The model is Claude Sonnet (`claude-sonnet-5-6`) at low effort. A request costs about a cent or two.
 - Each request sends the open tasks (title, note, dates and marks) and your words to Anthropic. Task ids and tokens stay on the device. The API key is kept on the device only and is never written to the data repository.
-- Claude can change a title, day, time, repeat rule, side, waiting, deep, length, deadline, note, and how urgent it is and how much it matters, and can finish, drop or add a task. It cannot delete anything or move a task under another. A change the app cannot check against the real task is left out and says why.
+- Claude can change a title, day, time, repeat rule, side, waiting, deep, length, deadline, note, first step, bundle, and how urgent it is and how much it matters, and can finish, drop or add a task. It cannot delete anything or move a task under another. A change the app cannot check against the real task is left out and says why.
 - Approved changes go through the same outbox as every other change, so they survive a lost connection. Asking Claude needs a connection.
 - Talking uses the browser's speech recognition, where the browser has it. In Chrome the speech is turned into text by Google's service. The keyboard's own microphone works everywhere.
 - If a safety check declines a request, the API may answer from another Claude model (server-side fallback). It is on by default and switches itself off for a key that may not use it.

@@ -11,7 +11,7 @@
 // Every answer and every correction becomes a lesson, kept with the person's tasks
 // (see learn() in data.js) and read before the next thought is sorted.
 
-import { LABEL, addDays, diffDays, dayString, parseDay, dueFor, parseCapture, relativeDay, weekdayName } from './core.js';
+import { ALONE, FIND, LABEL, addDays, diffDays, dayString, parseDay, dueFor, parseCapture, relativeDay, weekdayName } from './core.js';
 import { AXES, BY_HAND, CLOCKS, DEEP_FROM, THOUGHT_BELOW, WORK_FROM, clamp, reclock, tideOf } from './space.js';
 import { describeTasks } from './assistant.js';
 import { cleanRepeat } from './repeat.js';
@@ -22,6 +22,9 @@ const KEEP_MOST = 40;
 const REASON_FROM = 0.1; // how high in the order a task must stand before it gets a line saying why
 const PLACE_MOST = 25; // how many tasks to find a place for in one request
 const PLACE_PAUSE = 30 * 60000; // how long to leave it after that went wrong
+const PLACE_KEY = 'keel.place.v1'; // how often a task was asked about for nothing
+const PLACE_TRIES = 3; // after that many it is left alone, because every request costs money
+const NOT_ASKED = ['offline', 'busy', 'limit', 'auth', 'billing', 'permission', 'nokey', 'stopped']; // Claude never read it, so it does not count
 const TITLE_MOST = 300; // anything longer goes in the notes
 const LESSONS_MOST = 150;
 
@@ -501,7 +504,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       // The reason shows under the task on Now. Small things get none: they should take up less room, not more.
       const why = it.type === 'task' && tideOf(it.point, { minutes: it.minutes, step: Boolean(it.step || it.steps.length) }).score >= REASON_FROM ? it.why : '';
       // What was put down before this version of the app has none of these.
-      const begin = { step: it.step || '', bundle: it.bundle || '', fixed: Boolean(it.fixed) };
+      const begin = { step: it.step || '', step_minutes: it.stepMinutes || 0, bundle: it.bundle || '', fixed: Boolean(it.fixed) };
       let id;
       if (raw && !undo.before) {
         // The first new thing takes over the task the words were saved in.
@@ -522,12 +525,16 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
           fixed: Boolean(raw.fixed),
         };
         id = raw.id;
-        const args = { content: it.title, description, labels: labelsFor(it), due: dueFor(raw, it.day, it.time, it.repeat), at, why, ...begin, step_minutes: it.stepMinutes || 0 };
+        undo.gave = { step: begin.step };
+        // The card may have shown it already. A step written there by hand stays, and so does being taken out of a bundle.
+        if (raw.step && raw.step !== FIND) Object.assign(begin, { step: raw.step, step_minutes: raw.step_minutes || 0 });
+        if (raw.bundle) begin.bundle = raw.bundle;
+        const args = { content: it.title, description, labels: labelsFor(it), due: dueFor(raw, it.day, it.time, it.repeat), at, why, ...begin };
         if (it.minutes || raw.duration) args.duration = it.minutes ? { amount: it.minutes, unit: 'minute' } : null;
         if (it.deadline || raw.deadline) args.deadline = it.deadline ? { date: it.deadline } : null;
         store.update(id, args, `Sort "${it.title}"`);
       } else {
-        id = store.add({ content: it.title, description: it.note, labels: labelsFor(it), day: it.day, time: it.time, repeat: it.repeat, minutes: it.minutes, deadline: it.deadline, at, why, ...begin, stepMinutes: it.stepMinutes || 0 });
+        id = store.add({ content: it.title, description: it.note, labels: labelsFor(it), day: it.day, time: it.time, repeat: it.repeat, minutes: it.minutes, deadline: it.deadline, at, why, step: begin.step, stepMinutes: begin.step_minutes, bundle: begin.bundle, fixed: begin.fixed });
         undo.added.push(id);
       }
       it.steps.forEach((s, i) => {
@@ -535,7 +542,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
           content: s.title, labels: s.deep ? [it.side, LABEL.deep] : [it.side], day: s.day, minutes: s.minutes, parentId: id, order: i + 1,
         }));
       });
-      const joined = (it.with || []).filter((other) => other !== id && taskNow(other) && !taskNow(other).bundle);
+      const joined = (begin.bundle === it.bundle ? it.with || [] : []).filter((other) => other !== id && taskNow(other) && !taskNow(other).bundle);
       if (joined.length) {
         store.place(Object.fromEntries(joined.map((other) => [other, { bundle: it.bundle }])), today);
         undo.joined.push(...joined.map((other) => ({ id: other, bundle: it.bundle })));
@@ -577,12 +584,18 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     }
     if (u.dropped) store.restore(u.dropped);
     const raw = taskNow(entry.taskId);
-    if (raw && u.before) store.update(raw.id, u.before, `Undo sorting "${u.before.content}"`);
+    if (raw && u.before) {
+      const before = { ...u.before };
+      // What they wrote or decided themselves after it was filed is not part of the sorting.
+      if (u.gave && raw.step !== u.gave.step && raw.step !== FIND) Object.assign(before, { step: raw.step || '', step_minutes: raw.step_minutes || 0 });
+      if (raw.bundle === ALONE) before.bundle = ALONE;
+      store.update(raw.id, before, `Undo sorting "${before.content}"`);
+    }
     else if (!raw && u.before && rest) {
       // The task that held the words was finished or dropped, and the rest of them has just been taken
       // back. Without this nothing of it would be left on the list.
       const b = u.before;
-      entry.taskId = store.add({ content: b.content, description: b.description, labels: b.labels, day: b.due && b.due.date ? b.due.date.slice(0, 10) : view().today });
+      entry.taskId = store.add({ content: b.content, description: b.description, labels: b.labels, day: b.due && b.due.date ? b.due.date.slice(0, 10) : view().today, step: b.step || '', stepMinutes: b.step_minutes || 0, bundle: b.bundle || '', fixed: Boolean(b.fixed) });
     }
     entry.undo = null;
     entry.lines = [];
@@ -593,6 +606,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     if (!entry || entry.state !== 'filed') return;
     unfile(entry);
     entry.state = 'kept';
+    entry.undone = true; // they want it as they typed it: from here on only its place is looked for
     changed();
   }
 
@@ -675,29 +689,81 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   // sorted before the app knew about first steps. Claude finds them one quietly, a batch at a time and only while nothing else waits. Nothing on the screen speaks of it.
   let placing = false;
   let placeAfter = 0; // not again before this moment, after it went wrong
+  let stepFor = null; // the task a next step was asked for just now. It is asked about alone, and at once
   const placeTried = new Set();
+  const inVain = () => {
+    try {
+      return JSON.parse(storage.getItem(PLACE_KEY) || '{}') || {};
+    } catch {
+      return {};
+    }
+  };
+  function countVain(ids, found) {
+    const n = inVain();
+    for (const id of ids) {
+      if (found(id)) delete n[id];
+      else n[id] = (n[id] || 0) + 1;
+    }
+    for (const id of Object.keys(n)) if (!taskNow(id)) delete n[id];
+    try {
+      storage.setItem(PLACE_KEY, JSON.stringify(n));
+    } catch {
+      /* no room left on the device: then it counts only until the app is closed */
+    }
+  }
+  // What a found step was looked for with. When this has changed the answer is about a step that is already done.
+  const stepStamp = (id) => {
+    const t = taskNow(id);
+    return t ? JSON.stringify([t.content, t.step || '', t.description || '']) : '';
+  };
+
+  const doneBefore = (id, step) => Boolean(step) && String((taskNow(id) || {}).description || '').split('\n').includes(`Done: ${step}`);
+
   async function placeRest() {
-    if (placing || Date.now() < placeAfter) return;
+    if (placing) return;
+    const one = stepFor;
+    if (!one && Date.now() < placeAfter) return;
+    stepFor = null;
     const now = view();
+    const vain = inVain();
     const busy = new Set(entries.filter((e) => e.state === 'new' || e.state === 'asking').map((e) => e.taskId));
     const wanted = [...now.rows.values()]
-      .filter((r) => !r.parentId && !busy.has(r.id) && !placeTried.has(r.id))
-      .filter((r) => !(r.placed && r.placed.on) || r.finding || (r.placed.loss === undefined && !r.thought))
+      .filter((r) => (one ? r.id === one && r.finding : (!r.parentId || r.finding) && !busy.has(r.id) && !placeTried.has(r.id) && !(vain[r.id] >= PLACE_TRIES)))
+      .filter((r) => r.finding || !(r.placed && r.placed.on) || (r.placed.loss === undefined && !r.thought))
+      .sort((a, b) => Number(Boolean(b.finding)) - Number(Boolean(a.finding)))
       .slice(0, PLACE_MOST)
       .map((r) => r.id);
     if (!wanted.length) return;
     placing = true;
     const ask = async () => {
+      const sent = new Map(wanted.map((id) => [id, stepStamp(id)]));
       const { system, text: words, refs } = placeRequest(wanted, { ...now, now: new Date() });
       const points = readPlaces(await assistant.answer({ system, text: words, schema: PLACE_SCHEMA, effort: 'medium' }), { refs, wanted });
-      wanted.forEach((id) => placeTried.add(id));
+      countVain(wanted, (id) => id in points);
+      const undone = new Set(entries.filter((e) => e.undone).map((e) => e.taskId));
+      for (const id of wanted) {
+        const late = stepStamp(id) !== sent.get(id);
+        if (!late) placeTried.add(id);
+        const p = points[id];
+        if (!p) continue;
+        const { step, step_minutes: stepMinutes, bundle, fixed, ...spot } = p;
+        const row = now.rows.get(id);
+        const alsoStep = !late && step !== undefined && (row.finding || !undone.has(id));
+        points[id] = {
+          ...(row.parentId ? {} : spot), // a step goes where its task goes
+          // A step that is in the notes as done is not the next one, whatever Claude says.
+          ...(alsoStep ? (doneBefore(id, step) ? { step: '', step_minutes: 0 } : { step, step_minutes: stepMinutes }) : {}),
+          ...(undone.has(id) || row.parentId ? {} : { bundle, fixed }),
+        };
+      }
       store.place(points, now.today);
     };
     try {
       // Of two open windows only one does this.
       if (locks) await locks.request(`${KEY}.place`, { ifAvailable: true }, (lock) => (lock ? ask() : wanted.forEach((id) => placeTried.add(id))));
       else await ask();
-    } catch {
+    } catch (err) {
+      if (!NOT_ASKED.includes(err.code)) countVain(wanted, () => false);
       placeAfter = Date.now() + PLACE_PAUSE;
     }
     placing = false;
@@ -800,7 +866,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   /** One step is done and nobody has said what comes next: Claude finds it. */
   function findStep(taskId) {
     placeTried.delete(taskId);
-    placeAfter = 0;
+    stepFor = taskId;
     run();
   }
 

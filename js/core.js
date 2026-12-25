@@ -323,10 +323,19 @@ function bucketOf(row, rows, today) {
 
 // ---------- ranking, with the reason shown to the user ----------
 
-/** The step inside a task that comes next, or null. A step with a day of its own waits for that day. */
-export function stepIn(row, rows) {
-  const id = row.children.find((k) => rows.get(k).ridesWithParent);
-  return id ? rows.get(id) : null;
+/**
+ * The step inside a task that comes next, or null: the innermost one, so that nothing is finished along with it
+ * that was never seen. A step with a day of its own waits for that day.
+ */
+export function stepIn(row, rows, depth = 0) {
+  for (const id of row.children) {
+    const kid = rows.get(id);
+    if (!kid.ridesWithParent) continue;
+    if (!kid.children.length || depth > 8) return kid;
+    const deeper = stepIn(kid, rows, depth + 1);
+    if (deeper) return deeper;
+  }
+  return null;
 }
 
 // Works out where the task sits today and how much it is worth doing now. See space.js.
