@@ -129,6 +129,8 @@ A bundle is a name that several tasks share. Two or more open tasks with the sam
 
 Your answers and corrections become short lessons. They are kept in the sheet as rows of their own, so they reach every device, and they are read each time a thought is sorted. Ledger, then Settings, lists them; each can be forgotten, and you can add your own.
 
+When you say something that is on the list already, you still have one task: your new words are added to its notes. Undo brings your thought back by itself.
+
 A request to change something already on the list is never carried out from Home. It opens Tell Claude, where you approve it.
 
 What you change by hand while Claude is still reading stands. A thought Claude cannot get through is left as typed after two tries, with a button to try again. With the app open in two windows, each sorts only what was put down in it.

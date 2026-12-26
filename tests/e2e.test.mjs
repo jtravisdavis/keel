@@ -1754,6 +1754,26 @@ test('Home is one box and one button, and what is typed is filed with its side, 
   await ctx.close();
 });
 
+test('a thought that repeats one on the list hides nothing: the new words go into its notes', async () => {
+  const api = fakeSheet();
+  api.add('Idea: garden tools for small balconies', { day: day(20), labels: ['personal', 'thought'] });
+  const claude = fakeClaude();
+  claude.answer = (body) => sorted({ title: 'Garden tools', already: claude.ref(body, 'Idea: garden tools for small balconies') });
+  const { ctx, page, errors } = await open(api, { claude, init: withKey(), view: 'home' });
+  const said = 'Idea. Garden tools that fold flat for people without a shed';
+  await page.fill('#dump', said);
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.receipt');
+  assert.match(await page.locator('.receipt').innerText(), /Already on your list, and your words are in its notes\./);
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => [t.content, t.description]), [['Idea: garden tools for small balconies', `Also: ${said}`]]);
+  await page.click('[data-act="sort-undo"]');
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => [t.content, t.description]).sort(), [['Idea: garden tools for small balconies', ''], [said, '']].sort());
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('Undo on Home puts the thought back as typed and takes its steps away', async () => {
   const api = fakeSheet();
   const claude = fakeClaude();

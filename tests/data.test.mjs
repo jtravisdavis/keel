@@ -86,6 +86,27 @@ test('a first step, a bundle, a chosen day and what waiting costs are columns, a
   assert.deepEqual([b.fixed, b.at ? b.at.clock : undefined], [false, undefined]);
 });
 
+test('a line added to the notes leaves what another device wrote there alone, and so does its Undo', async () => {
+  const gh = fakeGitHub();
+  const d = device(gh);
+  await d.join();
+  const id = d.store.add({ content: 'Paint the shed', labels: ['personal'], day: TODAY, description: 'Ask Dan' });
+  await quiet(d);
+  gh.offline = true;
+  assert.equal(d.store.note(id, 'Also: in blue'), true);
+  assert.equal(d.store.note(id, 'Also: in blue'), false, 'once is enough');
+  gh.offline = false;
+  gh.change(id, { description: 'Ask Dan or Priya' });
+  await d.sync({ full: true });
+  await quiet(d);
+  assert.equal(gh.find('Paint the shed').description, 'Ask Dan or Priya\n\nAlso: in blue');
+  gh.change(id, { description: `${gh.find('Paint the shed').description}\nDan says yes` });
+  d.store.unnote(id, 'Also: in blue');
+  await d.sync({ full: true });
+  await quiet(d);
+  assert.equal(gh.find('Paint the shed').description, 'Ask Dan or Priya\nDan says yes');
+});
+
 test('finishing one step leaves notes and steps from another device alone, and so does its Undo', async () => {
   const gh = fakeGitHub();
   const d = device(gh);

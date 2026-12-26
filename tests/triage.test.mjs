@@ -45,6 +45,10 @@ function fakeStore(seed = []) {
     restore(snap) { ops.push(['restore', snap.id]); items.set(snap.id, { ...snap, checked: false }); },
     // The real rule for laying a place over the sheet, so the two cannot drift apart.
     place(points, on) { ops.push(['place', points]); const rows = new Map([...items].map(([id, t]) => [id, { status: t.checked ? 'done' : 'open', ...t }])); applyOp(rows, { kind: 'place', points, on }); for (const [id, t] of rows) items.set(id, t); },
+    // The real rule for a line in the notes, for the same reason.
+    line(id, line, back) { const rows = new Map([[id, { status: 'open', ...items.get(id) }]]); applyOp(rows, { kind: 'note', id, line, back }); items.set(id, rows.get(id)); },
+    note(id, line) { if (items.get(id).description.split('\n').includes(line)) return false; ops.push(['note', id, line]); store.line(id, line); return true; },
+    unnote(id, line) { ops.push(['unnote', id, line]); store.line(id, line, true); },
     learn(text) { lessons.push({ id: `l${lessons.length + 1}`, text }); },
   };
   return store;
@@ -369,6 +373,50 @@ test('something that is already on the list is not added a second time', async (
   assert.deepEqual(store.items.map((t) => t.content), ['Book the dentist']);
   sorter.undo(sorter.entries[0].id);
   assert.equal(store.items.length, 2);
+});
+
+test('new words about something on the list go into its notes, and Undo takes only those out again', async () => {
+  const said = 'Idea. Paint the shed blue so the garden looks bigger';
+  const { sorter, store, done } = setup([(req) => reply(item({ title: 'Paint the shed', already: refOf(req, 'Idea: paint the shed') }))], [{ content: 'Idea: paint the shed', description: 'Ask Dan for a brush', labels: ['personal', LABEL.thought], day: day(9) }]);
+  const entry = sorter.capture(said);
+  await done();
+  assert.deepEqual(store.items.map((t) => t.content), ['Idea: paint the shed'], 'still one');
+  assert.equal(store.items[0].description, `Ask Dan for a brush\n\nAlso: ${said}`);
+  assert.equal(entry.lines[0].added, true);
+  store.update(store.items[0].id, { description: `${store.items[0].description}\nDan has one` });
+  sorter.undo(entry.id);
+  assert.equal(store.items.find((t) => t.content === 'Idea: paint the shed').description, 'Ask Dan for a brush\nDan has one');
+  assert.ok(store.items.some((t) => t.content === said), 'and the thought is back by itself');
+});
+
+test('the same words said twice are not written down twice', async () => {
+  const again = (req) => reply(item({ title: 'Paint the shed', already: refOf(req, 'Idea: paint the shed') }));
+  const { sorter, store, done } = setup([again, again, again], [{ content: 'Idea: paint the shed', labels: ['personal', LABEL.thought], day: day(9) }]);
+  sorter.capture('paint the shed');
+  await done();
+  assert.equal(store.items[0].description, '', 'nothing new was said');
+  sorter.capture('paint the shed blue');
+  await done();
+  const second = sorter.capture('paint the shed blue');
+  await done();
+  assert.equal(store.items[0].description, 'Also: paint the shed blue');
+  sorter.undo(second.id);
+  assert.equal(store.items.find((t) => t.content === 'Idea: paint the shed').description, 'Also: paint the shed blue', 'Undo of the second leaves the first');
+});
+
+test('of several things said at once, the one that is there already keeps its own part', async () => {
+  const { sorter, store, done } = setup([(req) => reply([item({ title: 'Paint the shed blue', note: 'Before the party', already: refOf(req, 'Paint the shed') }), item({ title: 'Buy bread' })])], [{ content: 'Paint the shed', labels: ['personal'], day: day(9) }]);
+  sorter.capture('shed should be blue before the party and buy bread');
+  await done();
+  assert.equal(store.items.find((t) => t.content === 'Paint the shed').description, 'Also: Paint the shed blue. Before the party');
+  assert.ok(store.items.some((t) => t.content === 'Buy bread'));
+});
+
+test('a line with their words that Claude copied from other notes is not there twice', async () => {
+  const { sorter, store, done } = setup([reply(item({ title: 'Name idea: so yee', note: 'As you put it: so yee so-yee' }))]);
+  sorter.capture('so yee so-yee');
+  await done();
+  assert.equal(store.items[0].description, 'As you put it: so yee so-yee');
 });
 
 test('a request to change the list waits for the person, and the words stay until they look', async () => {
