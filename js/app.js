@@ -74,6 +74,9 @@ const ui = {
   dump: '', // the words in the box on Home, kept here so that no redraw can lose them
   dumpError: '',
   talking: false,
+  talkIn: '', // the box that is listening, other than the one on Home
+  heard: '', // and what it has heard
+  spoken: '', // the box whose words are being sent after talking
   since: Date.now(), // when this visit began: Home speaks only of what happened since
   ask: null, // the question on screen
   asked: new Set(), // questions that already popped up once
@@ -83,6 +86,10 @@ const ui = {
   fix: null, // the filed thing being put right
   allLessons: false,
   restOpen: false,
+  allOpen: false, // on Now: all of today, in place of the one card
+  flipAt: 0, // when it last switched between the two
+  sent: {}, // when each box was last sent, or stopped listening
+  kept: null, // words that wait in a box for its button: { id, of, words }
   open: new Set(),
   sheet: null,
   sweep: null,
@@ -97,7 +104,7 @@ const ui = {
   rekeyError: '',
   rekeyBusy: false,
   leaving: new Set(),
-  card: null, // what the card on Home shows: { id, focus }. It stays until it is dealt with
+  card: null, // what the card on Now shows: { id, focus }. It stays until it is dealt with
   cardAt: 0, // when it last changed
   cardWas: '', // and what it showed
   bundles: new Set(), // bundles that are open on the lists
@@ -376,8 +383,8 @@ const actions = {
     if (!item) return;
     store.update(id, { due: dueFor(item, day, time), duration: { amount: minutes, unit: 'minute' } }, `Block time for "${item.content}"`);
   },
-  capture(text) {
-    const entry = sorter.capture(text, { marked: ui.captureArea });
+  capture(text, via = 'typed') {
+    const entry = sorter.capture(text, { marked: ui.captureArea, via });
     if (!entry) return;
     const row = model.rows.get(entry.taskId);
     if (ui.view === 'home') render();
@@ -403,8 +410,9 @@ function sayFiled() {
   const line = entry.lines[0];
   const item = line && sorter.taskNow(line.id);
   const row = item && model.rows.get(item.id);
-  if (line && line.type === 'change') toast('That changes something already on your list. Open Home to see it.');
-  else if (row) toast(`${line.type !== 'already' ? 'Sorted' : line.added ? 'Already on your list, your words added' : 'Already on your list'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
+  if (line && line.type === 'change') {
+    if (ui.view !== 'now') toast('That changes something already on your list. It waits on Now.');
+  } else if (row) toast(`${line.type !== 'already' ? 'Sorted' : line.added ? 'Already on your list, your words added' : 'Already on your list'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
 }
 
 // A small local tally so a burst day shows what got done. Resets each day.
@@ -513,6 +521,18 @@ function taskRow(row, { reason = true, showDay = false, number = null, lead = fa
 
 // ---------- views ----------
 
+// What moved during some days away. It is worked out when it is shown, so it never speaks of what has been dealt with
+// since. It is there until it is looked at, or until the day is over.
+const AWAY = 'keel.away';
+function awayFacts() {
+  const a = local.get(AWAY, null);
+  if (!a || dayString(new Date(a.to)) !== model.today) return null;
+  const w = reentry(model.rows, a.from, model.today, new Date(a.to));
+  if (!w) return null;
+  w.added = w.added.filter((r) => r.addedAt <= a.to);
+  return w.carried.length || w.added.length || w.deadlines.length || w.nudges.length ? w : null;
+}
+
 function viewNow() {
   const { rows, mode, today } = model;
   const now = selectNow(rows, mode);
@@ -525,16 +545,17 @@ function viewNow() {
   const burstMinutes = burstPool.reduce((sum, r) => sum + (r.minutes || settings.burstMinutes), 0);
   const finished = doneToday();
 
-  let top;
-  if (now.top.length) {
-    top = `<ol class="top">${now.top.map((r, i) => taskRow(r, { number: i + 1, lead: i === 0 })).join('')}</ol>`;
-  } else {
+  // One thing, or all of today. It starts with one, so opening this page never puts a pile in front of anyone.
+  let first = cardHtml();
+  if (!first) {
     const next = selectAhead(rows, mode, today)[0];
-    top = `<div class="clear">
+    const say = now.top.length ? 'The rest of today is below.' : next ? `Next up is ${esc(relativeDay(next.rows[0].day, today))}: ${inline(next.rows[0].content)}` : 'Add something below when it comes to mind.';
+    first = `<div class="clear">
         <h2>Nothing needs you right now.</h2>
-        <p>${next ? `Next up is ${esc(relativeDay(next.rows[0].day, today))}: ${inline(next.rows[0].content)}` : 'Add something below when it comes to mind.'}</p>
+        <p>${say}</p>
       </div>`;
   }
+  const top = now.top.length ? `<ol class="top">${now.top.map((r, i) => taskRow(r, { number: i + 1, lead: i === 0 })).join('')}</ol>` : '';
 
   const deepPart = now.deep.length
     ? `<section class="strip">
@@ -559,9 +580,6 @@ function viewNow() {
   if (thoughts.length) {
     lines.push(`<button class="line" data-act="sweep" data-kind="thoughts"><strong>${plural(thoughts.length, 'thought')} to look at again</strong><span>${esc(clipped(thoughts[0].content, 60))}</span></button>`);
   }
-  if (sorter.questions.length) {
-    lines.push(`<button class="line" data-act="ask" data-entry="${esc(sorter.questions[0].id)}"><strong>${plural(sorter.questions.length, 'quick question')}</strong><span>${esc(clipped(sorter.questions[0].said, 60))}</span></button>`);
-  }
 
   const restPart = now.rest.length
     ? `<section class="rest">
@@ -574,16 +592,22 @@ function viewNow() {
     ? `<button class="burst-start" data-act="burst"><strong>Start a burst</strong><span>${plural(burstPool.length, 'task')} one at a time, about ${formatMinutes(burstMinutes)}</span></button>`
     : '';
 
+  const more = [top, deepPart, lines.length ? `<section class="lines">${lines.join('')}</section>` : '', restPart, burstPart].filter(Boolean).join('');
+  const open = Boolean(ui.allOpen && more);
+  const away = awayFacts();
   return `
     <header class="day">
       <h1>${esc(longDate(today))}</h1>
       ${finished ? `<p class="tally">${plural(finished, 'thing')} done today</p>` : ''}
     </header>
-    ${top}
-    ${deepPart}
-    ${lines.length ? `<section class="lines">${lines.join('')}</section>` : ''}
-    ${restPart}
-    ${burstPart}`;
+    ${open && top ? '' : `<section class="next" aria-label="Do this next" aria-live="polite">${first}</section>`}
+    ${away ? `<button class="line is-ask" data-act="away"><strong>Away ${plural(away.daysAway, 'day')}</strong><span>See what moved</span></button>` : ''}
+    ${questionLine(sorter.questions)}
+    ${changesHtml(sorter.changes)}
+    ${more ? `<section class="all">
+        <button class="disclose" data-act="all" aria-expanded="${open}">${open ? 'Show one thing' : 'Show everything for today'}</button>
+        ${open ? more : ''}
+      </section>` : ''}`;
 }
 
 function deepRow(r) {
@@ -763,7 +787,7 @@ function viewLedger() {
       <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body"><button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button><p class="meta"><span>${!r.day ? 'No date' : r.day < model.today ? `Carried from ${esc(relativeDay(r.day, model.today))}` : `Comes up ${esc(relativeDay(r.day, model.today))}`}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
 
     <section><h3>Find anything</h3>
-      <input class="field" type="search" id="search" placeholder="Search every open task" value="${esc(ui.search)}" autocomplete="off">
+      <div class="with-say"><input class="field" type="search" id="search" data-hold placeholder="Search every open task" value="${esc(ui.search)}" autocomplete="off">${talkButton('search', 'search')}</div>
       ${q ? `<ul class="plain">${found.length ? found.map((r) => taskRow(r, { reason: false, showDay: true })).join('') : '<li class="fine">No open task matches.</li>'}</ul>` : ''}
     </section>
 
@@ -775,7 +799,7 @@ function viewLedger() {
       <form id="settings-form" class="settings">
         <label>Work hours start<input class="field" type="time" name="workStart" value="${esc(settings.workStart)}"></label>
         <label>Work hours end<input class="field" type="time" name="workEnd" value="${esc(settings.workEnd)}"></label>
-        <label class="wide">Extra words that mean personal, separated by commas<input class="field" type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name"></label>
+        <div class="wide"><label for="personal-words">Extra words that mean personal, separated by commas</label><div class="with-say"><input class="field" id="personal-words" data-hold data-add type="text" name="personalWords" value="${esc(settings.personalWords)}" placeholder="a bank name, a family name">${talkButton('personal-words', 'personal words')}</div></div>
         <button class="primary" type="submit">Save settings</button>
       </form>
       ${savedHtml()}
@@ -887,7 +911,7 @@ function todoistHtml() {
 
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 let hearing = null; // the speech recogniser while it listens
-let talk = { done: false, base: '' }; // one stretch of talking on Home
+let talk = { done: false, base: '' }; // one stretch of talking
 const LIST = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>';
 const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
 
@@ -1021,6 +1045,7 @@ function stopHearing() {
   const rec = hearing;
   hearing = null;
   ui.talking = false;
+  ui.talkIn = '';
   if (ui.claude) ui.claude.listening = false;
   if (!rec) return;
   try {
@@ -1172,6 +1197,7 @@ function go(view, { push = true } = {}) {
     stopHearing();
   }
   ui.card = null;
+  if (view === 'home') ui.allOpen = false;
   ui.view = view;
   ui.open.clear();
   if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
@@ -1217,9 +1243,12 @@ function receiptHtml(entry) {
     ${sorted ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
 }
 
-// Changes Claude heard in the words. They wait here until they are looked at, one button each.
-function changesHtml() {
-  const list = sorter.changes;
+const questionLine = (asks) => (asks.length
+  ? `<button class="line is-ask" data-act="ask" data-entry="${esc(asks[0].id)}"><strong>${plural(asks.length, 'quick question')}</strong><span>${esc(clipped(asks[0].said, 60))}</span></button>`
+  : '');
+
+// Changes Claude heard in the words. They wait on Now until they are looked at, one button each.
+function changesHtml(list) {
   if (!list.length) return '';
   return `<ul class="plain receipt">${list.map(({ entry, line, index }) => `<li class="filed"><p class="filed-title">${esc(line.title)}</p><p class="filed-place">That changes something already on your list.</p>
     <div class="choices"><button data-act="sort-change" data-entry="${esc(entry.id)}" data-line="${index}">Show me the change</button><button data-act="sort-ignore" data-entry="${esc(entry.id)}" data-line="${index}">Never mind</button></div></li>`).join('')}</ul>`;
@@ -1244,12 +1273,10 @@ function homeAfter() {
   } else if (n) {
     parts.push(`<p class="home-note"><span class="claude-mark is-busy"></span>Saved. Sorting ${n === 1 ? 'it' : `${n} thoughts`}…</p>`);
   }
-  const asks = sorter.questions;
-  if (asks.length) {
-    parts.push(`<button class="line" data-act="ask" data-entry="${esc(asks[0].id)}"><strong>${plural(asks.length, 'quick question')}</strong><span>${esc(clipped(asks[0].said))}</span></button>`);
-  }
+  // Only what belongs to the thoughts just put down. What is left of earlier ones waits on Now, so this page opens empty.
+  parts.push(questionLine(sorter.questions.filter(now)));
   const last = [...sorter.entries].reverse().find((e) => now(e) && ((e.state === 'filed' && !e.seen) || e.problem));
-  parts.push(changesHtml());
+  parts.push(changesHtml(sorter.changes.filter((c) => now(c.entry))));
   if (last && last.state === 'filed') parts.push(receiptHtml(last));
   else if (last) parts.push(`<p class="home-note">Saved in your words. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
   if (ui.dumpError) parts.unshift(`<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.dumpError)}</p>`);
@@ -1259,7 +1286,7 @@ function homeAfter() {
 const homeTop = () => {
   // Quiet while all is well. It speaks up only when something needs the person.
   const pill = store.trouble || model.audit.homeless.length ? statusPill() : '';
-  return `${pill}<button class="home-list" data-act="view" data-view="now" aria-label="My list" title="My list">${LIST}</button>`;
+  return `${pill}<button class="home-list" data-act="view" data-view="now" aria-label="What to do next, and my lists" title="What to do next, and my lists">${LIST}</button>`;
 };
 
 // The one button on Home does the next thing: talk while the page is empty, save once there are words.
@@ -1269,6 +1296,7 @@ function homeGo() {
     sendDump();
     return;
   }
+  if (!ui.talking && justNow(ui.sent.dump)) return;
   if (!ui.talking && coarse()) $('#dump').blur(); // the keyboard makes way for talking
   dumpTalk();
 }
@@ -1276,9 +1304,6 @@ function goButton() {
   const el = $('#home-go');
   if (!el) return;
   const state = ui.talking ? 'listening' : ui.dump.trim() ? 'save' : 'talk';
-  $('#home-card').hidden = state !== 'talk';
-  // Short messages stand above the card, so they never cover its buttons.
-  document.documentElement.style.setProperty('--card', `${$('#home-card').offsetHeight}px`);
   el.hidden = state === 'talk' && (!Speech || ui.noVoice);
   if (el.dataset.state === state) return;
   el.dataset.state = state;
@@ -1334,7 +1359,6 @@ function viewHome() {
         </form>
         <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
       </main>
-      <section id="home-card" aria-label="Do this next" aria-live="polite"></section>
       <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button></div>
     </div>`;
 }
@@ -1351,7 +1375,6 @@ function patchHome() {
   };
   put('#home-top', homeTop());
   put('#home-after', homeAfter());
-  put('#home-card', cardHtml());
   goButton();
 }
 
@@ -1390,28 +1413,21 @@ function sendDump(via = 'typed') {
   const words = ui.dump.trim();
   if (!words) return;
   ui.dumpError = '';
+  ui.sent.dump = Date.now();
   setDump('');
   sorter.seen(); // the last receipt makes way for this one
   sorter.capture(words, { via });
   render();
 }
 
-// Talk on Home. A pause to think does not end it: listening carries on until the person taps again
-// or has been silent for a while, and then the thought is saved.
-function dumpTalk() {
-  if (hearing) {
-    talk.done = true;
-    hearing.stop();
-    return;
-  }
-  talk = { done: false, base: ui.dump.trim() };
-  ui.dumpError = '';
-  const end = (problem) => {
+// One stretch of talking. A pause to think does not end it: listening carries on until the person taps again
+// or has been silent for a while.
+//   words() what is in the box, write(words) puts more there, end(problem) comes once at the end
+function listenFor({ words, write, end }) {
+  talk = { done: false, base: words().trim() };
+  const over = (problem) => {
     hearing = null;
-    ui.talking = false;
-    if (problem) ui.dumpError = problem;
-    else if (ui.dump.trim()) sendDump('voice');
-    render();
+    end(problem);
   };
   const listen = (again = false) => {
     const rec = new Speech();
@@ -1419,58 +1435,170 @@ function dumpTalk() {
     let code = '';
     rec.lang = navigator.language || 'en-US';
     rec.interimResults = true;
-    rec.continuous = false; // one stretch of talking at a time: phones repeat words in the other mode
+    rec.continuous = false; // one stretch at a time: phones repeat words in the other mode
     rec.onresult = (e) => {
       if (hearing !== rec) return; // the person took over by typing
-      let words = '';
-      for (let i = 0; i < e.results.length; i += 1) words += e.results[i][0].transcript;
-      heard = words.trim();
-      setDump([talk.base, heard].filter(Boolean).join(' '));
+      let text = '';
+      for (let i = 0; i < e.results.length; i += 1) text += e.results[i][0].transcript;
+      heard = text.trim();
+      write([talk.base, heard].filter(Boolean).join(' '));
     };
     rec.onerror = (e) => {
       code = e.error;
     };
     rec.onend = () => {
-      if (hearing !== rec) return; // stopped by leaving Home
+      if (hearing !== rec) return; // stopped by leaving
       if (code && code !== 'no-speech' && code !== 'aborted') {
-        // Some phones refuse to listen again without a new tap. What was said so far is saved.
-        if (again && ui.dump.trim()) {
-          end('');
+        // Some phones refuse to listen again without a new tap. What was said so far counts.
+        if (again && words().trim()) {
+          over('');
           return;
         }
         if (code === 'service-not-allowed') {
           ui.noVoice = true;
           localStorage.setItem(NO_VOICE, String(Date.now())); // asked again in a week
         }
-        end(MIC_PROBLEMS[code] || 'Voice did not work this time. You can still type.');
+        over(MIC_PROBLEMS[code] || 'Voice did not work this time. You can still type.');
         return;
       }
       if (talk.done || code || !heard) {
-        end(ui.dump.trim() ? '' : MIC_PROBLEMS['no-speech']);
+        over(words().trim() ? '' : MIC_PROBLEMS['no-speech']);
         return;
       }
-      talk.base = ui.dump.trim();
+      talk.base = words().trim();
       try {
         listen(true);
       } catch {
-        end('');
+        over('');
       }
     };
     hearing = rec;
     rec.start();
   };
   try {
-    ui.talking = true;
     listen();
   } catch {
-    end(MIC_PROBLEMS['service-not-allowed']);
+    over(MIC_PROBLEMS['service-not-allowed']);
+  }
+}
+function stopTalking() {
+  talk.done = true;
+  hearing.stop();
+}
+
+// Talk on Home: when it ends, the thought is saved.
+function dumpTalk() {
+  if (hearing) {
+    stopTalking();
     return;
   }
+  ui.dumpError = '';
+  ui.talking = true;
+  listenFor({
+    words: () => ui.dump,
+    write: setDump,
+    end: (problem) => {
+      ui.talking = false;
+      if (problem) ui.dumpError = problem;
+      else if (ui.dump.trim()) sendDump('voice');
+      render();
+    },
+  });
   render();
 }
 
+// Talk in any other box. When it ends the box is sent, as if its button was pressed. A box marked data-hold only
+// takes the words: it searches as they come, or stands in for words that were there and has a Save of its own.
+const canTalk = () => Boolean(Speech) && !ui.noVoice;
+function boxTalk(id) {
+  if (hearing && ui.talkIn === id) {
+    stopTalking();
+    return;
+  }
+  if (justNow(ui.sent[id])) return; // the second half of a double tap on the button that has just sent
+  stopHearing();
+  const first = document.getElementById(id);
+  if (!first || !canTalk()) return;
+  const was = first.value;
+  // Words for a list go behind what is there, with a comma. Anywhere else, new words take the place of the old ones.
+  const start = 'add' in first.dataset && was.trim() ? `${was.trim().replace(/,$/, '')},` : '';
+  ui.talkIn = id;
+  ui.heard = start;
+  if (coarse()) first.blur(); // the keyboard makes way for talking
+  const show = (words) => {
+    ui.heard = words;
+    if (id === 'search') {
+      ui.search = words;
+      render();
+    } else markTalk();
+  };
+  listenFor({
+    words: () => ui.heard,
+    write: show,
+    end: (problem) => {
+      const box = document.getElementById(id);
+      const words = ui.heard.trim();
+      const nothing = words === start;
+      ui.talkIn = '';
+      ui.sent[id] = Date.now();
+      if (box && nothing) box.value = was; // what stood there is back
+      if (problem || nothing) toast(problem || MIC_PROBLEMS['no-speech']);
+      else if (box && !('hold' in box.dataset)) {
+        ui.spoken = id;
+        box.form.requestSubmit();
+        ui.spoken = '';
+      } else if (box && id !== 'search') keepWords(id);
+      markTalk();
+    },
+  });
+  markTalk();
+}
+
+// Words that were typed or said and not sent yet outlive a redraw, as long as the same sheet or screen is open.
+const place = () => [ui.view, ui.sheet && ui.sheet.id, ui.ask, ui.fix && ui.fix.id].join(' ');
+function keepWords(id) {
+  const box = document.getElementById(id);
+  if (box) ui.kept = { id, of: place(), words: box.value };
+}
+
+// The buttons beside the boxes. Where there is one button it does the next thing, as on Home: talk while the box is
+// empty, send once there are words. A screen that was drawn again gets the words heard so far back.
+function markTalk() {
+  if (ui.talkIn) {
+    const box = document.getElementById(ui.talkIn);
+    // Its sheet was closed, or another one stands in front of it.
+    if (!box || ($('#overlay').innerHTML && !box.closest('#overlay'))) stopHearing();
+    else if (box.value !== ui.heard) box.value = ui.heard;
+  }
+  if (ui.kept) {
+    const box = document.getElementById(ui.kept.id);
+    if (!box || ui.kept.of !== place()) ui.kept = null;
+    else if (ui.talkIn !== ui.kept.id && box.value !== ui.kept.words) box.value = ui.kept.words;
+  }
+  for (const b of document.querySelectorAll('[data-talk]')) {
+    const box = document.getElementById(b.dataset.talk);
+    const on = ui.talkIn === b.dataset.talk;
+    const send = b.dataset.send; // the word on it once there is something to send. Without one it is only a microphone
+    const state = on ? 'on' : send && (box.value.trim() || !canTalk()) ? 'send' : 'talk';
+    b.hidden = !send && !canTalk();
+    if (b.dataset.state === state) continue;
+    if (on) b.dataset.hint = box.placeholder;
+    else if (b.dataset.state === 'on') box.placeholder = b.dataset.hint;
+    if (on) box.placeholder = 'Listening';
+    b.dataset.state = state;
+    b.type = state === 'send' ? 'submit' : 'button';
+    if (state === 'send') delete b.dataset.act;
+    else b.dataset.act = 'box-talk';
+    b.innerHTML = state === 'send' ? esc(send) : MIC;
+    if (state === 'send') b.removeAttribute('aria-label');
+    else b.setAttribute('aria-label', `${on ? 'Stop listening' : 'Talk'}: ${b.dataset.name}`);
+  }
+}
+const talkButton = (id, name, send = '') => `<button class="${send ? 'primary ' : ''}say" type="${send ? 'submit' : 'button'}" data-talk="${id}" data-name="${name}"${send ? ` data-send="${send}">${send}` : ' data-act="box-talk" aria-label="Talk">'}</button>`;
+
 // A question pops up by itself only right after the thought it is about, and never over words being typed.
 function popQuestion() {
+  if (document.visibilityState === 'hidden') return;
   if (ui.ask || ui.claude || ui.sheet || ui.sweep || ui.burst || ui.welcome || hearing || ui.dump.trim()) return;
   if ($('#capture') && $('#capture').value.trim()) return;
   const entry = sorter.questions.find((e) => e.at >= ui.since && !ui.asked.has(e.id));
@@ -1493,8 +1621,8 @@ function askHtml() {
         <button class="soft" data-act="ask-decide" data-entry="${esc(entry.id)}">You decide</button>
       </div>
       <form id="ask-form" class="ask-own" data-entry="${esc(entry.id)}">
-        <input class="field" name="text" type="text" placeholder="Or say it in your own words" aria-label="Your own answer" enterkeyhint="send" autocomplete="off">
-        <button class="primary" type="submit">Send</button>
+        <input class="field" id="ask-text" name="text" type="text" placeholder="Or say it in your own words" aria-label="Your own answer" enterkeyhint="send" autocomplete="off">
+        ${talkButton('ask-text', 'your answer', 'Send')}
       </form>
     </div>`;
 }
@@ -1527,8 +1655,8 @@ function fixHtml() {
         <label class="pick">Another day<input type="date" name="date" min="${t}" value="${esc(row.day || '')}"></label>
       </form>
       ${assistant.hasKey ? `<form id="fix-words" class="ask-own" data-entry="${esc(f.entry)}">
-        <input class="field" name="text" type="text" placeholder="Or tell Claude what you meant" aria-label="Tell Claude what you meant" enterkeyhint="send" autocomplete="off">
-        <button class="primary" type="submit">Send</button>
+        <input class="field" id="fix-text" name="text" type="text" placeholder="Or tell Claude what you meant" aria-label="Tell Claude what you meant" enterkeyhint="send" autocomplete="off">
+        ${talkButton('fix-text', 'what you meant', 'Send')}
       </form>` : ''}
       <div class="choices quiet">${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}<button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
     </div>`;
@@ -1553,8 +1681,8 @@ function memoryHtml() {
       ${lessons.length ? `<ul class="plain lessons">${shown.map((l) => `<li><span>${esc(l.text)}</span><button class="link" data-act="forget" data-id="${esc(l.id)}" aria-label="Forget: ${esc(l.text)}">Forget</button></li>`).join('')}</ul>` : '<p class="fine">Nothing yet.</p>'}
       ${lessons.length > shown.length ? `<div class="choices quiet"><button data-act="all-lessons">Show all ${lessons.length}</button></div>` : ''}
       <form id="teach-form" class="ask-own">
-        <input class="field" name="text" type="text" placeholder="Teach it something" aria-label="Teach Claude something about you" autocomplete="off">
-        <button class="primary" type="submit">Add</button>
+        <input class="field" id="teach-text" name="text" type="text" placeholder="Teach it something" aria-label="Teach Claude something about you" autocomplete="off">
+        ${talkButton('teach-text', 'teach Claude', 'Add')}
       </form>
     </div>`;
 }
@@ -1593,7 +1721,7 @@ function sheetHtml() {
       <h2>${s.next ? 'What comes next?' : row.ridesWithParent ? 'This step' : 'The first step'}</h2>
       ${row.ridesWithParent ? '' : `<p class="sheet-title">${inline(row.content)}</p>`}
       <form id="step-form" class="stack" data-id="${esc(row.id)}">
-        <input class="field" name="step" type="text" value="${esc(value)}" placeholder="One small act to begin with" aria-label="${s.next ? 'The next step' : 'The first step'}" enterkeyhint="done" autocomplete="off" autocapitalize="sentences">
+        <div class="with-say"><input class="field" id="step-text" data-hold name="step" type="text" value="${esc(value)}" placeholder="One small act to begin with" aria-label="${s.next ? 'The next step' : 'The first step'}" enterkeyhint="done" autocomplete="off" autocapitalize="sentences">${talkButton('step-text', 'the step')}</div>
         <button class="primary" type="submit">Save</button>
         ${s.next && assistant.hasKey ? `<button type="button" data-act="step-find" data-id="${esc(row.id)}">Let Claude find it</button>` : ''}
       </form>`;
@@ -1834,7 +1962,7 @@ function welcomeHtml() {
     <ul class="facts">${facts.join('')}</ul>
     <div class="stack">
       ${w.carried.length ? `<button class="primary" data-act="sweep" data-kind="carried">Sort the ${plural(w.carried.length, 'carried task')}, about ${Math.max(1, Math.round(w.carried.length / 4))} min</button>` : ''}
-      <button class="${w.carried.length ? '' : 'primary'}" data-act="welcome-close">Go to today's top 3</button>
+      <button class="${w.carried.length ? '' : 'primary'}" data-act="welcome-close">Go to Now</button>
     </div>
   </div></div>`;
 }
@@ -1878,7 +2006,7 @@ function frame(content) {
       <form class="capture" id="capture-form" autocomplete="off">
         <button type="button" class="cap-area" data-act="cap-area" aria-label="Add as ${area}. Tap to switch.">${area === 'work' ? 'Work' : 'Personal'}</button>
         <input id="capture" type="text" placeholder="${window.matchMedia('(min-width: 30rem)').matches ? 'Add anything. It goes to today.' : 'Add anything'}" aria-label="Add a task. It goes to today." enterkeyhint="done">
-        <button class="primary" type="submit">Add</button>
+        ${talkButton('capture', 'add a task', 'Add')}
         <button type="button" class="cap-claude" data-act="claude-open" aria-label="Tell Claude what to change" title="Tell Claude what to change"><span class="claude-mark"></span><span class="cap-claude-word">Claude</span></button>
       </form>
     </div>`;
@@ -1916,16 +2044,22 @@ function renderToast() {
     : '';
 }
 
+// A background refresh must not wipe a form the user is filling in.
+function filling() {
+  const active = document.activeElement;
+  return Boolean(active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form')));
+}
+
 function render({ background = false } = {}) {
   const app = $('#app');
-  // A background refresh must not wipe a form the user is filling in.
   const active = document.activeElement;
-  if (background && active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form'))) return;
+  if (background && filling()) return;
   // While Tell Claude is open the list behind it can wait. It is drawn again when the sheet closes.
   if (background && ui.claude) return;
   // The same for words being typed into a question or a correction.
   if (background && active && active.closest && active.closest('.sheet') && active.value) return;
   if (!store.signedIn) {
+    stopHearing();
     drawn = null;
     document.body.dataset.mode = 'all';
     document.body.dataset.view = 'gate';
@@ -1939,6 +2073,7 @@ function render({ background = false } = {}) {
   $('meta[name="theme-color"]').content = ui.view === 'home' ? '#FFFFFF' : '#E6ECF2';
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
+  const talkOn = focused && focused.dataset ? focused.dataset.talk : '';
   if ($('#capture')) ui.addDraft = $('#capture').value;
   const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
   const scrollY = window.scrollY;
@@ -1972,12 +2107,97 @@ function render({ background = false } = {}) {
   }
   $('#overlay').innerHTML = over;
   if (meant && $('#fix-words')) $('#fix-words [name="text"]').value = meant;
+  markTalk();
+  // Someone on a keyboard is still on the button that stops the listening.
+  const talkNow = talkOn && document.querySelector(`[data-talk="${talkOn}"]`);
+  if (talkNow && (!over || talkNow.closest('#overlay'))) talkNow.focus({ preventScroll: true });
   document.body.classList.toggle('has-overlay', Boolean(over));
   window.scrollTo(0, scrollY);
   renderToast();
 }
 
 // ---------- events ----------
+
+// The screens lie in a row with Home first, and a swipe goes from one to the next. Out of Home it leads on in either
+// direction, and that direction stays the way on: the other one leads back.
+const ONWARD = 'keel.onward';
+let swipe = null;
+const shown = () => $('.home') || $('#main');
+
+function swipeTo(dx) {
+  const at = VIEWS.indexOf(ui.view);
+  const way = Math.sign(dx);
+  return VIEWS[at === 0 || way === local.get(ONWARD, -1) ? at + 1 : at - 1];
+}
+
+function dropSwipe() {
+  const el = shown();
+  if (swipe && swipe.on && el) {
+    el.style.transition = reducedMotion() ? '' : 'transform 0.18s ease-out';
+    el.style.transform = '';
+  }
+  swipe = null;
+}
+
+document.addEventListener('touchstart', (e) => {
+  dropSwipe();
+  const t = e.touches[0];
+  // Not with two fingers, over a sheet, while it listens, in a form being filled in, or with words selected.
+  if (e.touches.length > 1 || !store.signedIn || !shown() || $('#overlay').innerHTML || hearing || filling()) return;
+  if (e.target.selectionStart !== undefined && e.target.selectionStart !== e.target.selectionEnd) return;
+  // On the lists the edge of the screen belongs to the phone's own way back.
+  if (ui.view !== 'home' && (t.clientX < 20 || t.clientX > window.innerWidth - 20)) return;
+  swipe = { x: t.clientX, y: t.clientY, at: e.timeStamp, on: false, dx: 0, last: [] };
+}, { passive: true });
+
+document.addEventListener('touchmove', (e) => {
+  if (!swipe) return;
+  const t = e.touches[0];
+  const dx = t.clientX - swipe.x;
+  const dy = t.clientY - swipe.y;
+  if (!swipe.on) {
+    if (Math.hypot(dx, dy) < 10) return;
+    // Up, down or slanting is scrolling, and a finger that rested first is moving the cursor.
+    if (Math.abs(dx) < Math.abs(dy) * 1.5 || e.timeStamp - swipe.at > 400) {
+      swipe = null;
+      return;
+    }
+    swipe.on = true;
+  }
+  if (e.cancelable) e.preventDefault();
+  swipe.dx = dx;
+  swipe.last = [...swipe.last.filter((p) => e.timeStamp - p.at < 100), { x: t.clientX, at: e.timeStamp }];
+  const el = shown();
+  el.style.transition = 'none';
+  el.style.transform = `translateX(${Math.round(swipeTo(dx) ? dx : dx / 5)}px)`;
+}, { passive: false });
+
+document.addEventListener('touchend', (e) => {
+  if (!swipe || !swipe.on) {
+    swipe = null;
+    return;
+  }
+  if (e.cancelable) e.preventDefault(); // a swipe that began on a button does not press it
+  const { dx, last } = swipe;
+  const speed = last.length > 1 ? (last.at(-1).x - last[0].x) / Math.max(1, last.at(-1).at - last[0].at) : 0;
+  const to = swipeTo(dx);
+  const meant = Math.abs(dx) > window.innerWidth * 0.3 || (Math.abs(dx) > 30 && speed * Math.sign(dx) > 0.3);
+  if (!to || !meant) {
+    dropSwipe();
+    return;
+  }
+  swipe = null;
+  if (ui.view === 'home') local.set(ONWARD, Math.sign(dx));
+  const before = shown();
+  before.style.transform = '';
+  go(to);
+  render();
+  window.scrollTo(0, 0);
+  ui.flipAt = Date.now();
+  shown().style.setProperty('--from', `${-Math.sign(dx) * 3}rem`);
+  shown().classList.add('comes-in');
+}, { passive: false });
+document.addEventListener('touchcancel', dropSwipe);
 
 // A phone does not let a page bring up the keyboard by itself, so the first touch anywhere on Home does it.
 // Where the box already has the cursor but no keyboard came, the cursor is taken off and put back within the touch.
@@ -1986,7 +2206,7 @@ document.addEventListener('pointerdown', () => {
   held = coarse() && Boolean(document.activeElement) && document.activeElement.id === 'dump' && !document.documentElement.classList.contains('kb-up');
 });
 document.addEventListener('click', (e) => {
-  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a, #home-card') || ui.talking || String(window.getSelection())) return;
+  if (!$('#dump') || !e.target.closest('.home') || e.target.closest('button, a') || ui.talking || String(window.getSelection())) return;
   if (held) $('#dump').blur();
   $('#dump').focus();
 });
@@ -1994,6 +2214,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
+  if (justNow(ui.flipAt)) return; // the page has just changed under the finger
   const act = el.dataset.act;
   const id = el.dataset.id;
   const closeSheet = () => {
@@ -2088,6 +2309,11 @@ document.addEventListener('click', (e) => {
     case 'toggle':
       if (ui.open.has(id)) ui.open.delete(id);
       else ui.open.add(id);
+      render();
+      break;
+    case 'all':
+      ui.allOpen = !ui.allOpen;
+      ui.flipAt = Date.now();
       render();
       break;
     case 'rest':
@@ -2228,6 +2454,11 @@ document.addEventListener('click', (e) => {
       clearInterval(burstTimer);
       render();
       break;
+    case 'away':
+      ui.welcome = awayFacts();
+      local.set(AWAY, null);
+      render();
+      break;
     case 'welcome-close':
       ui.welcome = null;
       go('now');
@@ -2306,6 +2537,9 @@ document.addEventListener('click', (e) => {
     case 'claude-stop':
       if (ui.claude && ui.claude.stop) ui.claude.stop.abort();
       break;
+    case 'box-talk':
+      boxTalk(el.dataset.talk);
+      break;
     case 'claude-talk':
       hear();
       break;
@@ -2333,6 +2567,11 @@ document.addEventListener('click', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target;
+  if (ui.talkIn) stopHearing(); // sent by hand while it was listening
+  if (form.querySelector('[data-talk]')) {
+    ui.sent[form.querySelector('[data-talk]').dataset.talk] = Date.now();
+    ui.kept = null;
+  }
   if (form.id === 'dump-form') {
     stopHearing();
     sendDump();
@@ -2367,8 +2606,9 @@ document.addEventListener('submit', (e) => {
     const text = input.value.trim();
     if (!text) return;
     input.value = '';
-    actions.capture(text);
-    $('#capture').focus();
+    actions.capture(text, ui.spoken === 'capture' ? 'voice' : 'typed');
+    markTalk();
+    if (!ui.spoken) $('#capture').focus();
   } else if (form.id === 'signin-form') {
     const data = new FormData(form);
     const button = form.querySelector('button[type="submit"]');
@@ -2487,10 +2727,15 @@ document.addEventListener('input', (e) => {
       render();
     }
   } else if (e.target.id === 'search') {
+    if (ui.talkIn === 'search') stopHearing();
     ui.search = e.target.value;
     render();
   } else if (e.target.id === 'claude-text' && ui.claude) {
     ui.claude.draft = e.target.value;
+  } else {
+    if (ui.talkIn && ui.talkIn === e.target.id) stopHearing(); // here too, typing takes over from talking
+    if (e.target.id !== 'capture' && document.querySelector(`[data-talk="${e.target.id}"]`)) keepWords(e.target.id);
+    markTalk();
   }
 });
 
@@ -2575,6 +2820,8 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- start ----------
 
+const VISIT = 20 * 60000; // away longer than this, the app opens on Home again
+
 // Set while a welcome is owed but no sync has worked yet.
 let welcomeHeld = false;
 function checkWelcome() {
@@ -2584,17 +2831,22 @@ function checkWelcome() {
   welcomeHeld = Boolean(store.trouble);
   if (welcomeHeld) return;
   const last = localStorage.getItem('keel.lastOpen');
-  const w = reentry(model.rows, last, model.today);
-  localStorage.setItem('keel.lastOpen', new Date().toISOString());
-  if (w && (w.carried.length || w.added.length || w.deadlines.length || w.nudges.length)) {
-    ui.welcome = w;
-    render();
-  }
+  const back = new Date().toISOString();
+  localStorage.setItem('keel.lastOpen', back);
+  if (!reentry(model.rows, last, model.today)) return;
+  local.set(AWAY, { from: last, to: back }); // a line on Now. It never stands in front of what someone opened the app to put down
+  render();
 }
 
 async function start() {
   started = true;
   ui.view = viewInAddress();
+  // A phone that dropped the app from its memory starts it at the last address. After a while that is a new visit too.
+  const last = localStorage.getItem('keel.lastOpen');
+  if (store.signedIn && ui.view !== 'home' && last && Date.now() - new Date(last) > VISIT) {
+    ui.view = 'home';
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   if (store.signedIn) ui.dump = localStorage.getItem(DRAFT) || '';
   render();
   // On a computer the box is ready to type in. On a phone that would throw the keyboard up at once.
@@ -2652,15 +2904,34 @@ if (window.visualViewport) {
   fitScreen();
 }
 
+// Home opens empty: nothing that was said, asked or refused before is on it. A question nobody answered waits on Now.
+function freshHome() {
+  sorter.seen();
+  ui.since = Date.now();
+  ui.dumpError = '';
+  if (ui.ask && !($('#ask-text') && $('#ask-text').value.trim())) ui.ask = null;
+}
+
 function look() {
   if (!store.signedIn) return;
-  // Back after a while: a new visit, so Home starts clean.
-  if (leftAt && Date.now() - leftAt > 20 * 60000) {
-    sorter.seen();
-    ui.since = Date.now();
-    ui.card = null;
-    render({ background: true });
+  const gone = leftAt ? Date.now() - leftAt : 0;
+  if (gone > 2 * 60000) { // also when a thought was still being sorted
+    freshHome();
+    ui.toast = null;
+    renderToast();
   }
+  // Back after a while: a new visit, also when the lists were open. Something half done in a sheet or a form is left alone.
+  if (gone > VISIT) {
+    ui.card = null;
+    ui.allOpen = false;
+    if (ui.fix && ui.view === 'home') closeFix();
+    if (ui.view !== 'home' && !$('#overlay').innerHTML && !filling()) {
+      go('home', { push: false });
+      history.replaceState(null, '', location.pathname);
+      render();
+    }
+  }
+  if (gone > 2 * 60000) render({ background: true });
   leftAt = 0;
   if ($('#dump') && !$('#overlay').innerHTML && !ui.talking) $('#dump').focus({ preventScroll: true });
   lastLook = Date.now();
@@ -2668,6 +2939,21 @@ function look() {
     checkWelcome();
     sorter.run();
   });
+}
+// The app is closed or put in the background. The next time it opens, Home is empty again. Only a thought that is
+// being sorted right now is waited for.
+function putAway() {
+  leftAt = Date.now();
+  finishLeaving();
+  if (!hearing && !sorter.working) {
+    freshHome();
+    if (ui.view === 'home') {
+      ui.toast = null;
+      renderToast();
+      render({ background: true });
+    }
+  }
+  store.sendNow();
 }
 window.addEventListener('popstate', () => {
   if (!store.signedIn) return;
@@ -2679,17 +2965,13 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && store.signedIn) {
     look();
   } else if (document.visibilityState === 'hidden' && store.signedIn) {
-    leftAt = Date.now();
-    finishLeaving();
-    store.sendNow();
+    putAway();
     if (!welcomeHeld) localStorage.setItem('keel.lastOpen', new Date().toISOString());
   }
 });
 // Some phones close or freeze an app with a pagehide and no visibility change.
 window.addEventListener('pagehide', () => {
-  if (!store.signedIn) return;
-  finishLeaving();
-  store.sendNow();
+  if (store.signedIn) putAway();
 });
 // And some bring it back with a pageshow or a focus and no visibility change. Seconds after a look, another adds nothing.
 const lookAgain = () => {

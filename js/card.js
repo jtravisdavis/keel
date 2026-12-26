@@ -1,4 +1,4 @@
-// The card on Home: one thing to do, with its first step. This decides which one.
+// The card on Now: one thing to do, with its first step. This decides which one.
 // It takes the order the lists have (Tideline, see space.js) and adds what an order alone cannot know: what
 // was just put aside, what has a time of its own, and what the last few cards were.
 // No DOM and no network here, so every rule can be tested on its own.

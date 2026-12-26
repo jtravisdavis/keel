@@ -98,6 +98,14 @@ button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; text-align: left; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 
+/* A swipe from side to side goes to the next screen, so the browser only scrolls up and down here. */
+body { touch-action: pan-y pinch-zoom; }
+#app { overflow-x: clip; }
+@media (prefers-reduced-motion: no-preference) {
+  .comes-in { animation: comes-in 0.2s ease-out; }
+  @keyframes comes-in { from { transform: translateX(var(--from)); opacity: 0; } }
+}
+
 /* ---------- frame ---------- */
 
 .shell {
@@ -251,6 +259,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; text-align: l
 /* Four things share the bar on a phone, so the Add button gives up a little width. */
 .capture .primary { flex: none; padding-left: 0.85rem; padding-right: 0.85rem; }
 .cap-area { flex: none; }
+.capture .say { height: 100%; min-width: 3.4rem; }
 .cap-claude {
   flex: none;
   display: inline-flex;
@@ -513,6 +522,9 @@ section > p { max-width: 34rem; }
 .line span { color: var(--muted); font-size: 0.92rem; }
 
 .rest { margin-top: 1.5rem; }
+.all { margin-top: 1.75rem; }
+.all > .top, .all > .strip { margin-top: 0.75rem; }
+.line.is-ask { margin-top: 1rem; }
 .disclose { color: var(--muted); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 0.2em; }
 
 .burst-start {
@@ -574,6 +586,13 @@ section > p { max-width: 34rem; }
   border-radius: var(--radius);
   background: var(--surface);
 }
+.with-say { display: flex; gap: 0.5rem; align-items: stretch; margin-top: 0.3rem; }
+.with-say .field { flex: 1; min-width: 0; margin: 0; }
+.say { display: inline-flex; align-items: center; justify-content: center; }
+.say[hidden] { display: none; }
+.say:not(.primary) { flex: none; width: 2.75rem; min-height: 2.75rem; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--accent); }
+.say:not(.primary)[data-state='on'] { border-color: var(--accent); background: var(--wash); }
+.ask-own .say { min-width: 4.2rem; }
 .settings { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; max-width: 28rem; margin-top: 0.5rem; }
 .settings label, .stack label { font-size: 0.9rem; color: var(--muted); }
 .settings .wide { grid-column: 1 / -1; }
@@ -744,9 +763,7 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 #dump.is-long { font-size: 1.2rem; }
 #dump:focus { outline: none; }
 #dump::placeholder { color: color-mix(in srgb, var(--muted) 78%, var(--bg)); opacity: 1; }
-/* The card: the next thing to do. It makes way for the keyboard and for words being put down. */
-#home-card { flex: none; padding: 0 1.1rem 0.7rem; }
-#home-card:empty, #home-card[hidden], .kb-up #home-card { display: none; }
+/* The card on Now: the next thing to do. */
 .card {
   padding: 1.1rem 1.15rem 1.15rem;
   border-radius: 1.1rem;
@@ -935,7 +952,8 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 .claude-step.is-skipped .step-title { font-weight: 400; color: var(--muted); }
 @media (prefers-reduced-motion: no-preference) {
   .claude-wait .claude-mark,
-  .talk.is-on .mic { animation: breathe 1.4s ease-in-out infinite; }
+  .talk.is-on .mic,
+  .say[data-state='on'] .mic { animation: breathe 1.4s ease-in-out infinite; }
   @keyframes breathe {
     50% { opacity: 0.3; }
   }
@@ -967,7 +985,7 @@ body[data-view='home'] { --bg: #FFFFFF; --surface: #FFFFFF; }
 .toast button { color: var(--bg); font-weight: 700; text-decoration: underline; text-underline-offset: 0.18em; }
 
 /* On Home it stays clear of the button and the keyboard. */
-body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + var(--card, 0px) + env(safe-area-inset-bottom)); }
+body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem + env(safe-area-inset-bottom)); }
 .kb-up body[data-view='home'] #toast { bottom: calc(var(--kb, 0px) + 8.6rem); }
 /* While something is being asked, a message stands at the top, clear of the answers. */
 body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top)); bottom: auto; }
