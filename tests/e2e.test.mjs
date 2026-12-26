@@ -2908,6 +2908,346 @@ const elsewhere = async (page, api, t, change) => {
   await settle(page);
 };
 
+// Another day: what was put aside is back and the day's run of cards starts again. What "Not now" was said to is still counted.
+// counts: how often "Not now" has been said to a task by then, { task id: times }
+const restOver = (page, counts = {}) => page.evaluate((said) => {
+  const m = JSON.parse(localStorage.getItem('keel.card'));
+  const skips = { ...m.skips };
+  for (const [id, n] of Object.entries(said)) skips[id] = { n, day: m.day };
+  localStorage.setItem('keel.card', JSON.stringify({ ...m, rest: {}, last: [], skips }));
+}, counts);
+const saidNotNow = (page, id) => page.evaluate((task) => ((JSON.parse(localStorage.getItem('keel.card')).skips || {})[task] || { n: 0 }).n, id);
+const resting = (page, id) => page.evaluate((task) => Boolean(JSON.parse(localStorage.getItem('keel.card')).rest[task]), id);
+const whyTexts = (page) => page.locator('.sheet button').allInnerTexts();
+
+test('the second "Not now" to the same thing asks what is in the way, and no answer is just "Not now"', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], step: 'Open the booking page of the hall', stepMinutes: 3, minutes: 30, at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  const before = api.writes().length;
+
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'the first time it only rests');
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+
+  await restOver(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  assert.equal(await page.locator('.sheet h2').innerText(), 'What’s in the way?');
+  assert.equal(await page.locator('.toast').count(), 0, 'the Undo of the "Not now" before is gone: it would put that one back under the question');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
+  assert.deepEqual(await whyTexts(page), ['Just not now', 'It’s too big or unclear', 'I am waiting on someone for this', 'It’s for another day', 'Drop it. I will not do this.']);
+  assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', 'the step is still behind it');
+
+  // The second half of a double tap on "Not now" lands on the sheet and does nothing.
+  await page.evaluate(() => document.querySelector('.sheet [data-act="drop"]').click());
+  await page.evaluate(() => document.querySelector('.scrim').click());
+  assert.equal(await page.locator('.sheet').count(), 1);
+  assert.equal(venue.checked, false);
+
+  await page.waitForTimeout(450);
+  await page.click('.sheet-x');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+
+  // The third time it does not ask. The sixth time it does, and Escape or a tap beside it is "Not now" too.
+  await restOver(page);
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'not every time');
+  await restOver(page, { [venue.id]: 5 });
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  await page.waitForTimeout(450);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours/);
+  assert.equal(await saidNotNow(page, venue.id), 6);
+
+  // Undo puts back the step, and the count with it.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForSelector('.one');
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  assert.equal(await saidNotNow(page, venue.id), 5);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  await page.waitForTimeout(450);
+  await page.click('.scrim', { position: { x: 5, y: 5 } });
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(venue.checked, false);
+
+  // After the sixth it never asks again.
+  for (const times of [6, 7, 12]) {
+    await restOver(page, { [venue.id]: times });
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('.sheet').count(), 0, `said ${times} times before`);
+  }
+  await settle(page);
+  assert.equal(api.writes().length, before);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: left open, it is "Not now": the Back button, time away, and a day picker closed without a day', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${venue.id}': { n: 1, day: '${day(0)}' }, '${chairs.id}': { n: 1, day: '${day(0)}' }, '${soap.id}': { n: 1, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: counts });
+  await settle(page);
+  const before = api.writes().length;
+  const ask = async (title) => {
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet');
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), title);
+    await page.waitForTimeout(450);
+  };
+
+  // The phone's Back button.
+  await ask('Book the venue');
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await resting(page, venue.id), true, 'it rests, as "Not now" said');
+  assert.equal(await saidNotNow(page, venue.id), 2);
+  assert.equal(await page.locator('.toast').count(), 0, 'without a word about it');
+
+  // "It's for another day", and then no day: closed, it rests, and that "Not now" is counted once.
+  await ask('Order the chairs');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForTimeout(450);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await resting(page, chairs.id), true);
+  assert.equal(await saidNotNow(page, chairs.id), 2);
+  assert.equal(chairs.due.date, day(0), 'no day was given');
+
+  // The phone put away for some minutes with the question open.
+  await ask('Buy soap');
+  const said = await page.evaluate(() => Date.now()); // the question is open by now, so "Not now" was said before this
+  await page.waitForTimeout(2000);
+  await flip(page, 'hidden');
+  await flip(page, 'visible', 5);
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await resting(page, soap.id), true);
+  assert.equal(await saidNotNow(page, soap.id), 2);
+  const until = await page.evaluate((task) => Date.parse(JSON.parse(localStorage.getItem('keel.card')).rest[task]), soap.id);
+  assert.ok(until <= said + 3 * 3600000, 'the 3 hours count from when "Not now" was said, not from the return');
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: left open while the step is done after all, or changed on another device, nothing rests', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], step: 'Count the guests', stepMinutes: 2, minutes: 40, at: { ...AT, impact: 60 } });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${venue.id}': { n: 1, day: '${day(0)}' }, '${chairs.id}': { n: 1, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: counts });
+  await settle(page);
+  const ask = async (step) => {
+    await askNow(page);
+    assert.equal(await stepText(page), step);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet');
+    await page.waitForTimeout(450);
+  };
+
+  // By the keyboard, Done can still be reached behind the question. Done is done: it does not rest as well.
+  await ask('Book the venue');
+  await page.focus('[data-act="card-done"]');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.match(await page.locator('.toast').innerText(), /^Done\./);
+  assert.equal(venue.checked, true);
+  assert.equal(await resting(page, venue.id), false);
+  assert.equal(await saidNotNow(page, venue.id), 0);
+
+  // The step was changed on another device while the question was open, and then the page is left.
+  await ask('Count the guests');
+  await elsewhere(page, api, chairs, { step: 'Ask Dana how many are coming' });
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await resting(page, chairs.id), false, '"Not now" was said to the step it was then');
+  assert.equal(await saidNotNow(page, chairs.id), 1);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a new day, Waiting or a drop given from a list starts the count again too', async () => {
+  const api = fakeSheet();
+  const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], at: AT });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['personal'], at: AT });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${rent.id}': { n: 1, day: '${day(0)}' }, '${soap.id}': { n: 4, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { init: counts });
+  await page.click(`[data-row="${rent.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="move"][data-days="1"]');
+  await settle(page);
+  assert.equal(rent.due.date, day(1));
+  assert.equal(await saidNotNow(page, rent.id), 0);
+  assert.equal(await saidNotNow(page, soap.id), 4, 'only the one that was moved');
+  await page.click(`[data-row="${soap.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="waiting"]');
+  await settle(page);
+  assert.ok(soap.labels.includes('waiting'));
+  assert.equal(await saidNotNow(page, soap.id), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a step done starts the count of "Not now" again', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter', stepMinutes: 2, minutes: 40 });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${letter.id}': { n: 1, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: counts });
+  await settle(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Find the letter');
+  await page.click('[data-act="card-done"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.match(await page.locator('.toast').innerText(), /^Step done\./);
+  assert.equal(await saidNotNow(page, letter.id), 0, 'something was done about it');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(await saidNotNow(page, letter.id), 1, 'Undo puts the count back with the step');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: waiting, another day and dropping each do that, lead back to the empty page and can be undone', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${venue.id}': { n: 1, day: '${day(0)}' }, '${chairs.id}': { n: 1, day: '${day(0)}' }, '${soap.id}': { n: 5, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: counts });
+  await settle(page);
+  const ask = async () => {
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet');
+    await page.waitForTimeout(450);
+  };
+  const counted = () => page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card')).skips).length);
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue');
+  await page.click('.sheet [data-act="waiting"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true, 'no other one is offered in its place');
+  assert.equal((await page.locator('.home').innerText()).trim(), '');
+  assert.match(await page.locator('.toast').innerText(), /^In Waiting\. It comes back \S+ if nothing arrives\.\s*Undo$/);
+  assert.ok(venue.labels.includes('waiting'));
+  assert.equal(venue.due.date, day(3));
+  assert.equal(await counted(), 2, 'its count of "Not now" starts again');
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Order the chairs');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  // The second half of a double tap lands where "Next week" now is.
+  await page.evaluate(() => document.querySelector('.sheet [data-days="7"]').click());
+  assert.equal(chairs.due.date, day(0));
+  await page.waitForTimeout(450);
+  await page.click('.sheet [data-days="7"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^Moved to .+\.\s*Undo$/);
+  assert.equal(chairs.due.date, day(7));
+  assert.equal(chairs.fixed, true, 'a day he chose');
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Buy soap');
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^Dropped\. It stays in your history\.\s*Undo$/);
+  assert.equal(soap.checked, true);
+  assert.ok(soap.labels.includes('dropped'));
+  assert.equal(await counted(), 0);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(soap.checked, false);
+  assert.equal(soap.labels.includes('dropped'), false);
+
+  // Nothing is left to ask about but the soap, which is back and has no count: "Not now" only rests it.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Buy soap');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: "It’s too big" makes the step smaller and stays, and the next "Not now" does not ask again', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
+  const counts = `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: { '${letter.id}': { n: 1, day: '${day(0)}' } } }))`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: counts });
+  await settle(page);
+  const before = api.writes().length;
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  await page.waitForTimeout(450);
+  await page.click('.sheet [data-act="why-big"]');
+  await page.waitForFunction(() => /^Two minutes, then stop: Write the first paragraph$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'one');
+
+  // Smaller cannot go further now, so the sheet no longer offers it.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'asked a moment ago');
+  await restOver(page, { [letter.id]: 5 });
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  assert.deepEqual(await whyTexts(page), ['Just not now', 'I am waiting on someone for this', 'It’s for another day', 'Drop it. I will not do this.']);
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('the one thing never turns into another one by itself', async () => {
   const api = fakeSheet();
   const first = api.add('First thing', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });

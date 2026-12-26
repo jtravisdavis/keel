@@ -8,7 +8,7 @@ import { createSync, cleanSettings } from './sync.js';
 import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
-import { afterDone, afterRest, freshMemory, pickCard, shownFace, withTiny, withoutTiny } from './card.js';
+import { afterDone, afterRest, asksWhy, freshMemory, pickCard, shownFace, skipped, withTiny, withoutTiny, withoutSkips } from './card.js';
 import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, twoMinutes } from './one.js';
 
 // ---------- small helpers ----------
@@ -293,7 +293,7 @@ const actions = {
     const all = { say: 'All of it is done', act: () => actions.done(id) };
     if (tiny) {
       // Only the little bit that was made of it is done. The step itself is still there, and nothing on the list changes.
-      saveMemory({ ...(before.tiny[id] ? withoutTiny(before, id) : before), run: 0 });
+      saveMemory(uncounted({ ...(before.tiny[id] ? withoutTiny(before, id) : before), run: 0 }, id));
       const alone = ui.view === 'one';
       if (alone) {
         count({ done: 1 });
@@ -306,7 +306,7 @@ const actions = {
     if (ui.view === 'one') {
       // Asking what comes next would be one more thing to deal with. Claude finds it, and it is there next time.
       const undo = row.recurring ? null : store.stepDone(id, assistant.hasKey ? FIND : '');
-      saveMemory({ ...before, run: 0, begun: row.recurring ? [...before.begun, id] : before.begun });
+      saveMemory(uncounted({ ...before, run: 0, begun: row.recurring ? [...before.begun, id] : before.begun }, id));
       count({ done: 1 });
       blank();
       render();
@@ -326,7 +326,7 @@ const actions = {
     ui.card = { id, focus: false }; // stay with it: getting back in later costs more than going on
     if (row.recurring) {
       // Next time it begins with the same step again, so the step stays and only today's card moves on.
-      saveMemory({ ...before, run: 0, begun: [...before.begun, id] });
+      saveMemory(uncounted({ ...before, run: 0, begun: [...before.begun, id] }, id));
       render();
       toast('Step done.', () => {
         saveMemory(before);
@@ -339,7 +339,7 @@ const actions = {
       render(); // the step was changed on another device meanwhile: show what is there now
       return;
     }
-    saveMemory({ ...before, run: 0 });
+    saveMemory(uncounted({ ...before, run: 0 }, id));
     ui.sheet = { type: 'step', id, next: true, at: Date.now() };
     render();
     toast('Step done. It is in the notes.', () => {
@@ -492,6 +492,8 @@ function doneToday() {
 // What the card remembers: what was put aside, and what the last few were. Only on this device, and only for the day.
 const cardMemory = () => freshMemory(local.get('keel.card', null), dayString(new Date()));
 const saveMemory = (memory) => local.set('keel.card', memory);
+// Something was done about a task: the count of "Not now" said to it, and to what was on the card, starts again.
+const uncounted = (memory, id) => withoutSkips(ui.card ? withoutSkips(memory, ui.card.id) : memory, id);
 
 // How asking goes, on this device: it decides when the line on Home goes away, and the Ledger shows it.
 const use = () => freshUse(local.get('keel.use', null));
@@ -1267,14 +1269,32 @@ function go(view, { push = true } = {}) {
     sorter.seen();
     stopHearing();
   }
+  if (ui.view === 'one') {
+    restUnasked();
+    ui.sheet = null; // it is about the one thing, and goes with it
+  }
   ui.card = null;
-  if (ui.view === 'one') ui.sheet = null; // it is about the one thing, and goes with it
   dropTiny();
   if (view === 'home') ui.allOpen = false;
   if (ui.view === 'one' && view === 'home') freshHome(); // back from it, the page is as empty as when the app opens
   ui.view = view;
   ui.open.clear();
   if (push) history[history.state && history.state.spare ? 'replaceState' : 'pushState'](null, '', view === 'home' ? location.pathname : `#${view}`);
+}
+
+// The question "What's in the way?" was left without an answer, by the phone's Back button or by putting the phone
+// away. "Not now" was said before it came up, and that stands: the task rests, without another word about it.
+const unasked = (sheet) => (sheet && (sheet.type === 'why' || sheet.why) ? sheet.id : null);
+function restUnasked() {
+  const row = model.rows.get(unasked(ui.sheet));
+  if (!row) return;
+  // Done after all behind the question, or finished or changed on another device meanwhile: "Not now" was said to
+  // what it was then, not to this.
+  const face = shownFace(row, model.rows, cardMemory());
+  if (ui.sheet.was && ui.sheet.was !== `${row.id} ${face.id} ${face.text}`) return;
+  // The 3 hours count from when it was said, not from when the phone was picked up again.
+  saveMemory(afterRest(cardMemory(), { row, focus: Boolean(ui.card && ui.card.id === row.id && ui.card.focus) }, new Date(ui.sheet.at)));
+  count({ rested: 1 });
 }
 
 // How asking for the one thing goes, and the switch for the line that offers it. Only here, never on Home.
@@ -1294,6 +1314,15 @@ function blank() {
   go('home', { push: false });
   history.replaceState({ spare: true }, '', location.pathname);
   ui.flipAt = Date.now(); // the second half of a double tap would land on the round button
+}
+
+// A task was sent away: to another day, to Waiting, or off the list. The count of "Not now" said to it starts again.
+// From the page of the one thing that is also the end of it for now, as after Done and Not now.
+function offOne(id) {
+  saveMemory(withoutSkips(cardMemory(), id)); // from a list too: something was done about it
+  if (ui.view !== 'one') return;
+  ui.last = null;
+  blank();
 }
 
 // The person asks what to do. how: 'line', 'words' or 'swipe'
@@ -1933,6 +1962,18 @@ function sheetHtml() {
         <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
         <label class="pick">Pick a day<input type="date" id="pick-day" min="${model.today}" data-id="${esc(row.id)}"></label>
         <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
+        <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+      </div>`;
+  } else if (s.type === 'why') {
+    // On the page of the one thing, when "Not now" is said to the same task again. Closing it is "Not now" and nothing more.
+    const face = shownFace(row, model.rows, cardMemory());
+    body = `
+      <div class="sheet-head"><h2>What’s in the way?</h2><button class="sheet-x" data-act="close-sheet">Just not now</button></div>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        ${(face.times || 0) < SMALLER_MOST ? '<button data-act="why-big">It’s too big or unclear</button>' : ''}
+        <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
+        <button data-act="why-day">It’s for another day</button>
         <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
       </div>`;
   } else if (s.type === 'part') {
@@ -2578,12 +2619,16 @@ document.addEventListener('click', (e) => {
       actions.done(id);
       break;
     case 'move':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
+      offOne(id);
       render();
       actions.move(id, addDays(model.today, Number(el.dataset.days)));
       break;
     case 'waiting':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
+      offOne(id);
       actions.waiting(id);
       break;
     case 'not-waiting':
@@ -2599,7 +2644,9 @@ document.addEventListener('click', (e) => {
       actions.deep(id, el.dataset.on === '1');
       break;
     case 'drop':
+      if (ui.sheet && justNow(ui.sheet.at)) break;
       closeSheet();
+      offOne(id);
       render();
       actions.drop(id);
       break;
@@ -2623,9 +2670,11 @@ document.addEventListener('click', (e) => {
       if (ui.sheet && justNow(ui.sheet.at)) break; // the second half of a double tap
       // Closed without a word after a step was done: Claude finds the next one.
       const next = ui.sheet && ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
+      const why = unasked(ui.sheet);
       closeSheet();
       render();
       if (next) sorter.findStep(next);
+      if (why) actions.rest(why); // no answer is an answer: just not now
       break;
     }
     case 'place-again':
@@ -2663,7 +2712,31 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'card-rest':
-      if (ui.card && !justNow(ui.cardAt) && !ui.leaving.size) actions.rest(ui.card.id);
+      if (!ui.card || justNow(ui.cardAt) || ui.leaving.size) break;
+      // Turned down before: on the page it was asked for on, it then asks what is in the way.
+      if (ui.view === 'one' && asksWhy(cardMemory(), ui.card.id)) {
+        ui.sheet = { type: 'why', id: ui.card.id, at: Date.now(), was: ui.cardWas };
+        ui.toast = null; // Undo for the one before would bring that one back under this question
+        renderToast();
+        render();
+      } else actions.rest(ui.card.id);
+      break;
+    case 'why-big':
+      if (!ui.sheet || justNow(ui.sheet.at)) break;
+      if (!ui.card || ui.card.id !== ui.sheet.id) { // the page behind it shows something else by now
+        closeSheet();
+        render();
+        break;
+      }
+      saveMemory(skipped(cardMemory(), ui.sheet.id)); // it stays on the page, so the next "Not now" is not asked about again
+      closeSheet();
+      render();
+      smaller();
+      break;
+    case 'why-day':
+      if (!ui.sheet || justNow(ui.sheet.at)) break;
+      ui.sheet = { type: 'later', id: ui.sheet.id, at: Date.now(), was: ui.sheet.was, why: true }; // closed without a day, it is "Not now" still
+      render();
       break;
     case 'part-all':
       if (ui.sheet && justNow(ui.sheet.at)) break;
@@ -3029,6 +3102,7 @@ document.addEventListener('change', (e) => {
   } else if (e.target.id === 'pick-day' && e.target.value) {
     const id = e.target.dataset.id;
     ui.sheet = null;
+    offOne(id);
     render();
     actions.move(id, e.target.value);
   } else if (e.target.dataset.step && ui.claude) {
@@ -3055,9 +3129,11 @@ document.addEventListener('keydown', (e) => {
       closeFix();
     } else if (ui.sheet) {
       const next = ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
+      const why = unasked(ui.sheet);
       ui.sheet = null;
       render();
       if (next) sorter.findStep(next);
+      if (why) actions.rest(why);
     } else if (ui.view === 'one') {
       blank();
       render();

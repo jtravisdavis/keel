@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { derive, addDays } from '../js/core.js';
-import { pickCard, faceOf, freshMemory, afterDone, afterRest } from '../js/card.js';
+import { pickCard, faceOf, freshMemory, afterDone, afterRest, asksWhy, withoutSkips } from '../js/card.js';
 
 const TODAY = '2026-12-24';
 const P = { urgent: 40, impact: 50, focus: 25, act: 90, work: 90, weight: 20, sure: 80, loss: 10, clock: 'flat', on: TODAY };
@@ -56,6 +56,42 @@ test('"Not now" rests that one for three hours, and nothing else about it change
   assert.equal(pick(list, { ...m, now: at('13:01') }), 'a');
   assert.deepEqual(freshMemory(m, addDays(TODAY, 1), at('10:00')).rest, m.rest, 'a rest that began before midnight goes on');
   assert.deepEqual(freshMemory(m, TODAY, at('13:01')).rest, {});
+});
+
+test('the second and the sixth "Not now" to one task ask what is in the way, and no other', () => {
+  const rows = derive([task('a'), task('b')], TODAY);
+  const a = rows.get('a');
+  let m = memory();
+  const asked = [];
+  for (let n = 1; n <= 20; n += 1) {
+    if (asksWhy(m, 'a')) asked.push(n);
+    m = afterRest(m, { row: a, focus: false }, at('10:00'));
+  }
+  assert.deepEqual(asked, [2, 6]);
+  assert.equal(asksWhy(m, 'b'), false, 'another task has a count of its own');
+  assert.equal(asksWhy(afterRest(memory(), { row: rows.get('b'), focus: false }), 'b'), true);
+});
+
+test('the count of "Not now" lasts over the days, ends when something is done about the task, and is forgotten after three weeks', () => {
+  const rows = derive([task('a'), task('b'), task('p'), task('s', {}, { parent_id: 'p' })], TODAY);
+  const once = afterRest(memory(), { row: rows.get('a'), focus: false }, at('10:00'));
+  const next = freshMemory(JSON.parse(JSON.stringify(once)), addDays(TODAY, 1), at('10:00'));
+  assert.equal(asksWhy(next, 'a'), true, 'the day after, a second "Not now" asks');
+  assert.equal(next.run, 0, 'while the rest of the day\'s memory starts again');
+  assert.equal(asksWhy(freshMemory(once, addDays(TODAY, 21), at('10:00')), 'a'), true);
+  assert.equal(asksWhy(freshMemory(once, addDays(TODAY, 22), at('10:00')), 'a'), false, 'forgotten');
+  const twice = afterRest(next, { row: rows.get('a'), focus: false }, at('10:00'));
+  assert.equal(freshMemory(twice, addDays(TODAY, 20), at('10:00')).skips.a.n, 2, 'each one counts from the day of the last');
+
+  assert.equal(asksWhy(afterDone(once, rows.get('a')), 'a'), false, 'done');
+  const inside = afterRest(memory(), { row: rows.get('p'), focus: false }, at('10:00'));
+  assert.equal(asksWhy(afterDone(inside, rows.get('s'), rows.get('p')), 'p'), false, 'a step inside it done counts too');
+  assert.equal(asksWhy(withoutSkips(once, 'a'), 'a'), false);
+  assert.equal(withoutSkips(once, 'b'), once, 'nothing to forget: the same memory');
+
+  assert.deepEqual(freshMemory({ day: TODAY, run: 2, rest: {} }, TODAY).skips, {}, 'a memory saved before this was counted');
+  assert.deepEqual(freshMemory({ day: TODAY, skips: { a: 3, b: { n: 0, day: TODAY }, c: { n: 2 }, d: null, e: { n: 1, day: TODAY } } }, TODAY).skips, { e: { n: 1, day: TODAY } }, 'only counts it can read');
+  assert.deepEqual(freshMemory({ day: TODAY, skips: 'x' }, TODAY).skips, {});
 });
 
 test('after three quick ones comes one that needs focus, unless something is about to be lost', () => {

@@ -9,6 +9,8 @@ import { AT_RISK } from './space.js';
 export const LOOK_AHEAD = 7; // days: how far before its day a task may be offered
 export const QUICK_RUN = 3; // after this many quick ones, one that needs real focus
 const REST_HOURS = 3; // how long "Not now" puts a card aside
+const WHY_AT = [1, 5]; // "Not now" was said this often to one task before: the 2nd and the 6th time it asks what is in the way
+const SKIPS_DAYS = 21; // a count that nothing was added to for so long is forgotten
 const EARLY = 15; // minutes before its time a task with a time comes up
 const LATE = 60; // minutes after it that it still goes before everything else
 
@@ -91,17 +93,20 @@ export function pickCard(rows, { mode, today, now = new Date(), memory, held = n
  * run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. begun: see faceOf().
  * tiny: steps made smaller today, { task id: { text, of, times, did } }. did: the small ones finished since this morning.
  *   Tomorrow the step is back as it was.
+ * skips: how often "Not now" was said to a task, { task id: { n, day } }. Kept over the days, see asksWhy().
  */
 export function freshMemory(saved, today, now = new Date()) {
   const m = saved && typeof saved === 'object' ? saved : {};
   const rest = Object.fromEntries(Object.entries(m.rest || {}).filter(([, until]) => until > now.toISOString()));
-  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], begun: m.begun || [], rest, tiny: m.tiny || {} } : { day: today, run: 0, last: [], begun: [], rest, tiny: {} };
+  const counted = m.skips && typeof m.skips === 'object' ? Object.entries(m.skips) : [];
+  const skips = Object.fromEntries(counted.filter(([, s]) => s && s.n > 0 && typeof s.day === 'string' && diffDays(today, s.day) <= SKIPS_DAYS));
+  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], begun: m.begun || [], rest, tiny: m.tiny || {}, skips } : { day: today, run: 0, last: [], begun: [], rest, tiny: {}, skips };
 }
 const seen = (memory, row) => [...memory.last, bundleOf(row)].slice(-2);
 
 /** A task or a step was finished. top: the task itself, when a step inside it was. */
 export function afterDone(memory, row, top = row) {
-  return { ...memory, run: needsFocus(row) ? 0 : memory.run + 1, last: seen(memory, top) };
+  return { ...withoutSkips(withoutSkips(memory, row.id), top.id), run: needsFocus(row) ? 0 : memory.run + 1, last: seen(memory, top) };
 }
 /** A smaller step in place of the one that was too big. face: what is on the card now. last: it does not get smaller than this. */
 export function withTiny(memory, face, text, last = false) {
@@ -119,5 +124,22 @@ export function afterRest(memory, { row, focus }, now = new Date()) {
   const start = new Date(now);
   if (row.time && row.day === memory.day) start.setHours(0, minutesOf(row.time), 0, 0);
   const until = (start > now && start < later ? start : later).toISOString();
-  return { ...memory, run: focus ? 0 : memory.run, last: seen(memory, row), rest: { ...memory.rest, [row.id]: until } };
+  return { ...skipped(memory, row.id), run: focus ? 0 : memory.run, last: seen(memory, row), rest: { ...memory.rest, [row.id]: until } };
+}
+/** One more "Not now" to this task, wherever it was said. Also when the question was answered with something that keeps it on the page. */
+export function skipped(memory, id) {
+  return { ...memory, skips: { ...memory.skips, [id]: { n: ((memory.skips[id] || {}).n || 0) + 1, day: memory.day } } };
+}
+
+/**
+ * Whether this "Not now" should ask what is in the way, before the task rests once more. One "Not now" is only a
+ * moment that did not fit. The same task turned down again is something the list should know about: it may be
+ * waiting on someone, set for the wrong day, too big, unclear, or not needed. It asks twice at most, so that it never nags.
+ */
+export const asksWhy = (memory, id) => WHY_AT.includes((memory.skips[id] || {}).n || 0);
+/** Something was done about the task, so its count starts again. */
+export function withoutSkips(memory, id) {
+  if (!memory.skips[id]) return memory;
+  const { [id]: gone, ...skips } = memory.skips;
+  return { ...memory, skips };
 }
