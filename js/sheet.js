@@ -331,7 +331,10 @@ export function applyOp(rows, op) {
       if (Object.keys(spot).length) {
         if (!task.at || !task.at.on) next.at = { ...spot, ...(task.at && task.at.sure === undefined ? task.at : {}), on: op.on };
         else if (task.at.loss === undefined && spot.loss !== undefined) next.at = { ...task.at, loss: spot.loss, clock: task.at.clock || spot.clock };
-        if (fixed && next.at !== task.at) next.fixed = true;
+        // Only a day that is still to come, or today. Marking a day that has passed would make the task carried at once.
+        // Never for something they wait on, whose day is the day to check, nor for a thought, which is never late.
+        const plain = !(task.labels || []).some((l) => l === LABEL.waiting || l === LABEL.thought);
+        if (fixed && plain && next.at !== task.at && task.due && String(task.due.date || '').slice(0, 10) >= op.on) next.fixed = true;
       }
       if (step !== undefined && (!task.step || task.step === FIND)) Object.assign(next, { step, step_minutes: stepMinutes || 0 });
       if (bundle && !task.bundle) next.bundle = bundle;

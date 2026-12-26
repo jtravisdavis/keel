@@ -21,7 +21,7 @@ const rows = () => derive(ITEMS, TODAY, DEFAULT_SETTINGS);
 const item = (id) => ITEMS.find((t) => t.id === id) || null;
 const listing = () => describeTasks(rows(), { today: TODAY, now: new Date(2026, 11, 22, 14, 5), settings: DEFAULT_SETTINGS, zone: 'America/New_York' });
 const refOf = (id) => listing().ids.get(id);
-const NOTHING = { title: null, day: null, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null, step: '', bundle: '' };
+const NOTHING = { title: null, day: null, own_day: false, time: null, repeat: null, side: null, waiting: null, deep: null, minutes: null, deadline: null, note: null, impact: null, urgent: null, step: '', bundle: '' };
 const edit = (id, input) => readStep({ id: 'toolu_1', name: 'edit_task', input: { task: refOf(id), ...NOTHING, ...input } }, { refs: listing().refs, item, today: TODAY });
 
 test('Claude is shown every open task once, with a short ref instead of its id', () => {
@@ -29,8 +29,17 @@ test('Claude is shown every open task once, with a short ref instead of its id',
   assert.equal(l.refs.size, ITEMS.length);
   assert.ok(!/A1|B2|C3|D4|E5/.test(l.text), 'long ids stay out of the text');
   const line = (id) => l.text.split('\n').find((x) => x.startsWith(`${l.ids.get(id)} |`));
-  assert.match(line('B2'), /Write the donor update \| work \| day 2026-12-23 09:30 \| deep \| 60 min \| impact 82, urgent 70 \| note: Draft is in Docs/);
-  assert.match(line('C3'), /repeats "every mon"/);
+  assert.match(line('B2'), /Write the donor update \| work \| own day 2026-12-23 09:30 \| deep \| 60 min \| impact 82, urgent 70 \| note: Draft is in Docs/);
+  assert.match(line('A1'), /Call the dentist \| personal\?? \| day 2026-12-22/, 'a day the app picked is a plain day');
+  assert.match(line('C3'), /\| own day 2026-12-28 \| repeats "every mon"/, 'a repeat keeps to its day');
+  assert.match(INSTRUCTIONS, /own day: .*do not call it late, overdue or carried over/);
+  assert.match(INSTRUCTIONS, /own_day, in a tool call: true only when the person named the day you pass.*False when you chose the day yourself/);
+  assert.match(INSTRUCTIONS, /false when you pass no day\. When they name the day the task is already on \("that one is for today"\), pass that day with own_day true/);
+  assert.match(INSTRUCTIONS, /A day that has already passed is never theirs either/);
+  assert.doesNotMatch(INSTRUCTIONS, /when the day does not change/, 'the sentence the code did not follow is gone');
+  assert.match(TOOLS.find((t) => t.name === 'edit_task').input_schema.properties.own_day.description, /today included, also when the task is already on that day\. False when you chose that day yourself, such as the day to check while they wait, and false when day is null/);
+  assert.match(INSTRUCTIONS, /three days from today, with own_day false/);
+  assert.match(INSTRUCTIONS, /Use today when they give no day, with own_day false/);
   assert.match(line('D4'), /waiting \| deadline 2026-12-31/);
   assert.match(line('E5'), /no date/);
   assert.match(l.text, /Days: Tue 2026-12-22 \(today\), Wed 2026-12-23 \(tomorrow\), Thu 2026-12-24/);
@@ -56,11 +65,15 @@ test('the tools are strict: every field is required and nothing else is allowed'
 const sent = (id, input) => resolveEdit(item(id), edit(id, input)).args;
 
 test('moving a task keeps its time, and a repeating task keeps its rule', () => {
-  const moved = edit('B2', { day: '2026-12-25' });
+  const moved = edit('B2', { day: '2026-12-25', own_day: true });
   assert.equal(moved.ok, true);
   assert.deepEqual(moved.args, { due: { date: '2026-12-25T09:30:00' }, fixed: true }, 'a day they chose is kept, not offered before');
   assert.deepEqual(moved.lines, ['Day: tomorrow, Wed Dec 23 at 09:30 → Fri Dec 25 at 09:30']);
   assert.deepEqual(resolveEdit(item('B2'), moved), { args: { due: { date: '2026-12-25T09:30:00' }, fixed: true }, before: { due: { date: '2026-12-23T09:30:00' }, fixed: false } });
+  // "Move it to today" is a day they chose too: it is kept as theirs, so it is carried if today passes.
+  const toToday = edit('B2', { day: TODAY, own_day: true });
+  assert.equal(toToday.ok, true);
+  assert.equal(toToday.args.fixed, true, 'today, asked for, is their own day');
 
   assert.deepEqual(sent('C3', { day: '2026-12-29' }), { due: { date: '2026-12-29', string: 'every mon', is_recurring: true } });
 
@@ -115,11 +128,77 @@ test('labels, length, deadline, note, title and rank each change only what was a
   assert.deepEqual(sent('B2', { impact: 30 }), { at: { ...placed, impact: 30, sure: 95 } });
   assert.deepEqual(sent('B2', { urgent: 20 }), { at: { ...placed, urgent: 20, sure: 95, on: TODAY } }, 'the clock starts again when they set it');
 
-  const both = edit('A1', { day: '2026-12-26', waiting: true, note: 'Left a voicemail' });
+  const both = edit('A1', { day: '2026-12-26', own_day: true, waiting: true, note: 'Left a voicemail' });
   assert.equal(both.lines.length, 3);
   const { args, before } = resolveEdit(item('A1'), both);
   assert.deepEqual(args, { due: { date: '2026-12-26' }, fixed: true, description: 'Left a voicemail', labels: ['personal', 'waiting'] });
   assert.deepEqual(before, { due: { date: '2026-12-22' }, fixed: false, description: '', labels: ['personal'] }, 'Undo puts back exactly what changed');
+});
+
+test('a day is theirs only when Claude says they named it', () => {
+  const tool = TOOLS.find((t) => t.name === 'edit_task').input_schema;
+  assert.ok(tool.required.includes('own_day') && tool.properties.own_day.type === 'boolean', 'a plain yes or no, so the count of fields that may be null stays at 16');
+
+  // A day Claude chose: the day to check while they wait, three days on. Not theirs, whatever it was before.
+  const waits = edit('A1', { waiting: true, day: '2026-12-25' });
+  assert.deepEqual(resolveEdit(item('A1'), waits).args, { due: { date: '2026-12-25' }, labels: ['personal', 'waiting'] }, 'Fixed day stays empty');
+  const own = { ...item('A1'), fixed: true };
+  const ctx = { refs: listing().refs, item: (id) => (id === 'A1' ? own : item(id)), today: TODAY };
+  const from = (input) => readStep({ id: 'toolu_2', name: 'edit_task', input: { task: refOf('A1'), ...NOTHING, ...input } }, ctx);
+  const lost = resolveEdit(own, from({ waiting: true, day: '2026-12-25' }));
+  assert.equal(lost.args.fixed, false, 'a day they had chosen is no longer theirs once Claude moves it');
+  assert.equal(lost.before.fixed, true, 'and Undo gives it back');
+  assert.equal('fixed' in resolveEdit(own, from({ waiting: true })).args, false, 'waiting with no new day leaves their day alone');
+  assert.equal('fixed' in resolveEdit(own, from({ waiting: false })).args, false, 'so does stopping');
+  assert.equal(from({ day: 'none' }).args.fixed, false, 'no date, no day of their own');
+
+  // A later day Claude picked for them is not theirs either. The one they named is.
+  assert.deepEqual(edit('A1', { day: '2026-12-28' }).args, { due: { date: '2026-12-28' } });
+  assert.deepEqual(edit('A1', { day: '2026-12-28', own_day: true }).args, { due: { date: '2026-12-28' }, fixed: true });
+  assert.deepEqual(edit('A1', { own_day: true, note: 'x' }).args, { description: 'x' }, 'own_day with no day changes nothing about the day');
+
+  // They name the day a task is already on, which the app had picked: it becomes theirs, and the change says so.
+  const claim = edit('A1', { day: TODAY, own_day: true });
+  assert.deepEqual([claim.ok, claim.args, claim.lines], [true, { fixed: true }, ['Day: today, as the day you chose']]);
+  assert.deepEqual(resolveEdit(item('A1'), claim).before, { fixed: false });
+  assert.match(edit('A1', { day: TODAY }).problem, /already is that way/, 'Claude repeating the day claims nothing');
+  assert.match(from({ day: TODAY, own_day: true }).problem, /already is that way/, 'theirs already');
+  assert.match(edit('B2', { day: '2026-12-23', own_day: true }).problem, /already is that way/, 'a time makes the day theirs anyway');
+  assert.match(edit('C3', { day: '2026-12-28', own_day: true }).problem, /already is that way/, 'and so does a repeat');
+  assert.deepEqual(edit('A1', { day: TODAY, own_day: true, time: '15:00' }).args, { due: { date: '2026-12-22T15:00:00' }, fixed: true }, 'named along with a time');
+});
+
+test('a day that has passed is never theirs, and stopping waiting frees a day to check that has passed', () => {
+  const past = '2026-12-20';
+  const ctx = (it) => ({ refs: listing().refs, item: (id) => (id === it.id ? it : item(id)), today: TODAY });
+  const on = (it, input) => readStep({ id: 'toolu_3', name: 'edit_task', input: { task: refOf(it.id), ...NOTHING, ...input } }, ctx(it));
+
+  // Named or not, a day already gone is not marked: the task would be carried the moment it was saved.
+  assert.deepEqual(edit('A1', { day: past, own_day: true }).args, { due: { date: past } });
+  const own = { ...item('A1'), fixed: true };
+  assert.deepEqual(on(own, { day: past, own_day: true }).args, { due: { date: past }, fixed: false }, 'and the mark comes off a day that was theirs');
+  const old = { ...item('A1'), due: { date: past } };
+  assert.match(on(old, { day: past, own_day: true }).problem, /already is that way/, 'naming a day gone by that the task is on claims nothing');
+  assert.equal(derive([{ ...old, ...on(own, { day: past, own_day: true }).args }], TODAY).get('A1').rolled, 0, 'so nothing is carried at once');
+  const base = { time: null, repeat: '', side: 'work', waiting: false, deep: false, minutes: null, deadline: null, note: null, step: '', bundle: '' };
+  const added = readStep({ id: 'n', name: 'add_task', input: { ...base, title: 'Post the letter', day: past, own_day: true } }, ctx(own));
+  assert.deepEqual([added.add.day, added.add.fixed], [past, false], 'the same for a new task');
+  assert.equal(readStep({ id: 'o', name: 'add_task', input: { ...base, title: 'Post the letter', day: TODAY, own_day: true } }, ctx(own)).add.fixed, true, 'today has not passed');
+
+  // "Stop waiting", said to Claude, does what the button does. D4 waits on someone, with a day still to come.
+  const later = { ...item('D4'), fixed: true };
+  assert.deepEqual(resolveEdit(later, on(later, { waiting: false })).args, { labels: ['work'] }, 'a day still to come stays, and stays theirs');
+  const gone = { ...item('D4'), due: { date: past }, fixed: true };
+  const step = on(gone, { waiting: false });
+  assert.deepEqual(step.lines, ['Stop waiting', `Day: ${whenText(past, null, TODAY)} → today`]);
+  const freed = resolveEdit(gone, step);
+  assert.deepEqual(freed.args, { due: { date: TODAY }, fixed: false, labels: ['work'] }, 'a day to check that has passed is no promise');
+  assert.deepEqual(freed.before, { due: { date: past }, fixed: true, labels: ['work', 'waiting'] }, 'and Undo puts all of it back');
+  const plain = { ...item('D4'), due: { date: past } };
+  assert.deepEqual(resolveEdit(plain, on(plain, { waiting: false })).args, { due: { date: TODAY }, labels: ['work'] });
+  assert.deepEqual(resolveEdit(gone, on(gone, { waiting: false, day: '2026-12-26', own_day: true })).args, { due: { date: '2026-12-26' }, labels: ['work'] }, 'a day they name in the same breath is the one that counts');
+  const weekly = { ...item('D4'), due: { date: past, is_recurring: true, string: 'every sun' } };
+  assert.deepEqual(resolveEdit(weekly, on(weekly, { waiting: false })).args, { due: { date: TODAY, string: 'every sun', is_recurring: true }, labels: ['work'] }, 'a repeat keeps its rule');
 });
 
 test('a first step and a bundle are changed by saying so, and only then', () => {
@@ -175,10 +254,23 @@ test('finishing, dropping and adding are described in plain words', () => {
   const drop = readStep({ id: 'c', name: 'drop_task', input: { task: refOf('A1') } }, ctx);
   assert.match(drop.lines[0], /stays in your history/);
 
-  const add = readStep({ id: 'd', name: 'add_task', input: { title: 'Email Sarah the report', day: '2026-12-23', time: '10:00', repeat: '', side: 'work', waiting: false, deep: true, minutes: 45, deadline: '2026-12-24', note: 'Use the Q4 numbers', step: 'Open the draft', bundle: 'Year end' } }, ctx);
+  const add = readStep({ id: 'd', name: 'add_task', input: { title: 'Email Sarah the report', day: '2026-12-23', own_day: true, time: '10:00', repeat: '', side: 'work', waiting: false, deep: true, minutes: 45, deadline: '2026-12-24', note: 'Use the Q4 numbers', step: 'Open the draft', bundle: 'Year end' } }, ctx);
   assert.equal(add.ok, true);
   assert.deepEqual(add.add, { content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'], day: '2026-12-23', time: '10:00', repeat: '', minutes: 45, deadline: '2026-12-24', fixed: true, step: 'Open the draft', bundle: 'Year end' });
   assert.deepEqual(add.lines, ['tomorrow, Wed Dec 23 at 10:00, Work, needs a block of time, 45 min', 'Deadline: Thu Dec 24', 'First step: Open the draft', 'Put with Year end', 'Note: Use the Q4 numbers']);
+
+  // Today is theirs only when they named it. When Claude fills in today, the app picked the day.
+  const base = { time: null, repeat: '', side: 'work', waiting: false, deep: false, minutes: null, deadline: null, note: null, step: '', bundle: '' };
+  assert.equal(readStep({ id: 'g', name: 'add_task', input: { ...base, title: 'Call the bank', day: TODAY, own_day: true } }, ctx).add.fixed, true);
+  assert.equal(readStep({ id: 'h', name: 'add_task', input: { ...base, title: 'Sort the shelf', day: TODAY, own_day: false } }, ctx).add.fixed, false);
+  assert.equal(readStep({ id: 'i', name: 'add_task', input: { ...base, title: 'No day at all', day: 'none', own_day: true } }, ctx).add.fixed, false);
+  // The same on any later day: one Claude chose is not theirs, one they named is.
+  assert.equal(readStep({ id: 'j', name: 'add_task', input: { ...base, title: 'Look into the grant', day: '2026-12-29', own_day: false } }, ctx).add.fixed, false);
+  assert.equal(readStep({ id: 'k', name: 'add_task', input: { ...base, title: 'Look into the grant', day: '2026-12-29', own_day: true } }, ctx).add.fixed, true);
+  assert.equal(readStep({ id: 'l', name: 'add_task', input: { ...base, title: 'Budget from the office', day: '2026-12-25', own_day: false, waiting: true } }, ctx).add.fixed, false, 'the day to check on a new waiting task');
+  assert.equal(readStep({ id: 'm', name: 'add_task', input: { ...base, title: 'Old stand-in', day: '2026-12-29' } }, ctx).add.fixed, false, 'no answer counts as no');
+  const addTool = TOOLS.find((t) => t.name === 'add_task').input_schema;
+  assert.ok(addTool.required.includes('own_day') && addTool.properties.own_day.type === 'boolean');
 
   const bare = readStep({ id: 'e', name: 'add_task', input: { title: 'Buy stamps', day: 'none', time: '09:00', repeat: '', side: 'personal', waiting: false, deep: false, minutes: null, deadline: null, note: null } }, ctx);
   assert.deepEqual(bare.add, { content: 'Buy stamps', description: '', labels: ['personal'], day: null, time: null, repeat: '', minutes: 0, deadline: null, fixed: false, step: '', bundle: '' });
