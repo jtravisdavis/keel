@@ -8,7 +8,8 @@ import { createSync, cleanSettings } from './sync.js';
 import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
-import { afterDone, afterRest, faceOf, freshMemory, pickCard } from './card.js';
+import { afterDone, afterRest, freshMemory, pickCard, shownFace, withTiny, withoutTiny } from './card.js';
+import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, twoMinutes } from './one.js';
 
 // ---------- small helpers ----------
 
@@ -107,6 +108,11 @@ const ui = {
   card: null, // what the card on Now shows: { id, focus }. It stays until it is dealt with
   cardAt: 0, // when it last changed
   cardWas: '', // and what it showed
+  about: false, // on the page with one thing: what it belongs to is open
+  tiny: null, // a step that is being made smaller: { id, stop }
+  closed: false, // "that's all" was said, and nothing has been put down since
+  last: null, // the one thing that was shown last. Asked again it is still the same
+  offered: 0, // the visit in which the line under a saved thought was counted
   bundles: new Set(), // bundles that are open on the lists
 };
 
@@ -168,9 +174,10 @@ function compute() {
 
 // ---------- actions on tasks ----------
 
-function toast(text, undo = null) {
+// more: one other thing that can be done about it, { say, act }
+function toast(text, undo = null, more = null) {
   clearTimeout(toast.timer);
-  ui.toast = { text, undo };
+  ui.toast = { text, undo, more };
   toast.timer = setTimeout(() => {
     ui.toast = null;
     renderToast();
@@ -227,11 +234,17 @@ const actions = {
       // At most eight up: a sheet edited by hand can hold a task that is a step of itself.
       for (let i = 0; i < 8 && top.ridesWithParent && model.rows.has(top.parentId); i += 1) top = model.rows.get(top.parentId);
       const last = row.parentId === top.id && top.children.length === 1;
+      const alone = ui.view === 'one';
       const snap = store.close(id);
       if (!snap) return;
       bump('done');
       saveMemory(afterDone(before, row, top));
       if (!last && top === row) ui.card = null;
+      if (alone) {
+        count({ done: 1 });
+        ui.last = null;
+        blank(); // finishing is the end of it: another one comes only when it is asked for
+      }
       const next = store.item(id);
       const comesBack = next && next.due && next.due.date;
       toast(last ? 'Done. That was the last step.' : !next ? say : comesBack ? 'Done. It will come back on its next date.' : 'Done. Give it its next date, because the app cannot read how it repeats.', () => {
@@ -248,20 +261,68 @@ const actions = {
     if (!row) return;
     const before = cardMemory();
     const shown = ui.card;
-    saveMemory(afterRest(before, { row, focus: Boolean(shown && shown.focus) }));
+    const after = afterRest(before, { row, focus: Boolean(shown && shown.focus) });
+    const soon = new Date(after.rest[row.id]) - Date.now() < 179 * 60000;
+    saveMemory(after);
     ui.card = null;
+    const alone = ui.view === 'one';
+    if (alone) { // no offer of another one
+      count({ rested: 1 });
+      ui.last = null;
+      blank();
+    }
     render();
-    toast('It rests for 3 hours.', () => {
+    toast(soon ? `It rests until ${row.time}.` : 'It rests for 3 hours.', () => {
       saveMemory(before);
+      if (alone) {
+        count({ rested: -1 });
+        ui.last = shown;
+        showOne();
+        return;
+      }
       ui.card = shown;
       render();
     });
   },
   // The first step of something longer is done. What was done goes in the notes, and the next one is needed.
-  stepDone(id) {
+  // tiny: what was on the screen was a smaller one, made for today
+  stepDone(id, tiny = false) {
     const row = model.rows.get(id);
     if (!row) return;
     const before = cardMemory();
+    const all = { say: 'All of it is done', act: () => actions.done(id) };
+    if (tiny) {
+      // Only the little bit that was made of it is done. The step itself is still there, and nothing on the list changes.
+      saveMemory({ ...(before.tiny[id] ? withoutTiny(before, id) : before), run: 0 });
+      const alone = ui.view === 'one';
+      if (alone) {
+        count({ done: 1 });
+        blank();
+      }
+      render();
+      toast('Good. The rest stays on your list.', null, alone ? all : null);
+      return;
+    }
+    if (ui.view === 'one') {
+      // Asking what comes next would be one more thing to deal with. Claude finds it, and it is there next time.
+      const undo = row.recurring ? null : store.stepDone(id, assistant.hasKey ? FIND : '');
+      saveMemory({ ...before, run: 0, begun: row.recurring ? [...before.begun, id] : before.begun });
+      count({ done: 1 });
+      blank();
+      render();
+      if (undo) {
+        sorter.findStep(id);
+        toast('Step done.', () => {
+          saveMemory(before);
+          undo();
+          render();
+        }, { say: all.say, act: () => {
+          undo(); // the step goes back first, so that the task is closed as it was
+          all.act();
+        } });
+      } else if (row.recurring) toast('Step done.', null, all);
+      return;
+    }
     ui.card = { id, focus: false }; // stay with it: getting back in later costs more than going on
     if (row.recurring) {
       // Next time it begins with the same step again, so the step stays and only today's card moves on.
@@ -403,7 +464,7 @@ const actions = {
 
 // Away from Home there is no receipt to read, so a short message says where the thought went.
 function sayFiled() {
-  if (ui.view === 'home') return;
+  if (ui.view === 'home' || ui.view === 'one') return;
   const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && e.at >= ui.since && !ui.told.has(e.id));
   if (!entry) return;
   ui.told.add(entry.id);
@@ -431,6 +492,14 @@ function doneToday() {
 // What the card remembers: what was put aside, and what the last few were. Only on this device, and only for the day.
 const cardMemory = () => freshMemory(local.get('keel.card', null), dayString(new Date()));
 const saveMemory = (memory) => local.set('keel.card', memory);
+
+// How asking goes, on this device: it decides when the line on Home goes away, and the Ledger shows it.
+const use = () => freshUse(local.get('keel.use', null));
+function count(more) {
+  const u = use();
+  for (const [k, n] of Object.entries(more)) u[k] += n;
+  local.set('keel.use', u);
+}
 
 // ---------- pieces of screen ----------
 
@@ -794,6 +863,8 @@ function viewLedger() {
     <section><h3>Recent activity</h3>
       <ul class="plain log">${store.log.slice(0, 8).map((l) => `<li><span class="when">${esc(timeAgo(l.at))}</span><span>${esc(l.text)}</span></li>`).join('') || '<li class="fine">Nothing yet.</li>'}</ul>
     </section>
+
+    ${askingHtml()}
 
     <section><h3>Settings</h3>
       <form id="settings-form" class="settings">
@@ -1188,7 +1259,7 @@ function claudeBoxHtml() {
 
 const VIEWS = ['home', 'now', 'waiting', 'deep', 'ahead', 'ledger'];
 // The screen is kept in the address, so Back goes back and a reload stays where it was.
-const viewInAddress = () => (VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home');
+const viewInAddress = () => ([...VIEWS, 'one'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home');
 function go(view, { push = true } = {}) {
   if (view === ui.view) return;
   // Leaving Home: what it said about the last thought has been read.
@@ -1197,10 +1268,47 @@ function go(view, { push = true } = {}) {
     stopHearing();
   }
   ui.card = null;
+  if (ui.view === 'one') ui.sheet = null; // it is about the one thing, and goes with it
+  dropTiny();
   if (view === 'home') ui.allOpen = false;
+  if (ui.view === 'one' && view === 'home') freshHome(); // back from it, the page is as empty as when the app opens
   ui.view = view;
   ui.open.clear();
-  if (push) history.pushState(null, '', view === 'home' ? location.pathname : `#${view}`);
+  if (push) history[history.state && history.state.spare ? 'replaceState' : 'pushState'](null, '', view === 'home' ? location.pathname : `#${view}`);
+}
+
+// How asking for the one thing goes, and the switch for the line that offers it. Only here, never on Home.
+function askingHtml() {
+  const u = use();
+  const on = mayOffer(u);
+  return `<section><h3>The one thing</h3>
+      <p>${u.asked ? `Asked for ${plural(u.asked, 'time')} on this device: ${u.done} finished, ${u.rested} put aside, ${u.smaller} made smaller.` : 'Type or say “What now?” on Home, or swipe there, and one step comes up on a page of its own.'}${u.offered ? ` The line under a saved thought was there ${plural(u.offered, 'time')} and used ${plural(u.taken, 'time')}.` : ''}</p>
+      <div class="choices"><button data-act="line-switch">${on ? 'Take the line “Show me one step” off Home' : 'Put the line “Show me one step” back on Home'}</button></div>
+    </section>`;
+}
+
+// Back to the empty page, without leaving the one thing behind the phone's Back button. The place it had there is
+// spare: the next page takes it, so that asking often does not fill the way back with empty pages.
+function blank() {
+  if (ui.view === 'home') return;
+  go('home', { push: false });
+  history.replaceState({ spare: true }, '', location.pathname);
+  ui.flipAt = Date.now(); // the second half of a double tap would land on the round button
+}
+
+// The person asks what to do. how: 'line', 'words' or 'swipe'
+function askOne(how) {
+  local.set('keel.use', afterAsk(use(), how));
+  showOne();
+}
+function showOne() {
+  go('one');
+  compute();
+  const pick = pickOne(ui.last);
+  ui.card = pick && { id: pick.row.id, focus: pick.focus };
+  render();
+  window.scrollTo(0, 0);
+  ui.flipAt = Date.now();
 }
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -1238,9 +1346,10 @@ function receiptHtml(entry) {
       </li>`;
   }).filter(Boolean);
   if (!lines.length) return '';
-  const sorted = entry.lines.some((l) => l.type !== 'change');
+  // Undoing the sorting is behind Change. A repeat has no Change, so there it is said here.
+  const repeat = entry.lines.some((l) => l.type === 'already');
   return `<ul class="plain receipt">${lines.join('')}</ul>
-    ${sorted ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
+    ${repeat ? `<div class="choices quiet"><button data-act="sort-undo" data-entry="${esc(entry.id)}">Undo the sorting</button></div>` : ''}`;
 }
 
 const questionLine = (asks) => (asks.length
@@ -1254,10 +1363,28 @@ function changesHtml(list) {
     <div class="choices"><button data-act="sort-change" data-entry="${esc(entry.id)}" data-line="${index}">Show me the change</button><button data-act="sort-ignore" data-entry="${esc(entry.id)}" data-line="${index}">Never mind</button></div></li>`).join('')}</ul>`;
 }
 
+// One line, once a thought is saved and there is nothing left to say about it: a way to ask, in words that also work
+// when they are typed or said. It names no task. The first letter typed takes it away (see app.css).
+function offerHtml() {
+  const mine = sorter.entries.filter((e) => e.at >= ui.since);
+  if (!(mine.some((e) => !e.seen) || ui.closed) || ui.dumpError) return '';
+  const busy = mine.some((e) => e.state === 'new') && assistant.hasKey && !sorter.trouble;
+  if (busy || mine.some((e) => e.state === 'asking') || sorter.changes.some((c) => c.entry.at >= ui.since)) return '';
+  if (ui.offered !== ui.since) {
+    if (!mayOffer(use()) || !pickCard(model.rows, { mode: model.mode, today: model.today, memory: cardMemory() })) return '';
+    if (document.visibilityState === 'visible') { // what nobody saw does not count
+      ui.offered = ui.since;
+      local.set('keel.use', afterOffer(use(), model.today));
+    }
+  }
+  return '<button class="what-now" data-act="what-now">Show me one step</button>';
+}
+
 // What Home says under the box: what is being sorted, what needs an answer, and where the last one went.
 // A new visit starts clean: from an earlier one only what needs an answer is still there.
 function homeAfter() {
   const parts = [];
+  if (ui.closed) parts.push('<p class="home-note">It’s all kept.</p>');
   const now = (e) => e.at >= ui.since;
   const waiting = sorter.waiting.filter(now);
   const n = waiting.length;
@@ -1279,6 +1406,7 @@ function homeAfter() {
   parts.push(changesHtml(sorter.changes.filter((c) => now(c.entry))));
   if (last && last.state === 'filed') parts.push(receiptHtml(last));
   else if (last) parts.push(`<p class="home-note">Saved in your words. ${esc(last.problem)}</p><div class="choices"><button data-act="sort-again" data-entry="${esc(last.id)}">Try again</button></div>`);
+  parts.push(offerHtml());
   if (ui.dumpError) parts.unshift(`<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.dumpError)}</p>`);
   return parts.join('');
 }
@@ -1317,18 +1445,39 @@ document.addEventListener('mousedown', (e) => {
   if (e.target.closest('.home button') && document.activeElement && document.activeElement.id === 'dump') e.preventDefault();
 });
 
-// The card: one thing to do, its first step in big letters. It makes way while something is being put down.
-function cardHtml() {
+// Which one, when it is asked for. A thought that is still being sorted has no place yet, so it comes last.
+function pickOne(held) {
   const memory = cardMemory();
-  const pick = pickCard(model.rows, { mode: model.mode, today: model.today, memory, held: ui.card });
+  const at = { mode: model.mode, today: model.today, held };
+  const sorting = assistant.hasKey && !sorter.trouble ? sorter.entries.filter((e) => e.state === 'new').map((e) => [(sorter.taskNow(e.taskId) || {}).id, '9']) : [];
+  return pickCard(model.rows, { ...at, memory: { ...memory, rest: { ...memory.rest, ...Object.fromEntries(sorting) } } }) || pickCard(model.rows, { ...at, memory });
+}
+// The one thing to do: which task it is, and what to show of it.
+function theOne() {
+  const memory = cardMemory();
+  // On its own page it stays what it was when it was asked for. Nothing that happens meanwhile puts another in its place.
+  const stays = ui.view === 'one' && ui.card && model.rows.get(ui.card.id);
+  const pick = stays ? { row: stays, focus: ui.card.focus } : ui.view === 'one' ? pickOne(null) : pickCard(model.rows, { mode: model.mode, today: model.today, memory, held: ui.card });
   ui.card = pick ? { id: pick.row.id, focus: pick.focus } : null;
-  if (!pick) return '';
+  if (!pick) {
+    if (ui.view === 'one') ui.cardWas = 'none'; // when something comes in now, a tap was not meant for it
+    return null;
+  }
   const { row } = pick;
-  const face = faceOf(row, model.rows, memory.begun);
+  const face = shownFace(row, model.rows, memory);
   // When the card has just changed under the finger, a second tap was meant for the one before.
   const key = `${row.id} ${face.id} ${face.text}`;
   if (ui.cardWas && ui.cardWas !== key) ui.cardAt = Date.now();
   ui.cardWas = key;
+  ui.card.face = face.id; // the step inside it that is shown
+  return { row, face, focus: pick.focus };
+}
+
+// The card on Now: its first step in big letters.
+function cardHtml() {
+  const one = theOne();
+  if (!one) return '';
+  const { row, face } = one;
   const bits = [];
   if (row.bundle) bits.push(`${esc(row.bundle.name)}, 1 of ${row.bundle.size}`);
   if (row.bucket === 'ahead') bits.push(`Set for ${esc(relativeDay(row.day, model.today))}`);
@@ -1337,7 +1486,7 @@ function cardHtml() {
   if (face.minutes) bits.push(formatMinutes(face.minutes));
   return `
     <div class="card" data-row="${esc(face.id)}">
-      ${pick.focus ? '<p class="card-why">A few quick ones done. This one needs focus.</p>' : ''}
+      ${one.focus ? '<p class="card-why">A few quick ones done. This one needs focus.</p>' : ''}
       <button class="card-step" data-act="sheet-step" data-id="${esc(face.id)}" aria-label="${esc(face.text)}. Tap to change it.">${inline(face.text)}</button>
       ${face.of ? `<p class="card-of">${inline(face.of)}</p>` : ''}
       ${bits.length ? `<p class="card-bits">${bits.map((b) => `<span>${b}</span>`).join('')}</p>` : ''}
@@ -1347,6 +1496,74 @@ function cardHtml() {
         <button data-act="card-rest">Not now</button>
       </div>
     </div>`;
+}
+
+// The page with one thing on it and nothing else: no lists, no numbers, not even the name of the task it belongs to.
+// That is one tap on the words away. It is only ever here because the person asked.
+function viewOne() {
+  // Where the box is on Home, so a thought that comes up now has a place to go: one tap, and it is the empty page.
+  const toWrite = '<button class="one-write" data-act="one-back" aria-label="Làm gì? Write a thought">Làm gì?</button>';
+  const one = theOne();
+  if (!one) {
+    return `<div class="one">${toWrite}
+      <main id="main"><p class="one-none">Nothing needs you right now.</p></main>
+    </div>`;
+  }
+  const { row, face } = one;
+  ui.last = ui.card;
+  const busy = Boolean(ui.tiny && ui.tiny.id === face.id);
+  const about = [];
+  if (face.of) about.push(`<p>${inline(face.of)}</p>`);
+  if (row.bundle) about.push(`<p>Part of ${esc(row.bundle.name)}</p>`);
+  if (row.deadline) about.push(`<p>Deadline ${esc(relativeDay(row.deadline, model.today))}</p>`);
+  if (row.why) about.push(`<p>${esc(row.why)}</p>`);
+  return `<div class="one">${toWrite}
+      <main id="main" aria-live="polite">
+        <div class="one-thing${busy ? ' is-busy' : ''}" data-row="${esc(face.id)}">
+          ${row.time && row.day === model.today ? `<p class="one-time">${esc(row.time)}</p>` : ''}
+          <button class="one-step" data-act="one-about" aria-expanded="${ui.about}">${inline(face.text)}</button>
+          ${ui.about ? `<div class="one-about">${about.join('')}<button class="link" data-act="sheet-step" data-id="${esc(face.id)}">Change it</button></div>` : ''}
+        </div>
+      </main>
+      <div class="one-do">
+        <button class="primary" data-act="card-done">Done</button>
+        <button data-act="card-rest">Not now</button>
+        ${(face.times || 0) < SMALLER_MOST ? `<button data-act="one-smaller" ${busy ? 'aria-disabled="true"' : ''}>${busy ? 'One moment' : 'Smaller'}</button>` : '<button class="is-spent" disabled>Smaller</button>'}
+      </div>
+    </div>`;
+}
+
+const dropTiny = () => {
+  if (ui.tiny) ui.tiny.stop();
+  ui.tiny = null;
+  ui.about = false;
+};
+// "Smaller": Claude finds a smaller way in. When it cannot, or takes too long, the act stays and the time gets smaller.
+async function smaller() {
+  const one = theOne();
+  if (!one || ui.tiny) return;
+  const { row, face } = one;
+  const asking = new AbortController();
+  const mine = { id: face.id, stop: () => asking.abort() };
+  ui.tiny = mine;
+  ui.about = false;
+  count({ smaller: 1 });
+  render();
+  const late = setTimeout(() => asking.abort(), 12000);
+  const tooLate = new Promise((_, no) => { asking.signal.addEventListener('abort', () => no(new Error('late')), { once: true }); });
+  let text = '';
+  if (assistant.hasKey) {
+    try {
+      text = await Promise.race([tooLate, sorter.smaller(face, { task: face.of || row.content, notes: row.description, signal: asking.signal })]);
+    } catch {
+      /* the two minutes below are the answer then */
+    }
+  }
+  clearTimeout(late);
+  if (ui.tiny !== mine) return; // gone from the page meanwhile
+  ui.tiny = null;
+  saveMemory(withTiny(cardMemory(), face, text || twoMinutes(face.text), !text));
+  render({ background: true }); // not over words being typed in Change it
 }
 
 function viewHome() {
@@ -1410,11 +1627,22 @@ function setDump(words) {
 }
 
 function sendDump(via = 'typed') {
-  const words = ui.dump.trim();
-  if (!words) return;
+  const { asked, rest: words } = askedBack(ui.dump);
+  if (!words && !asked) return;
   ui.dumpError = '';
   ui.sent.dump = Date.now();
   setDump('');
+  ui.closed = !asked && closes(words);
+  if (ui.closed) {
+    sorter.seen();
+    render();
+    return;
+  }
+  if (asked) {
+    if (words) sorter.capture(words, { via });
+    askOne('words');
+    return;
+  }
   sorter.seen(); // the last receipt makes way for this one
   sorter.capture(words, { via });
   render();
@@ -1598,7 +1826,7 @@ const talkButton = (id, name, send = '') => `<button class="${send ? 'primary ' 
 
 // A question pops up by itself only right after the thought it is about, and never over words being typed.
 function popQuestion() {
-  if (document.visibilityState === 'hidden') return;
+  if (document.visibilityState === 'hidden' || ui.view === 'one') return; // there it would be a second thing. It waits on Now
   if (ui.ask || ui.claude || ui.sheet || ui.sweep || ui.burst || ui.welcome || hearing || ui.dump.trim()) return;
   if ($('#capture') && $('#capture').value.trim()) return;
   const entry = sorter.questions.find((e) => e.at >= ui.since && !ui.asked.has(e.id));
@@ -1658,7 +1886,7 @@ function fixHtml() {
         <input class="field" id="fix-text" name="text" type="text" placeholder="Or tell Claude what you meant" aria-label="Tell Claude what you meant" enterkeyhint="send" autocomplete="off">
         ${talkButton('fix-text', 'what you meant', 'Send')}
       </form>` : ''}
-      <div class="choices quiet">${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}<button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
+      <div class="choices quiet">${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}<button data-act="sort-undo" data-entry="${esc(f.entry)}">Undo the sorting</button><button data-act="fix-drop" data-id="${esc(row.id)}">Drop it</button></div>
     </div>`;
 }
 
@@ -2040,7 +2268,7 @@ function renderToast() {
   const root = $('#toast');
   if (!root) return;
   root.innerHTML = ui.toast
-    ? `<div class="toast"><span>${esc(ui.toast.text)}</span>${ui.toast.undo ? '<button data-act="undo">Undo</button>' : ''}</div>`
+    ? `<div class="toast"><span>${esc(ui.toast.text)}</span>${ui.toast.more ? `<button data-act="toast-more">${esc(ui.toast.more.say)}</button>` : ''}${ui.toast.undo ? '<button data-act="undo">Undo</button>' : ''}</div>`
     : '';
 }
 
@@ -2068,9 +2296,11 @@ function render({ background = false } = {}) {
     return;
   }
   compute();
+  // Finished on another device, or it turned out to be on the list already: the page is empty then, not on to the next.
+  if (ui.view === 'one' && ui.card && ![ui.card.id, ui.card.face || ui.card.id].every((id) => model.rows.has(id))) blank();
   document.body.dataset.mode = model.mode;
   document.body.dataset.view = ui.view;
-  $('meta[name="theme-color"]').content = ui.view === 'home' ? '#FFFFFF' : '#E6ECF2';
+  $('meta[name="theme-color"]').content = ['home', 'one'].includes(ui.view) ? '#FFFFFF' : '#E6ECF2';
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
   const talkOn = focused && focused.dataset ? focused.dataset.talk : '';
@@ -2078,7 +2308,7 @@ function render({ background = false } = {}) {
   const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
   const scrollY = window.scrollY;
   const views = { now: viewNow, waiting: viewWaiting, deep: viewDeep, ahead: viewAhead, ledger: viewLedger };
-  const html = ui.view === 'home' ? 'home' : frame(views[ui.view]());
+  const html = ui.view === 'home' ? 'home' : ui.view === 'one' ? viewOne() : frame(views[ui.view]());
   const over = burstHtml() || sweepHtml() || welcomeHtml() || claudeHtml() || askHtml() || fixHtml() || sheetHtml();
   if (ui.view === 'home') {
     if (!$('#dump')) {
@@ -2118,16 +2348,18 @@ function render({ background = false } = {}) {
 
 // ---------- events ----------
 
-// The screens lie in a row with Home first, and a swipe goes from one to the next. Out of Home it leads on in either
-// direction, and that direction stays the way on: the other one leads back.
+// Home lies in the middle. A swipe one way leads to the lists, one after the other; the other way lies the one thing,
+// so that nobody has to pass the lists to get to it. Which way is which was settled by the first swipes made when
+// both led to the lists (keel.onward). Without those a finger that moves right brings the lists.
 const ONWARD = 'keel.onward';
 let swipe = null;
-const shown = () => $('.home') || $('#main');
+const shown = () => $('.home') || $('.one') || $('#main');
 
 function swipeTo(dx) {
-  const at = VIEWS.indexOf(ui.view);
-  const way = Math.sign(dx);
-  return VIEWS[at === 0 || way === local.get(ONWARD, -1) ? at + 1 : at - 1];
+  const onward = Math.sign(dx) === local.get(ONWARD, 1);
+  if (ui.view === 'one') return onward ? 'home' : undefined;
+  if (ui.view === 'home') return onward ? VIEWS[1] : 'one';
+  return VIEWS[VIEWS.indexOf(ui.view) + (onward ? 1 : -1)];
 }
 
 function dropSwipe() {
@@ -2187,10 +2419,11 @@ document.addEventListener('touchend', (e) => {
     return;
   }
   swipe = null;
-  if (ui.view === 'home') local.set(ONWARD, Math.sign(dx));
   const before = shown();
   before.style.transform = '';
-  go(to);
+  if (to === 'one') askOne('swipe');
+  else if (ui.view === 'one') blank();
+  else go(to);
   render();
   window.scrollTo(0, 0);
   ui.flipAt = Date.now();
@@ -2229,7 +2462,28 @@ document.addEventListener('click', (e) => {
     case 'home-go':
       homeGo();
       break;
+    case 'what-now':
+      askOne('line');
+      break;
+    case 'line-switch': {
+      const u = use();
+      local.set('keel.use', { ...u, ignored: mayOffer(u) ? IGNORED_MOST : 0 });
+      render();
+      break;
+    }
+    case 'one-back':
+      blank();
+      render();
+      break;
+    case 'one-about':
+      ui.about = !ui.about;
+      render();
+      break;
+    case 'one-smaller':
+      if (!justNow(ui.cardAt)) smaller();
+      break;
     case 'sort-undo':
+      ui.fix = null;
       sorter.undo(el.dataset.entry);
       render();
       toast('Put back the way you typed it.');
@@ -2394,9 +2648,16 @@ document.addEventListener('click', (e) => {
     case 'card-done': {
       const row = ui.card && model.rows.get(ui.card.id);
       if (!row || justNow(ui.cardAt)) break;
-      const face = faceOf(row, model.rows, cardMemory().begun);
-      if (face.part) {
-        ui.sheet = { type: 'part', id: row.id, at: Date.now() };
+      const face = shownFace(row, model.rows, cardMemory());
+      // The night or another window has changed it since it was drawn. Done is only for what was on the screen.
+      if (`${row.id} ${face.id} ${face.text}` !== ui.cardWas) {
+        render();
+        break;
+      }
+      // Alone on its page the step is what gets done, in one tap. Whether that was all of it is said in passing.
+      if (face.part && ui.view === 'one') actions.stepDone(face.id, Boolean(face.whole));
+      else if (face.part) {
+        ui.sheet = { type: 'part', id: face.id, tiny: Boolean(face.whole), at: Date.now() };
         render();
       } else actions.done(face.id, face.of && face.id === row.id ? { say: `Done: ${clipped(row.content, 60)}` } : {}); // the big words were only its first step
       break;
@@ -2412,8 +2673,11 @@ document.addEventListener('click', (e) => {
       break;
     case 'part-more':
       if (ui.sheet && justNow(ui.sheet.at)) break;
-      closeSheet();
-      actions.stepDone(id);
+      {
+        const { tiny } = ui.sheet || {};
+        closeSheet();
+        actions.stepDone(id, tiny);
+      }
       if ($('#step-form')) $('#step-form [name="step"]').focus();
       break;
     case 'bundle':
@@ -2489,6 +2753,14 @@ document.addEventListener('click', (e) => {
       ui.toast = null;
       renderToast();
       break;
+    case 'toast-more': {
+      const more = ui.toast && ui.toast.more;
+      ui.flipAt = Date.now(); // Undo comes up in the same place, under the second half of a double tap
+      ui.toast = null;
+      renderToast();
+      if (more) more.act();
+      break;
+    }
     case 'recount':
       store.refresh({ full: true }).then(() => toast(store.trouble ? 'The sheet could not be checked.' : 'Checked. This is what the sheet holds.'));
       break;
@@ -2786,6 +3058,9 @@ document.addEventListener('keydown', (e) => {
       ui.sheet = null;
       render();
       if (next) sorter.findStep(next);
+    } else if (ui.view === 'one') {
+      blank();
+      render();
     }
     return;
   }
@@ -2803,6 +3078,12 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  // A thought that comes while the one thing is open goes on the empty page, from its first letter.
+  if (ui.view === 'one' && !typing && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
+    blank();
+    render();
+    return;
+  }
   // On Home whatever is typed lands in the box, wherever the cursor was.
   if (!typing && $('#dump') && !$('#overlay').innerHTML && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && e.key !== ' ') {
     $('#dump').focus();
@@ -2843,7 +3124,7 @@ async function start() {
   ui.view = viewInAddress();
   // A phone that dropped the app from its memory starts it at the last address. After a while that is a new visit too.
   const last = localStorage.getItem('keel.lastOpen');
-  if (store.signedIn && ui.view !== 'home' && last && Date.now() - new Date(last) > VISIT) {
+  if (ui.view === 'one' || (store.signedIn && ui.view !== 'home' && last && Date.now() - new Date(last) > VISIT)) { // the one thing is never what the app opens with
     ui.view = 'home';
     history.replaceState(null, '', location.pathname + location.search);
   }
@@ -2906,6 +3187,7 @@ if (window.visualViewport) {
 
 // Home opens empty: nothing that was said, asked or refused before is on it. A question nobody answered waits on Now.
 function freshHome() {
+  ui.closed = false;
   sorter.seen();
   ui.since = Date.now();
   ui.dumpError = '';
@@ -2915,6 +3197,13 @@ function freshHome() {
 function look() {
   if (!store.signedIn) return;
   const gone = leftAt ? Date.now() - leftAt : 0;
+  // The one thing was asked for then, not now. After a short look elsewhere, to copy a number, it is still there.
+  // Only words typed in its sheet keep it open longer.
+  if (ui.view === 'one' && gone > 2 * 60000 && ![...document.querySelectorAll('#overlay input, #overlay textarea')].some((i) => i.value !== i.defaultValue)) {
+    blank();
+    render();
+  }
+  document.body.classList.remove('is-away');
   if (gone > 2 * 60000) { // also when a thought was still being sorted
     freshHome();
     ui.toast = null;
@@ -2922,7 +3211,7 @@ function look() {
   }
   // Back after a while: a new visit, also when the lists were open. Something half done in a sheet or a form is left alone.
   if (gone > VISIT) {
-    ui.card = null;
+    if (ui.view !== 'one') ui.card = null; // there only a sheet with words in it is still open, and they are about this one
     ui.allOpen = false;
     if (ui.fix && ui.view === 'home') closeFix();
     if (ui.view !== 'home' && !$('#overlay').innerHTML && !filling()) {
@@ -2944,6 +3233,8 @@ function look() {
 // being sorted right now is waited for.
 function putAway() {
   leftAt = Date.now();
+  // Out of sight at once, so that it is not the first thing seen when the app is opened with a new thought.
+  if (ui.view === 'one') document.body.classList.add('is-away');
   finishLeaving();
   if (!hearing && !sorter.working) {
     freshHome();
@@ -2957,14 +3248,16 @@ function putAway() {
 }
 window.addEventListener('popstate', () => {
   if (!store.signedIn) return;
+  // Back and Forward never bring up the one thing. It comes when it is asked for.
+  if (viewInAddress() === 'one' && ui.view !== 'one') history.replaceState({ spare: true }, '', location.pathname);
   go(viewInAddress(), { push: false });
   render();
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') sync.sync();
-  if (document.visibilityState === 'visible' && store.signedIn) {
-    look();
-  } else if (document.visibilityState === 'hidden' && store.signedIn) {
+  const seen = document.visibilityState === 'visible';
+  if (seen && store.signedIn) look(); // first, so that a new visit has begun before a sync draws the page
+  if (seen) sync.sync();
+  else if (document.visibilityState === 'hidden' && store.signedIn) {
     putAway();
     if (!welcomeHeld) localStorage.setItem('keel.lastOpen', new Date().toISOString());
   }
@@ -2975,7 +3268,7 @@ window.addEventListener('pagehide', () => {
 });
 // And some bring it back with a pageshow or a focus and no visibility change. Seconds after a look, another adds nothing.
 const lookAgain = () => {
-  if (document.visibilityState === 'visible' && Date.now() - lastLook > 10000) look();
+  if (document.visibilityState === 'visible' && (leftAt || Date.now() - lastLook > 10000)) look();
 };
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) lookAgain();
@@ -2989,7 +3282,7 @@ window.addEventListener('storage', (e) => {
   else if (next) sync.rekey(next);
 });
 window.addEventListener('online', () => {
-  look();
+  if (document.visibilityState === 'visible') look();
   sorter.resume();
   sync.sync();
 });

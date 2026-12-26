@@ -121,3 +121,16 @@ test('the big words are the first step, or the next one inside, or the task itse
 test('a task whose steps all wait for a day of their own is not offered itself', () => {
   assert.equal(pick([task('trip', { impact: 90 }), task('step', {}, { parent: 'trip', day: addDays(TODAY, 9) })]), null);
 });
+
+test('"Not now" on something with a time today: it is back when it starts, at the latest', () => {
+  const now = new Date();
+  now.setHours(10, 0, 0, 0);
+  const row = (o) => ({ id: 'a', labels: [], bundle: null, day: memory().day, time: '', ...o });
+  const until = (o) => new Date(afterRest(memory(), { row: row(o), focus: false }, now).rest.a);
+  const hours = (d) => `${d.getHours()}:${d.getMinutes()}`;
+  assert.equal(hours(until({ time: '10:05' })), '10:5');
+  assert.equal(hours(until({})), '13:0');
+  assert.equal(hours(until({ time: '17:00' })), '13:0');
+  assert.equal(hours(until({ time: '09:30' })), '13:0', 'it has started already');
+  assert.equal(hours(until({ time: '10:05', day: '2031-01-01' })), '13:0', 'another day');
+});
