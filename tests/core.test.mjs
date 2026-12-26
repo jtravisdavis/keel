@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseDue, addDays, diffDays, relativeDay, guessArea, autoMode, nextBoundary, DEFAULT_SETTINGS,
   derive, audit, reasonFor, claudeSession, looksLikeWaiting, waitingWho, parseCapture, reentry,
-  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, BUCKETS, pillFor,
+  selectNow, selectWaiting, selectDeep, selectAhead, selectUnclear, selectCarried, ownDay, dayWords, byRank, BUCKETS, pillFor,
 } from '../js/core.js';
 
 const TODAY = '2026-12-22';
@@ -17,6 +17,7 @@ const task = (content, o = {}) => ({
   deadline: o.deadline ? { date: o.deadline } : null,
   duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
   at: o.at || null,
+  fixed: Boolean(o.fixed),
   parent_id: o.parent || null,
   checked: Boolean(o.checked),
   is_deleted: Boolean(o.deleted),
@@ -113,7 +114,7 @@ test('a subtask whose parent was finished does not vanish', () => {
 test('ranking: what is about to be lost, then what matters and is urgent, then people waiting, then carried', () => {
   const items = [
     task('Tidy notes', { day: TODAY }),
-    task('Carried a while', { day: addDays(TODAY, -4) }),
+    task('Carried a while', { day: addDays(TODAY, -4), fixed: true }),
     task('Reply to Dana', { day: TODAY }),
     task('Survey', { day: TODAY, deadline: TODAY }),
     task('Placed by Claude', { day: TODAY, at: { urgent: 85, impact: 85, focus: 30, act: 90, work: 90, weight: 40, sure: 85, on: TODAY } }),
@@ -131,9 +132,84 @@ test('ranking shows a reason, and a "Why now" comment from Claude wins', () => {
   assert.equal(rows.get(t.id).why, 'she books travel this week.');
   const plain = derive([t], TODAY).get(t.id);
   assert.equal(plain.reason, 'Someone is waiting on you');
-  const carried = derive([task('Old one', { day: addDays(TODAY, -5) })], TODAY).values().next().value;
+  const carried = derive([task('Old one', { day: addDays(TODAY, -5), fixed: true })], TODAY).values().next().value;
   assert.match(carried.reason, /Carried 5 days/);
-  assert.equal(reasonFor({ content: 'x', day: TODAY, rolled: 0 }, TODAY), 'Due today');
+  assert.equal(reasonFor({ content: 'x', day: TODAY, fixed: true, rolled: 0 }, TODAY), 'Due today');
+  assert.equal(reasonFor({ content: 'x', day: TODAY, rolled: 0 }, TODAY), 'Any time', '"Due" is kept for a day of their own');
+});
+
+test('only a day of their own can be carried: one the app picked is no promise', () => {
+  const past = addDays(TODAY, -5);
+  const items = [
+    task('Picked by the app', { day: past }),
+    task('Their day', { day: past, fixed: true }),
+    task('Their time', { day: `${past}T09:00:00` }),
+    task('Their repeat', { day: past, every: 'every week' }),
+    task('Same thing today', { day: TODAY }),
+    task('Picked, with a deadline gone', { day: past, deadline: addDays(TODAY, -1) }),
+  ];
+  const rows = derive(items, TODAY);
+  const by = (name) => [...rows.values()].find((r) => r.content === name);
+  const soft = by('Picked by the app');
+  assert.equal(soft.rolled, 0, 'a day nobody named cannot be late');
+  assert.equal(soft.bucket, 'now', 'it is there to be done from that day on');
+  assert.equal(soft.reason, 'Any time', 'and its line says nothing of a day that has gone');
+  assert.equal(soft.urgent, by('Same thing today').urgent, 'nor does it climb for it');
+  assert.equal(soft.score, by('Same thing today').score);
+  for (const name of ['Their day', 'Their time', 'Their repeat']) {
+    assert.equal(by(name).rolled, 5, `${name} is theirs, so it is carried`);
+    assert.match(by(name).reason, /Carried 5 days/);
+    assert.ok(by(name).urgent > soft.urgent, `${name} climbs`);
+  }
+  assert.deepEqual(selectCarried(rows).map((r) => r.content).sort(), ['Their day', 'Their repeat', 'Their time']);
+  assert.match(by('Picked, with a deadline gone').reason, /Hard deadline passed/, 'a real deadline still speaks');
+  assert.equal(by('Picked, with a deadline gone').rolled, 0);
+  assert.equal(ownDay({ fixed: true }), true);
+  assert.equal(ownDay({ time: '09:00' }), true);
+  assert.equal(ownDay({ recurring: true }), true);
+  assert.equal(ownDay({ day: past }), false);
+  assert.equal(reasonFor({ content: 'x', day: TODAY, fixed: true, rolled: 0 }, TODAY), 'Due today');
+  assert.equal(reasonFor({ content: 'x', day: addDays(TODAY, 2), fixed: true, rolled: 0 }, TODAY), `Due ${relativeDay(addDays(TODAY, 2), TODAY)}`);
+  assert.equal(reasonFor({ content: 'x', day: TODAY, rolled: 0 }, TODAY), 'Any time', 'on its day a picked task is already free');
+  assert.equal(reasonFor({ content: 'x', day: addDays(TODAY, 2), rolled: 0 }, TODAY), `Comes up ${relativeDay(addDays(TODAY, 2), TODAY)}`);
+});
+
+test('a day the app picked that has passed moves nothing: not the order, not the words', () => {
+  const old = addDays(TODAY, -9);
+  // The same in everything but the day and when they were added. Before, the older day went first.
+  const items = [
+    { ...task('Picked long ago', { day: old }), added_at: '2026-12-20T00:00:00Z' },
+    { ...task('Picked for today', { day: TODAY }), added_at: '2026-12-10T00:00:00Z' },
+  ];
+  const rows = derive(items, TODAY);
+  const by = (name) => [...rows.values()].find((r) => r.content === name);
+  assert.equal(by('Picked long ago').score, by('Picked for today').score, 'the passed day adds nothing to the score');
+  assert.equal(by('Picked long ago').rankDay, TODAY);
+  assert.deepEqual([...rows.values()].sort(byRank).map((r) => r.content), ['Picked for today', 'Picked long ago'], 'the tie goes to the one added first, not to the older day');
+  const own = derive([task('Their day', { day: old, fixed: true })], TODAY).values().next().value;
+  assert.equal(own.rankDay, old, 'a day of their own still counts as its day');
+
+  // Deep work: a weak task from long ago does not stand above a strong one for today.
+  const deep = derive([
+    task('Weak, picked long ago', { day: old, labels: ['work', 'deep'] }),
+    task('Strong, for today', { day: TODAY, labels: ['work', 'deep'], deadline: TODAY }),
+  ], TODAY);
+  assert.deepEqual(selectDeep(deep, 'all', TODAY).needsBlock.map((r) => r.content), ['Strong, for today', 'Weak, picked long ago']);
+
+  // A hard deadline far off still speaks, in place of "Any time".
+  const far = derive([task('Picked, deadline far off', { day: addDays(TODAY, -3), deadline: addDays(TODAY, 10) })], TODAY).values().next().value;
+  assert.match(far.reason, /^Hard deadline /);
+  assert.doesNotMatch(far.reason, /Any time/);
+
+  // In words: nothing about a day that is gone, unless the day was theirs.
+  assert.equal(dayWords({ day: old }, TODAY), 'any time');
+  assert.equal(dayWords({ day: old, fixed: true }, TODAY), relativeDay(old, TODAY));
+  assert.equal(dayWords({ day: TODAY }, TODAY), relativeDay(TODAY, TODAY));
+
+  // The day after they tapped "Today": the day was theirs, so now it is carried.
+  const tapped = derive([task('Tapped Today yesterday', { day: addDays(TODAY, -1), fixed: true })], TODAY).values().next().value;
+  assert.equal(tapped.rolled, 1);
+  assert.match(tapped.reason, /Carried from yesterday/);
 });
 
 test('work or personal: tags win, words are only a guess', () => {
@@ -185,16 +261,18 @@ test('deep work: a tag or a long duration, split by whether it has a block', () 
 });
 
 test('capture reads a day and a side from the end of the line', () => {
-  assert.deepEqual(parseCapture('call the bank tomorrow #p', TODAY, 'work'), { content: 'call the bank', area: 'personal', day: '2026-12-23' });
-  assert.deepEqual(parseCapture('  Nadia  ', TODAY, 'work'), { content: 'Nadia', area: 'work', day: TODAY });
-  assert.deepEqual(parseCapture('send deck #w next week', TODAY, 'personal'), { content: 'send deck', area: 'work', day: '2026-12-29' });
+  assert.deepEqual(parseCapture('call the bank tomorrow #p', TODAY, 'work'), { content: 'call the bank', area: 'personal', day: '2026-12-23', named: true });
+  assert.deepEqual(parseCapture('  Nadia  ', TODAY, 'work'), { content: 'Nadia', area: 'work', day: TODAY, named: false });
+  assert.deepEqual(parseCapture('send deck #w next week', TODAY, 'personal'), { content: 'send deck', area: 'work', day: '2026-12-29', named: true });
+  assert.deepEqual(parseCapture('call the bank today', TODAY, 'work'), { content: 'call the bank', area: 'work', day: TODAY, named: true }, 'today, typed, is a day they named');
   assert.equal(parseCapture('Vitamin p', TODAY, 'personal').content, 'Vitamin p');
 });
 
 test('welcome back appears only after a real gap and reports what moved', () => {
   const items = [
     task('New while away', { day: TODAY, added: '2026-12-20T05:00:00Z' }),
-    task('Carried', { day: addDays(TODAY, -2) }),
+    task('Carried', { day: addDays(TODAY, -2), fixed: true }),
+    task('Picked by the app', { day: addDays(TODAY, -2) }),
     task('Deadline soon', { day: addDays(TODAY, 2), deadline: addDays(TODAY, 3) }),
     task('Waiting', { day: TODAY, labels: ['waiting'] }),
   ];

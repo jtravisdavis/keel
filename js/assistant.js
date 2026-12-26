@@ -8,7 +8,7 @@
 
 import {
   LABEL, dayString, parseDay, addDays, diffDays, parseDue, dueFor, weekdayName, shortDate, formatMinutes,
-  durationMinutes, ALONE,
+  durationMinutes, ALONE, ownDay,
 } from './core.js';
 import { cleanRepeat, firstRepeat } from './repeat.js';
 import { AXES, BY_HAND, clamp, reclock } from './space.js';
@@ -33,6 +33,7 @@ How to work
 
 What the fields mean in this app
 - day: the day the task comes up to be worked on. A deadline is different: the day it must be finished by.
+- own day: in the list, a day the person chose, or one with a time or a repeat. Any other day was picked by the app to say from when the task comes up. When such a day has passed, the task is not late and nothing was missed, so do not call it late, overdue or carried over.
 - waiting: the person has done their part and is waiting on someone else. The day is then the day to check for a reply. When they do not say when to check, set the day to three days from today.
 - deep: work that needs a block of time. A task of 45 minutes or more counts as deep on its own.
 - impact and urgent: how much the task matters and how soon it has to happen, each from 0 to 100. The app works out the order from these two. When they want something first, raise both to 90 or more. When they say it matters more or less, or can wait, move the one they mean clearly above or below where it is, measured against the other tasks.
@@ -103,6 +104,7 @@ export const TOOLS = [
       properties: {
         title: text('The task, short and starting with a verb.'),
         day: text('The day it comes up, as YYYY-MM-DD. Use today when the person gives no day. "none" adds it with no date.'),
+        own_day: { type: 'boolean', description: 'True when the person named the day, today included. False when you chose it for them.' },
         time: maybe('string', 'A start time as HH:MM on the 24 hour clock, or null.'),
         repeat: text('How it repeats, such as "every monday". Empty when it does not repeat.'),
         side: { type: 'string', enum: ['work', 'personal'] },
@@ -114,7 +116,7 @@ export const TOOLS = [
         step: text('The first small act that gets it moving, such as "Open the lease and find the end date". Empty when the task is one small act already.'),
         bundle: text('The bundle it belongs to, as named in the list. Empty when it stands on its own.'),
       },
-      required: ['title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'step', 'bundle'],
+      required: ['title', 'day', 'own_day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'step', 'bundle'],
       additionalProperties: false,
     },
   },
@@ -139,7 +141,7 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
   });
   const lines = list.map((row) => {
     const bits = [ids.get(row.id), oneLine(row.content), `${row.area}${row.areaGuessed ? '?' : ''}`];
-    if (row.day) bits.push(`day ${row.day}${row.time ? ` ${row.time}` : ''}`);
+    if (row.day) bits.push(`${ownDay(row) ? 'own day' : 'day'} ${row.day}${row.time ? ` ${row.time}` : ''}`);
     else bits.push(row.parentId && ids.has(row.parentId) ? 'no date of its own' : 'no date');
     if (row.recurring) bits.push(`repeats "${row.dueString}"`);
     if (row.waiting) bits.push(row.waitingGuessed ? 'looks like waiting' : 'waiting');
@@ -233,8 +235,9 @@ function readEdit(step, item, input, today) {
     }
     if (day !== cur.day || time !== cur.time || repeat != null) {
       args.due = day ? dueFor(item, day, time, repeat) : null;
-      // A day they choose is kept: the task is not offered before it. What repeats keeps to its days anyway.
-      const fixed = Boolean(day) && day > today;
+      // A day they choose is theirs, today included: the task is not offered before it, and it is carried if the day passes.
+      // What repeats keeps to its days anyway.
+      const fixed = Boolean(day) && (input.day != null || day > today);
       if (day !== cur.day && !recurring && !repeat && fixed !== Boolean(item.fixed)) args.fixed = fixed;
       if (repeat) lines.push(`Repeats ${repeat}`);
       else if (repeat === '' && day) lines.push('Stop repeating');
@@ -397,7 +400,7 @@ function readAdd(step, input, today) {
     ok: true,
     title,
     lines,
-    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null, fixed: Boolean(day && day > today), step: first, bundle },
+    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null, fixed: Boolean(day) && (input.own_day === true || day > today), step: first, bundle },
   };
 }
 

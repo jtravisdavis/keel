@@ -23,7 +23,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 | Deadline | The day it must be finished, when there is one. |
 | Minutes | How long it takes. |
 | Labels | `waiting`, `deep`, `thought`, `claude`, separated by commas. |
-| Fixed day | `yes` when the person chose the day in Due themselves. The app then never offers the task before it. Leave it empty for a day you worked out. |
+| Fixed day | `yes` when the person chose the day in Due themselves, today included. The app then never offers the task before it, and it is the only kind of day the app calls carried over when it passes (a time or a repeat counts too). Leave it empty for a day you worked out: such a day says from when the task comes up, and is never late. |
 | First step | The small act that begins it, in a few words: `Open last year's report`. Leave it empty when the title already is one. `?` means a step was just done and the app will ask Claude for the next one. |
 | Step minutes | How long that first step takes. |
 | Bundle | A name shared by tasks that belong together, spelled the same on each. `-` means the person took it out of a bundle: never fill it in again. |

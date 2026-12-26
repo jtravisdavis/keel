@@ -29,8 +29,10 @@ test('Claude is shown every open task once, with a short ref instead of its id',
   assert.equal(l.refs.size, ITEMS.length);
   assert.ok(!/A1|B2|C3|D4|E5/.test(l.text), 'long ids stay out of the text');
   const line = (id) => l.text.split('\n').find((x) => x.startsWith(`${l.ids.get(id)} |`));
-  assert.match(line('B2'), /Write the donor update \| work \| day 2026-12-23 09:30 \| deep \| 60 min \| impact 82, urgent 70 \| note: Draft is in Docs/);
-  assert.match(line('C3'), /repeats "every mon"/);
+  assert.match(line('B2'), /Write the donor update \| work \| own day 2026-12-23 09:30 \| deep \| 60 min \| impact 82, urgent 70 \| note: Draft is in Docs/);
+  assert.match(line('A1'), /Call the dentist \| personal\?? \| day 2026-12-22/, 'a day the app picked is a plain day');
+  assert.match(line('C3'), /\| own day 2026-12-28 \| repeats "every mon"/, 'a repeat keeps to its day');
+  assert.match(INSTRUCTIONS, /own day: .*do not call it late, overdue or carried over/);
   assert.match(line('D4'), /waiting \| deadline 2026-12-31/);
   assert.match(line('E5'), /no date/);
   assert.match(l.text, /Days: Tue 2026-12-22 \(today\), Wed 2026-12-23 \(tomorrow\), Thu 2026-12-24/);
@@ -61,6 +63,10 @@ test('moving a task keeps its time, and a repeating task keeps its rule', () => 
   assert.deepEqual(moved.args, { due: { date: '2026-12-25T09:30:00' }, fixed: true }, 'a day they chose is kept, not offered before');
   assert.deepEqual(moved.lines, ['Day: tomorrow, Wed Dec 23 at 09:30 → Fri Dec 25 at 09:30']);
   assert.deepEqual(resolveEdit(item('B2'), moved), { args: { due: { date: '2026-12-25T09:30:00' }, fixed: true }, before: { due: { date: '2026-12-23T09:30:00' }, fixed: false } });
+  // "Move it to today" is a day they chose too: it is kept as theirs, so it is carried if today passes.
+  const toToday = edit('B2', { day: TODAY });
+  assert.equal(toToday.ok, true);
+  assert.equal(toToday.args.fixed, true, 'today, asked for, is their own day');
 
   assert.deepEqual(sent('C3', { day: '2026-12-29' }), { due: { date: '2026-12-29', string: 'every mon', is_recurring: true } });
 
@@ -179,6 +185,14 @@ test('finishing, dropping and adding are described in plain words', () => {
   assert.equal(add.ok, true);
   assert.deepEqual(add.add, { content: 'Email Sarah the report', description: 'Use the Q4 numbers', labels: ['work', 'deep'], day: '2026-12-23', time: '10:00', repeat: '', minutes: 45, deadline: '2026-12-24', fixed: true, step: 'Open the draft', bundle: 'Year end' });
   assert.deepEqual(add.lines, ['tomorrow, Wed Dec 23 at 10:00, Work, needs a block of time, 45 min', 'Deadline: Thu Dec 24', 'First step: Open the draft', 'Put with Year end', 'Note: Use the Q4 numbers']);
+
+  // Today is theirs only when they named it. When Claude fills in today, the app picked the day.
+  const base = { time: null, repeat: '', side: 'work', waiting: false, deep: false, minutes: null, deadline: null, note: null, step: '', bundle: '' };
+  assert.equal(readStep({ id: 'g', name: 'add_task', input: { ...base, title: 'Call the bank', day: TODAY, own_day: true } }, ctx).add.fixed, true);
+  assert.equal(readStep({ id: 'h', name: 'add_task', input: { ...base, title: 'Sort the shelf', day: TODAY, own_day: false } }, ctx).add.fixed, false);
+  assert.equal(readStep({ id: 'i', name: 'add_task', input: { ...base, title: 'No day at all', day: 'none', own_day: true } }, ctx).add.fixed, false);
+  const addTool = TOOLS.find((t) => t.name === 'add_task').input_schema;
+  assert.ok(addTool.required.includes('own_day') && addTool.properties.own_day.type === 'boolean');
 
   const bare = readStep({ id: 'e', name: 'add_task', input: { title: 'Buy stamps', day: 'none', time: '09:00', repeat: '', side: 'personal', waiting: false, deep: false, minutes: null, deadline: null, note: null } }, ctx);
   assert.deepEqual(bare.add, { content: 'Buy stamps', description: '', labels: ['personal'], day: null, time: null, repeat: '', minutes: 0, deadline: null, fixed: false, step: '', bundle: '' });

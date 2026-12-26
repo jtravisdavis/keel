@@ -294,7 +294,10 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
   for (const row of rows.values()) if (row.bundle && row.bundle.size < 2) row.bundle = null;
 
   for (const row of rows.values()) {
-    row.rolled = row.day && row.day < today ? diffDays(today, row.day) : 0;
+    // Only a day of their own can be carried. One the app picked is no promise: it says from when, not by when.
+    row.rolled = row.day && row.day < today && ownDay(row) ? diffDays(today, row.day) : 0;
+    // For the order too: a day the app picked that has passed counts as today, so it cannot put a task ahead.
+    row.rankDay = row.day && row.day < today && !ownDay(row) ? today : row.day;
     row.bucket = bucketOf(row, rows, today);
     place(row, rows, today);
     row.reason = reasonFor(row, today);
@@ -322,6 +325,12 @@ function bucketOf(row, rows, today) {
 }
 
 // ---------- ranking, with the reason shown to the user ----------
+
+/** Whether the day on a task is the person's own: one they chose, a time, or a repeat. Any other day the app picked. */
+export const ownDay = (row) => Boolean(row.fixed || row.time || row.recurring);
+
+/** A task's day in words. A day the app picked that has passed says nothing about when: "any time". */
+export const dayWords = (row, today) => (row.day && row.day < today && !ownDay(row) ? 'any time' : relativeDay(row.day, today));
 
 /**
  * The step inside a task that comes next, or null: the innermost one, so that nothing is finished along with it
@@ -391,12 +400,20 @@ export function reasonFor(row, today) {
 
   reasons.sort((a, b) => b.weight - a.weight);
   if (reasons[0]) return reasons[0].text;
+  // A day the app picked says from when, not by when: once it has come the task can be done any time.
+  // "Due" is kept for a day of their own. A hard deadline still speaks.
+  if (row.day && !ownDay(row)) {
+    if (row.day > today) return `Comes up ${relativeDay(row.day, today)}`;
+    return row.deadline ? `Hard deadline ${shortDate(row.deadline)}` : 'Any time';
+  }
   return row.day === today ? 'Due today' : row.day ? `Due ${relativeDay(row.day, today)}` : 'No date yet';
 }
 
 export function byRank(a, b) {
   if (b.score !== a.score) return b.score - a.score;
-  if ((a.day || '') !== (b.day || '')) return (a.day || '9999').localeCompare(b.day || '9999');
+  const da = a.rankDay || a.day || '9999';
+  const db = b.rankDay || b.day || '9999';
+  if (da !== db) return da.localeCompare(db);
   if ((a.time || '') !== (b.time || '')) return (a.time || '99').localeCompare(b.time || '99');
   return String(a.addedAt || '').localeCompare(String(b.addedAt || ''));
 }
@@ -455,7 +472,7 @@ export function selectThoughts(rows, mode, today) {
 
 export function selectDeep(rows, mode, today) {
   const all = [...rows.values()].filter((r) => r.deep && !r.thought && shown(r) && r.bucket !== 'unclear' && r.bucket !== 'waiting' && inMode(r, mode));
-  const sort = (a, b) => (a.day || '').localeCompare(b.day || '') || byRank(a, b);
+  const sort = (a, b) => (a.rankDay || a.day || '').localeCompare(b.rankDay || b.day || '') || byRank(a, b);
   return {
     needsBlock: all.filter((r) => r.day <= today && !(r.day === today && r.time)).sort(sort),
     blockedToday: all.filter((r) => r.day === today && r.time).sort(sort),
@@ -588,6 +605,7 @@ export function parseCapture(text, today, fallbackArea) {
   let content = text.trim().replace(/\s+/g, ' ');
   let area = null;
   let day = today;
+  let named = false; // whether they typed the day themselves, today included
   let m = content.match(/\s[#@](w|work|p|personal)$/i);
   if (m) {
     area = m[1].toLowerCase().startsWith('w') ? 'work' : 'personal';
@@ -597,6 +615,7 @@ export function parseCapture(text, today, fallbackArea) {
   if (m) {
     const word = m[1].toLowerCase();
     day = word === 'today' ? today : word === 'next week' ? addDays(today, 7) : addDays(today, 1);
+    named = true;
     content = content.slice(0, m.index).trim();
   }
   if (!area) {
@@ -606,5 +625,5 @@ export function parseCapture(text, today, fallbackArea) {
       content = content.slice(0, m2.index).trim();
     }
   }
-  return { content, area: area || fallbackArea, day };
+  return { content, area: area || fallbackArea, day, named };
 }

@@ -136,7 +136,7 @@ const START = {
   step: text('The first small act. Empty when the task is one small act already, or has steps of its own.'),
   step_minutes: { type: 'integer', description: 'How long that first act takes, in minutes. 0 when there is none.' },
   bundle: text('The name of the undertaking it is a piece of. Empty when it stands on its own.'),
-  fixed_day: { type: 'boolean', description: 'True when it belongs on its day and not before.' },
+  fixed_day: { type: 'boolean', description: 'True when they named the day, today included, or when it cannot be done before that day. False when you picked the day.' },
 };
 
 export const PLACE_SCHEMA = shape({
@@ -462,7 +462,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
       description: short ? '' : words,
       labels: [parsed.area],
       day: parsed.day,
-      fixed: parsed.day > today,
+      fixed: parsed.named, // a day they typed is theirs, today included
     });
     const entry = { id: taskId, owner: me, taskId, said: words, via, side: marked, at: Date.now(), state: 'new', mark: mark(store.item(taskId)) };
     entries.push(entry);
@@ -892,7 +892,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     } else if (patch.thought === false) {
       labels = labels.filter((l) => l !== LABEL.thought);
     }
-    if (patch.day) Object.assign(args, { due: dueFor(item, patch.day), fixed: patch.day > today }); // their day, so it is not offered before
+    if (patch.day) Object.assign(args, { due: dueFor(item, patch.day), fixed: true }); // their day, today included: not offered before, and carried if it passes
     if (labels.join() !== (item.labels || []).join()) args.labels = labels;
     if (Object.keys(args).length) store.update(item.id, args, `Correct "${item.content}"`);
   }

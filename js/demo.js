@@ -41,8 +41,8 @@ function fixtures() {
   // work, due now
   task('Reply to Dana about meeting in Lisbon (Mar 4 to 7)', { day: 0, labels: ['work'], added: -3, why: 'Dana asked three days ago and is booking travel this week.', step: 'Check your calendar for Mar 4 to 7', stepMinutes: 3, at: { urgent: 84, impact: 72, loss: 55, clock: 'slope' } });
   task('Fill in the mid-year survey', { day: 0, deadline: 2, labels: ['work'], minutes: 15, added: -2 });
-  task('Message Priya to confirm the start date for the new hire', { day: -1, labels: ['work'], added: -4 });
-  task('Send the venue shortlist to the planning team', { day: -4, labels: ['work'], added: -9, bundle: 'March gathering', step: 'Pick the three best venues' });
+  task('Message Priya to confirm the start date for the new hire', { day: -1, fixed: true, labels: ['work'], added: -4 });
+  task('Send the venue shortlist to the planning team', { day: -4, fixed: true, labels: ['work'], added: -9, bundle: 'March gathering', step: 'Pick the three best venues' });
   task('RSVP to the regional leads lunch', { day: 0, labels: ['work'], minutes: 5 });
   task('Email Marco the chapter link', { day: 0, labels: ['work'], minutes: 5, description: 'Draft is ready. Link: [the chapter](https://example.org/chapter)' });
   task('Book flights for the March gathering', { day: 0, labels: ['work'], bundle: 'March gathering', step: 'Look up morning flights for Mar 8', stepMinutes: 5, description: 'Dates are fixed: Mar 8 to 12. Morning flight if possible.' });
@@ -60,7 +60,7 @@ function fixtures() {
 
   // personal
   task('Pay rent', { day: 0, every: 'every 22nd', labels: ['personal'] });
-  task('Book a dentist appointment', { day: -2, labels: ['personal'], added: -12, step: 'Find the dentist’s number', stepMinutes: 2 });
+  task('Book a dentist appointment', { day: -2, fixed: true, labels: ['personal'], added: -12, step: 'Find the dentist’s number', stepMinutes: 2 });
   task('Review last month of finances', { day: 0, every: 'every month', labels: ['personal'], minutes: 30 });
   const bday = task("Alex's birthday", { day: 40, every: 'every year', labels: ['personal'] });
   task('Vinyl record', { parent: bday.id });

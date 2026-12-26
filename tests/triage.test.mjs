@@ -474,6 +474,7 @@ test('a correction by hand changes the task at once and becomes one lesson in pl
   sorter.fix(entry.id, id, { urgent: 74 });
   sorter.fix(entry.id, id, { day: TODAY });
   const t = store.item(id);
+  assert.equal(t.fixed, true, 'today, picked on the receipt, is their own day');
   assert.deepEqual([t.labels.join(), t.at.impact, t.at.urgent, t.at.work, t.at.sure, t.due.date], ['personal', 88, 74, 15, 95, TODAY]);
   assert.equal(sorter.learnFrom(entry.id, id), '“call sam” is personal, not work, and matters more than it was put (impact 88, not 37), and is more urgent than it was put (74, not 41), and belongs 5 days sooner than it was put (today).');
   assert.equal(sorter.learnFrom(entry.id, id), null, 'closing again teaches nothing twice');
@@ -512,11 +513,22 @@ test('without a key the thought is saved the simple way, and is sorted once a ke
   await done();
   assert.equal(store.items[0].content, 'buy lamp');
   assert.equal(store.items[0].due.date, day(1));
+  assert.equal(Boolean(store.items[0].fixed), true, 'a day they typed is their own');
   assert.equal(sorter.waiting.length, 1);
   assistant.hasKey = true;
   sorter.resume();
   await done();
   assert.equal(store.items[0].content, 'Buy a lamp');
+});
+
+test('without a key, today typed is their own day, and a day the app fills in is not', async () => {
+  const { sorter, store, done } = setup([], [], { hasKey: false });
+  sorter.capture('call the bank today');
+  sorter.capture('water the plants');
+  await done();
+  const saved = (name) => store.items.find((t) => t.content === name);
+  assert.deepEqual([saved('call the bank').due.date, Boolean(saved('call the bank').fixed)], [day(0), true]);
+  assert.deepEqual([saved('water the plants').due.date, Boolean(saved('water the plants').fixed)], [day(0), false]);
 });
 
 test('a thought the person has already dealt with by hand is left alone', async () => {

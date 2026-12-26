@@ -515,6 +515,100 @@ test('waiting, deep work and work or personal are saved with the task', async ()
   await ctx.close();
 });
 
+test('a day the app picked cannot be carried: only their own day, a time or a repeat can', async () => {
+  const api = fakeSheet();
+  api.add('Picked A', { day: day(-5), labels: ['work'] });
+  api.add('Picked B', { day: day(-4), labels: ['work'] });
+  api.add('Picked C', { day: day(-3), labels: ['work'] });
+  const { ctx, page, errors } = await open(api);
+  const said = async () => page.locator('body').innerText();
+  assert.equal(await page.locator('[data-act="sweep"][data-kind="carried"]').count(), 0, 'no line asks to sort them');
+  let text = await said();
+  assert.doesNotMatch(text, /Carried|carried over|passed (its|their) date|Due (last|yesterday)/i, 'nothing on Now speaks of a day that has gone');
+  assert.match(text, /Picked A/, 'and each is still there to be done');
+  assert.match(text, /Any time/);
+  await page.click('.tab[data-view="ledger"]');
+  await settle(page);
+  text = await said();
+  assert.doesNotMatch(text, /Carried|carried over|passed (its|their) date|last (Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day|yesterday/i, 'nor does the Ledger, in any of its lines');
+  assert.match(await page.locator('[data-row]').filter({ hasText: 'Picked A' }).first().innerText(), /Any time/);
+  assert.match(await page.locator('.statement .big').innerText(), /^3$/, 'all three are counted');
+  // Back after four days: the summary of what moved does not count them either.
+  await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
+  await page.reload();
+  await page.click('.home-list');
+  await page.waitForSelector('.tabs');
+  await settle(page);
+  assert.doesNotMatch(await said(), /passed (its|their) date|carried over/i);
+  assert.equal(await page.locator('[data-act="away"]').count(), 0, 'with nothing to report, no "Away" line offers to show what moved');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // "Today", tapped on a task whose day the app picked, makes that day their own.
+  const pick = fakeSheet();
+  const p1 = pick.add('Picked D', { day: day(-2), labels: ['work'] });
+  pick.add('Other', { day: day(0), labels: ['work'] });
+  pick.add('Third', { day: day(0), labels: ['work'] });
+  pick.add('Fourth', { day: day(0), labels: ['work'] });
+  const third = await open(pick);
+  if (!(await third.page.locator(`[data-row="${p1.id}"] .title`).count())) await third.page.click('[data-act="rest"]');
+  await third.page.click(`[data-row="${p1.id}"] .title`);
+  await third.page.click(`[data-row="${p1.id}"] .detail [data-act="move"][data-days="0"]`);
+  await settle(third.page);
+  assert.equal(p1.due.date, day(0));
+  assert.equal(pick.rows().get(p1.id).fixed, true, 'a day they picked is kept as their own');
+  // "Waiting on someone": the app picks the day to check, so the day stops being theirs. Undo gives it back.
+  await third.page.click(`[data-row="${p1.id}"] .detail [data-act="waiting"]`);
+  await settle(third.page);
+  assert.deepEqual([p1.due.date, pick.rows().get(p1.id).fixed], [day(3), false], 'a day the app picks is not a day of their own');
+  await third.page.click('[data-act="undo"]');
+  await settle(third.page);
+  assert.deepEqual([p1.due.date, pick.rows().get(p1.id).fixed], [day(0), true], 'Undo puts their day back');
+  assert.deepEqual(third.errors, []);
+  await third.ctx.close();
+
+  // Their own days, the same three days back: these are carried, as before.
+  const own = fakeSheet();
+  own.add('Named A', { day: day(-5), labels: ['work'], fixed: true });
+  own.add('Timed B', { day: `${day(-4)}T09:00:00`, labels: ['work'] });
+  own.add('Repeats C', { day: day(-3), labels: ['work'], every: 'every month' });
+  const second = await open(own);
+  assert.match(await second.page.locator('[data-act="sweep"][data-kind="carried"]').innerText(), /3 tasks carried over/);
+  // And after four days away, the summary of what moved counts exactly these.
+  await second.ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
+  await second.page.reload();
+  await second.page.click('.home-list');
+  await second.page.waitForSelector('[data-act="away"]');
+  await second.page.click('[data-act="away"]');
+  assert.match(await second.page.locator('.overlay-inner').innerText(), /3 tasks passed their date/);
+  assert.deepEqual(second.errors, []);
+  await second.ctx.close();
+});
+
+test('a nudge and a thought made a task: the app\'s day is not theirs, "for today" is, and Undo puts both back', async () => {
+  const api = fakeSheet();
+  const w = api.add('Waiting on Lee for the figures', { day: day(0), labels: ['work', 'waiting'], fixed: true });
+  const idea = api.add('Idea: a shelf by the door', { day: day(20), labels: ['personal', 'thought'] });
+  const { ctx, page, errors } = await open(api);
+  await page.click('.tab[data-view="waiting"]');
+  await page.click('[data-act="nudged"]');
+  await settle(page);
+  assert.deepEqual([w.due.date, api.rows().get(w.id).fixed], [day(3), false], 'the next check is a day the app picked');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([w.due.date, api.rows().get(w.id).fixed], [day(0), true], 'Undo gives their day back');
+  await page.click('.tab[data-view="ahead"]');
+  await page.click(`[data-row="${idea.id}"] [data-act="toggle"]`);
+  await page.click(`[data-row="${idea.id}"] .detail [data-act="make-task"]`);
+  await settle(page);
+  assert.deepEqual([idea.due.date, idea.labels.includes('thought'), api.rows().get(idea.id).fixed], [day(0), false, true], '"a task for today" names the day');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([idea.due.date, idea.labels.includes('thought'), api.rows().get(idea.id).fixed], [day(20), true, false], 'Undo makes it a thought again, with its old day');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('dropping keeps the task in the sheet as dropped, and can be undone', async () => {
   const api = fakeSheet();
   const t = api.add('Maybe never', { day: day(-6), labels: ['work'] });
@@ -535,9 +629,10 @@ test('dropping keeps the task in the sheet as dropped, and can be undone', async
 
 test('carried tasks are sorted one at a time and nothing is shown in red', async () => {
   const api = fakeSheet();
-  const a = api.add('Old A', { day: day(-5), labels: ['work'] });
-  const b = api.add('Old B', { day: day(-4), labels: ['work'] });
-  const c = api.add('Old C', { day: day(-3), labels: ['work'] });
+  const a = api.add('Old A', { day: day(-5), labels: ['work'], fixed: true });
+  const b = api.add('Old B', { day: day(-4), labels: ['work'], fixed: true });
+  const c = api.add('Old C', { day: day(-3), labels: ['work'], fixed: true });
+  const d = api.add('Old D', { day: day(-2), labels: ['work'], fixed: true });
   const { ctx, page } = await open(api);
   await page.click('[data-act="sweep"][data-kind="carried"]');
   await page.waitForTimeout(400);
@@ -546,10 +641,14 @@ test('carried tasks are sorted one at a time and nothing is shown in red', async
   await page.click('[data-do="week"]');
   await page.waitForTimeout(400);
   await page.click('[data-do="today"]');
+  await page.waitForTimeout(400);
+  await page.click('[data-do="waiting"]');
   await settle(page);
   assert.equal(a.due.date, day(1));
   assert.equal(b.due.date, day(7));
   assert.equal(c.due.date, day(0));
+  assert.equal(api.rows().get(c.id).fixed, true, 'today, picked by them, is a day of their own');
+  assert.deepEqual([d.due.date, d.labels.includes('waiting'), api.rows().get(d.id).fixed], [day(3), true, false], 'the day to check is picked by the app, so it is not their own');
   assert.match(await page.locator('.over-title').innerText(), /All sorted/);
   await page.click('[data-act="sweep-close"]');
   const reds = await page.evaluate(() => [...document.querySelectorAll('*')].filter((el) => {
@@ -584,7 +683,7 @@ test('a burst walks through tasks one at a time and records what was done', asyn
 
 test('welcome back shows after days away and says nothing was lost', async () => {
   const api = fakeSheet();
-  api.add('Carried', { day: day(-2), labels: ['work'] });
+  api.add('Carried', { day: day(-2), labels: ['work'], fixed: true });
   const { ctx, page } = await open(api);
   // Leaving the page stamps the time, so set the old stamp as the next page starts.
   await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
@@ -875,9 +974,9 @@ test('a double tap on "Done, next" in a burst finishes one task, not two', async
 
 test('a double tap on "Drop it" in a sweep drops one task, not two', async () => {
   const api = fakeSheet();
-  const a = api.add('Old A', { day: day(-5), labels: ['work'] });
-  const b = api.add('Old B', { day: day(-4), labels: ['work'] });
-  api.add('Old C', { day: day(-3), labels: ['work'] });
+  const a = api.add('Old A', { day: day(-5), labels: ['work'], fixed: true });
+  const b = api.add('Old B', { day: day(-4), labels: ['work'], fixed: true });
+  api.add('Old C', { day: day(-3), labels: ['work'], fixed: true });
   const { ctx, page } = await open(api);
   await page.click('[data-act="sweep"][data-kind="carried"]');
   await page.waitForTimeout(400);
@@ -892,7 +991,7 @@ test('a double tap on "Drop it" in a sweep drops one task, not two', async () =>
 
 test('welcome back waits for a sync that worked before it says nothing was lost', async () => {
   const api = fakeSheet();
-  api.add('Carried', { day: day(-2), labels: ['work'] });
+  api.add('Carried', { day: day(-2), labels: ['work'], fixed: true });
   const { ctx, page } = await open(api);
   await ctx.addInitScript(() => localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString()));
   // While away two tasks were added on the phone. Then the first sync back fails.
@@ -921,9 +1020,9 @@ test('welcome back waits for a sync that worked before it says nothing was lost'
 test('a double tap on the button that opens a sweep or a burst changes no task', async () => {
   for (const width of [390, 820, 1280]) {
     const api = fakeSheet();
-    api.add('Old A', { day: day(-5), labels: ['work'] });
-    api.add('Old B', { day: day(-4), labels: ['work'] });
-    api.add('Old C', { day: day(-3), labels: ['work'] });
+    api.add('Old A', { day: day(-5), labels: ['work'], fixed: true });
+    api.add('Old B', { day: day(-4), labels: ['work'], fixed: true });
+    api.add('Old C', { day: day(-3), labels: ['work'], fixed: true });
     api.add('Today D', { day: day(0), labels: ['work'], every: 'every month' });
     const { ctx, page } = await open(api);
     await page.setViewportSize({ width, height: 900 });
@@ -1141,7 +1240,7 @@ test('a double tap on "Start a burst" changes no task at any screen size', async
 
 // Back after four days, with a first sync that cannot work. Returns once the warning is on the screen.
 async function backAfterFourDays(api, breakIt) {
-  api.add('Carried', { day: day(-2), labels: ['work'] });
+  api.add('Carried', { day: day(-2), labels: ['work'], fixed: true });
   const { ctx, page } = await open(api);
   await ctx.addInitScript(() => {
     localStorage.setItem('keel.lastOpen', new Date(Date.now() - 4 * 86400000).toISOString());
@@ -2473,6 +2572,7 @@ test('a thought comes back on its day, one at a time, to become a task, wait lon
   const made = [a, b, c].filter((t) => !t.checked && !t.labels.includes('thought'));
   const kept = [a, b, c].filter((t) => !t.checked && t.labels.includes('thought'));
   assert.deepEqual(made.map((t) => t.due.date), [day(0)]);
+  assert.equal(api.rows().get(made[0].id).fixed, true, '"a task for today" names the day, so today is their own');
   assert.deepEqual(kept.map((t) => t.due.date), [day(30)]);
   assert.equal([a, b, c].filter((t) => t.checked && t.labels.includes('dropped')).length, 1);
   assert.deepEqual(errors, []);
