@@ -15,6 +15,7 @@ import { ALONE, FIND, LABEL, addDays, diffDays, dayString, parseDay, dueFor, par
 import { AXES, BY_HAND, CLOCKS, DEEP_FROM, THOUGHT_BELOW, WORK_FROM, clamp, reclock, tideOf } from './space.js';
 import { describeTasks } from './assistant.js';
 import { cleanRepeat } from './repeat.js';
+import { SMALLER_SCHEMA, readSmaller, smallerRequest } from './one.js';
 
 const KEY = 'keel.sort.v1';
 const KEEP_DAYS = 14;
@@ -647,6 +648,13 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     }
   }
 
+  /** A smaller first act for what is on the screen, or '' when Claude had nothing better. Throws like any request. */
+  async function smaller(face, { task, notes, signal } = {}) {
+    const did = face.did || [];
+    const { system, text: words } = smallerRequest({ task, step: face.text, notes, did });
+    return readSmaller(await assistant.answer({ system, text: words, schema: SMALLER_SCHEMA, effort: 'low', signal }), [face.text, ...did]);
+  }
+
   /** Sort what is waiting, one thought at a time, so each one is judged with the last already in place. */
   async function run() {
     going = true;
@@ -920,6 +928,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     capture,
     run,
     findStep,
+    smaller,
     /** Tasks still without a place, and why, for the Ledger. */
     get unplaced() {
       const log = placeLog();

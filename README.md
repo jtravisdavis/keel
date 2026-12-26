@@ -8,7 +8,8 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone a swipe to either side leads to Now, the same way again leads on through the lists, and the other way leads back. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. |
+| The one thing | One step in big letters on an empty page, and nothing else. It comes only when you ask: see below. |
 | Now | One card: the next thing to do, with its first step in big letters. “Show everything for today” shows the list in its place: the top 3, each with the reason it ranks there, deep work, and what else is due. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |
@@ -97,7 +98,7 @@ The browser tests need Playwright with Chromium. There is no build step: the fil
 
 1. The words are saved to the list at once, as an ordinary task.
 2. Claude reads them against every open task and everything it has learned about you, and works out: how many separate things there are; whether each is a task, a thought for later, or a change to something already on the list; where it sits on six scales, by comparing it with what is there; whether it takes several steps; the small act that begins it; which bundle it belongs to, if any; the day it should come up, given how full the days are; whether it repeats; and whether it is on the list already.
-3. The app checks the answer, files it, and shows one line for each thing: where it went and why. "Change" puts it right and "Undo the sorting" puts back what you typed.
+3. The app checks the answer, files it, and shows one line for each thing: where it went and why. "Change" puts it right. In there, "Undo the sorting" puts back what you typed.
 4. When two readings would send it to clearly different places, a question pops up with two to four answers to tap. "You decide" files the best guess.
 
 ### Where a thought sits
@@ -112,13 +113,23 @@ With the point go two things about waiting. **Loss** is how much is lost if it i
 
 The order is called Tideline. What a task is worth and what waiting would cost pull it in; how hard it is to start holds it back, and there only its first step counts, not the size of the whole job. Something small does not win by being loud, but a quick thing that nags moves up a little, so it can be let go of. The top 3 on Now are the first three in that order. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, with a first step and a bundle where they fit, up to 25 in one request. The Ledger says how many are still waiting for that, and why. The arithmetic is in `js/space.js`.
 
+### The one thing
+
+Home never shows a task by itself. There are three ways to ask for one:
+
+- Type or say “What now?”, or ask the page its own question back: “Làm gì?”. At the end of a thought, “that’s all, what now?” saves the thought first. “That’s all” alone is answered with “It’s all kept.”
+- Tap “Show me one step”, the line that appears under a thought once it is saved. While you write or talk it is gone, with everything else under the box. When it was there on 10 days in a row without a tap it stays away; Ledger has a switch for it.
+- Swipe, away from the side where the lists are.
+
+What comes up is the next step alone: no list, no count, not even the name of the task, which is one tap on the words away. **Làm gì?** at the top is the way to a new thought. **Smaller** asks Claude for a smaller way in, for today and on this device only; without Claude it says to do two minutes and stop. When the small bit is done, Smaller goes on from there the next time. **Done** finishes the step, and “All of it is done” in the message closes the task. **Done** and **Not now** lead back to the empty page, never to another task. The step never changes into another one while you look at it. Asked again, the page shows the same step until it is done or put aside. The page is hidden the moment the app is put away and is never what the app opens with. The rules are in `js/one.js`.
+
 ### The card
 
-The card is on Now, one tap from Home, and only there: it is offered when you ask for it. It shows one task, the first in the order that can be done now. The rules are in `js/card.js`.
+The card on Now shows the same thing, with the task it belongs to. It is the first in the order that can be done now. The rules are in `js/card.js`.
 
 - It looks up to 7 days ahead, and further for something about to be lost. It never offers a task before a day you chose yourself, before its time, or ahead of a repeat. In simulations with made-up people, a card that waited for each day lost most of the benefit.
 - **Done** finishes the task. When the step was only the start of something long, it asks whether all of it is done. If not, the step goes into the notes and you say what comes next, or let Claude find it.
-- **Not now** puts that task aside for 3 hours on this device. Nothing about the task changes.
+- **Not now** puts that task aside for 3 hours on this device, or until it starts when it has a time sooner than that. Nothing about the task changes.
 - After three quick ones in a row it offers one that needs focus, unless something is about to be lost. After two in a row from one bundle, something else has a turn.
 - A tap on the big words changes them. Changing a step Claude wrote teaches it.
 

@@ -31,6 +31,16 @@ export function faceOf(row, rows, begun = []) {
   return { text: row.step, of: row.content, id: row.id, minutes: row.stepMinutes, part: !most };
 }
 
+/** The same, with a step that was made smaller today in its place. Done then finishes only that little bit. */
+export function shownFace(row, rows, memory) {
+  const face = faceOf(row, rows, memory.begun);
+  const tiny = memory.tiny && memory.tiny[face.id];
+  // Made from words that have changed since: then it is about something else.
+  if (!tiny || tiny.of !== face.text) return face;
+  if (!tiny.text) return { ...face, did: tiny.did };
+  return { ...face, did: tiny.did, text: tiny.text, of: face.of || face.text, whole: face.text, minutes: 2, part: true, times: tiny.times };
+}
+
 function mayShow(row, rows, { mode, today, at, rest, now }) {
   if (row.thought || row.ridesWithParent || !inMode(row, mode)) return false;
   if (rest[row.id] && rest[row.id] > now.toISOString()) return false;
@@ -77,11 +87,15 @@ export function pickCard(rows, { mode, today, now = new Date(), memory, held = n
 
 // ---------- what the card remembers, on this device and for the day ----------
 
-/** run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. begun: see faceOf(). */
+/**
+ * run: quick ones finished in a row. last: the bundles of the last two cards. rest: put aside until when. begun: see faceOf().
+ * tiny: steps made smaller today, { task id: { text, of, times, did } }. did: the small ones finished since this morning.
+ *   Tomorrow the step is back as it was.
+ */
 export function freshMemory(saved, today, now = new Date()) {
   const m = saved && typeof saved === 'object' ? saved : {};
   const rest = Object.fromEntries(Object.entries(m.rest || {}).filter(([, until]) => until > now.toISOString()));
-  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], begun: m.begun || [], rest } : { day: today, run: 0, last: [], begun: [], rest };
+  return m.day === today ? { day: today, run: m.run || 0, last: m.last || [], begun: m.begun || [], rest, tiny: m.tiny || {} } : { day: today, run: 0, last: [], begun: [], rest, tiny: {} };
 }
 const seen = (memory, row) => [...memory.last, bundleOf(row)].slice(-2);
 
@@ -89,8 +103,21 @@ const seen = (memory, row) => [...memory.last, bundleOf(row)].slice(-2);
 export function afterDone(memory, row, top = row) {
   return { ...memory, run: needsFocus(row) ? 0 : memory.run + 1, last: seen(memory, top) };
 }
-/** "Not now": it rests, and nothing else about it changes. */
+/** A smaller step in place of the one that was too big. face: what is on the card now. last: it does not get smaller than this. */
+export function withTiny(memory, face, text, last = false) {
+  return { ...memory, tiny: { ...memory.tiny, [face.id]: { text, of: face.whole || face.text, times: last ? 99 : (face.times || 0) + 1, did: face.did || [] } } };
+}
+/** The smaller step was done. The real one is back, and when it is made smaller again the next bit follows on from this one. */
+export function withoutTiny(memory, id) {
+  const { text, of, did = [] } = memory.tiny[id];
+  return { ...memory, tiny: { ...memory.tiny, [id]: { text: '', of, times: 0, did: [...did, text] } } };
+}
+
+/** "Not now": it rests, and nothing else about it changes. With a time today it is back when it starts, at the latest. */
 export function afterRest(memory, { row, focus }, now = new Date()) {
-  const until = new Date(now.getTime() + REST_HOURS * 3600000).toISOString();
+  const later = new Date(now.getTime() + REST_HOURS * 3600000);
+  const start = new Date(now);
+  if (row.time && row.day === memory.day) start.setHours(0, minutesOf(row.time), 0, 0);
+  const until = (start > now && start < later ? start : later).toISOString();
   return { ...memory, run: focus ? 0 : memory.run, last: seen(memory, row), rest: { ...memory.rest, [row.id]: until } };
 }
