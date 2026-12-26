@@ -49,7 +49,7 @@ And two things about waiting, which the app uses to see what cannot be left
 - loss: what would truly be gone if it were left too long. 0 nothing, 30 a small fee or a nuisance, 60 money, trust or a chance that will not come back soon, 90 something that cannot be put right.
 - clock: how waiting eats at it. "cliff": nothing happens until a moment, and then it is lost, as with a deadline or a booking that closes. "slope": a little worse with each day, as with a person left without an answer. "grows": it gains by waiting. "flat": waiting changes nothing.`;
 
-// What the card on Home shows of a task, and what keeps tasks together there.
+// What the card on Now shows of a task, and what keeps tasks together there.
 const FIRST = `The first step
 "step" is what they see in big letters when it is their turn to do this. Knowing what to do is not what stops them; beginning is. So write one small physical act they can do without deciding anything first, in two to ten minutes, starting with a verb. "Open last year's report and copy its headings", not "Work on the report". Use only what you know: never invent a name, a file or a place. When the task is already one small act, leave it empty. When it is truly unclear what comes first, make finding that out the step: "Write down the three things you need to know first". When a note says which steps are done, give the one that comes after them. Always empty for a thought.
 

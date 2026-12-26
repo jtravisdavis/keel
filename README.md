@@ -8,11 +8,11 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. Below it, one card: the next thing to do, with its first step in big letters. |
-| Now | The top 3 tasks for today, ranked, each with the reason it ranks there. Deep work is listed apart. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone a swipe to either side leads to Now, the same way again leads on through the lists, and the other way leads back. |
+| Now | One card: the next thing to do, with its first step in big letters. “Show everything for today” shows the list in its place: the top 3, each with the reason it ranks there, deep work, and what else is due. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |
-| Ahead | Tasks with a future date, and thoughts kept for later. They come back on their day, though the card on Home may offer a task up to a week sooner. |
+| Ahead | Tasks with a future date, and thoughts kept for later. They come back on their day, though the card on Now may offer a task up to a week sooner. |
 | Ledger | The count of every open task and where each one is shown, what is in the saved sheet, and the settings. |
 
 Other parts:
@@ -21,9 +21,10 @@ Other parts:
 - **Bundles.** Tasks that belong together stand in a list as one line, with the one to do next in front. A tap brings out the rest. See below.
 - **Carried over, never overdue.** A task that passes its date moves forward quietly. After 3 days it asks you to do it, move it or drop it. Nothing is shown in red.
 - **Burst.** One task at a time with a countdown, for days when a lot gets done at once.
-- **Welcome back.** After 36 hours away, a short summary of what moved, then the carried tasks one at a time.
+- **Welcome back.** After 36 hours away, a line on Now leads to a short summary of what moved, then the carried tasks one at a time.
 - **Claude sessions.** A task written as `open Planning and say "weekly review"` gets a button that copies the phrase and opens the thread.
 - **Capture.** The Add box on the lists takes the same thoughts as Home. Without a Claude key, end the line with `tomorrow`, `next week`, `#w` or `#p` to set the day or the side. Works offline.
+- **Talk instead of typing.** Every box has a microphone, except the ones for keys and for the name of the repository. The button beside a box listens while the box is empty and sends once there are words. A browser that cannot listen shows none; the keyboard of a phone has a microphone of its own.
 - **Tell Claude.** Type or say what to change, in your own words, and approve the result with one tap. See below.
 
 ## How nothing gets lost
@@ -79,7 +80,7 @@ A Claude session that adds or reviews tasks uses the same marks. See [docs/claud
 | label `dropped` | Decided against. Completed, kept in history. |
 | label `thought` | An idea kept for later, not a task. The due date is the day to look at it again. |
 | six scores from 0 to 100 | Where the task sits: how urgent, how much it matters, how much focus it takes, how ready it is to be done, home or work, and how much it weighs on the mind. They are in the sheet, not on the screen. See "Where a thought sits". |
-| first step | The small act that begins it. The card on Home shows it in big letters. |
+| first step | The small act that begins it. The card on Now shows it in big letters. |
 | bundle | The name that tasks which belong together share. |
 | why | The reason shown under the task. |
 
@@ -109,11 +110,11 @@ Nothing goes into a box. Each thought is a point on six scales from 0 to 100, so
 
 With the point go two things about waiting. **Loss** is how much is lost if it is left too long, and **clock** is how that happens: at a cliff (fine until a moment, then gone), down a slope (a little worse each day), growing (better for waiting) or flat (no difference).
 
-The order is called Tideline. What a task is worth and what waiting would cost pull it in; how hard it is to start holds it back, and there only its first step counts, not the size of the whole job. Something small does not win by being loud, but a quick thing that nags moves up a little, so it can be let go of. The first three on Now are the first three in that order. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, with a first step and a bundle where they fit, up to 25 in one request. The Ledger says how many are still waiting for that, and why. The arithmetic is in `js/space.js`.
+The order is called Tideline. What a task is worth and what waiting would cost pull it in; how hard it is to start holds it back, and there only its first step counts, not the size of the whole job. Something small does not win by being loud, but a quick thing that nags moves up a little, so it can be let go of. The top 3 on Now are the first three in that order. "Change" on a filed thought has two sliders, for how much it matters and how soon. A point you set yourself is what later thoughts are measured against. Tasks that came from elsewhere without a place get one in the background, with a first step and a bundle where they fit, up to 25 in one request. The Ledger says how many are still waiting for that, and why. The arithmetic is in `js/space.js`.
 
 ### The card
 
-The card on Home shows one task, the first in the order that can be done now. The rules are in `js/card.js`.
+The card is on Now, one tap from Home, and only there: it is offered when you ask for it. It shows one task, the first in the order that can be done now. The rules are in `js/card.js`.
 
 - It looks up to 7 days ahead, and further for something about to be lost. It never offers a task before a day you chose yourself, before its time, or ahead of a repeat. In simulations with made-up people, a card that waited for each day lost most of the benefit.
 - **Done** finishes the task. When the step was only the start of something long, it asks whether all of it is done. If not, the step goes into the notes and you say what comes next, or let Claude find it.
