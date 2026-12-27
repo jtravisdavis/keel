@@ -3003,7 +3003,7 @@ test('the way the thumb already goes keeps leading to the lists', async () => {
   await ctx.close();
 });
 
-test('a small arrow at the bottom of Home points the way to swipe for the lists, and is only a sign', async () => {
+test('a small arrow at the edge of Home points the way to swipe for the lists, and is only a sign', async () => {
   for (const [onward, way] of [['1', 1], ['-1', -1]]) {
     const api = fakeSheet();
     api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
@@ -3015,14 +3015,20 @@ test('a small arrow at the bottom of Home points the way to swipe for the lists,
     assert.equal(await arrow.evaluate((el) => Math.sign(new DOMMatrix(getComputedStyle(el).transform).a)), way);
     assert.equal(await arrow.getAttribute('aria-hidden'), 'true');
 
-    // Under the round button and on the screen, also with a keyboard of 300 px laid over the page.
-    const lies = async (bottom) => {
-      const [a, go] = [await arrow.boundingBox(), await page.locator('#home-go').boundingBox()];
-      assert.ok(a.y >= go.y + go.height + 4, 'clear of the round button');
+    // At the edge the lists come in from and low on the screen, also with a keyboard of 300 px laid over the page.
+    const lies = async (bottom, wide = 390, on = page) => {
+      const a = await on.locator('.swipe-hint').boundingBox();
+      const gap = way > 0 ? a.x : wide - a.x - a.width;
+      assert.ok(gap >= 4 && gap <= 16, `at the edge of ${wide}: ${gap}`);
+      assert.ok(a.width <= 24, 'small');
       assert.ok(a.y + a.height <= bottom - 4 && a.y + a.height > bottom - 30, `just above ${bottom}`);
       return a;
     };
     await lies(844);
+    // On its side Home is narrower than the screen. A page of its own, because turning this one would put its keyboard away.
+    const side = await open(fakeSheet(), { view: 'home', mode: 'work', touch: true, width: 844, height: 390, init: `${TALKS}; localStorage.setItem('keel.onward', '${onward}')` });
+    await lies(390, 844, side.page);
+    await side.ctx.close();
     await page.evaluate(() => {
       document.documentElement.style.setProperty('--kb', '300px');
       document.documentElement.classList.add('kb-up');
@@ -3051,8 +3057,9 @@ test('a small arrow at the bottom of Home points the way to swipe for the lists,
     // A swipe the way it points, begun on the arrow itself, leads to the lists.
     const cdp = await ctx.newCDPSession(page);
     const touch = (type, x) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: a.y + a.height / 2 }] });
-    await touch('touchStart', 195);
-    for (let i = 1; i <= 6; i += 1) await touch('touchMove', 195 + way * i * 28);
+    const from = a.x + a.width / 2;
+    await touch('touchStart', from);
+    for (let i = 1; i <= 6; i += 1) await touch('touchMove', from + way * i * 28);
     await touch('touchEnd');
     await page.waitForTimeout(420);
     assert.equal(await page.evaluate(() => location.hash), '#now');
