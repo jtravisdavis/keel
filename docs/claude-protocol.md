@@ -39,6 +39,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 | Order | The order of steps inside a task. |
 | Added, Changed, Finished | Times in UTC, such as `2026-12-24T14:05:00.000Z`. Update Changed on every row you change. |
 | Id | Leave it empty on a new row. Never change one. |
+| Claude, Claude link | How far a task is that the person handed over with “Claude, do this”: `asked` (written by the app), then `has`, `plan` and `done`, and the address of the session that works on it. Only the session that picks such tasks up writes `has`, `plan`, `done` and the address. In any other session leave both as they are, and leave them empty on a new row. Not the same as the label `claude`. Keep both columns, also when every cell in them is empty. |
 
 ## When adding a task
 

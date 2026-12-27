@@ -9,7 +9,8 @@ import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
 import { afterDone, afterRest, asksWhy, freshMemory, pickCard, shownFace, stepOf, withTiny, withoutTiny, withoutSkips } from './card.js';
-import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, twoMinutes, whyLine } from './one.js';
+import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, handLine, mayOffer, moveLine, twoMinutes } from './one.js';
+import { FIVE as FIVE_MS, before as stepBefore, calendarEvent, clockWords, handedWords, leftOf, placeFor, planLink } from './move.js';
 
 // ---------- small helpers ----------
 
@@ -110,6 +111,8 @@ const ui = {
   cardWas: '', // and what it showed
   about: false, // on the page with one thing: what it belongs to is open
   tiny: null, // a step that is being made smaller: { id, stop }
+  said: null, // what they said is in the way, for as long as no first step has come of it: { id, step, words }
+  five: null, // five minutes with a clock, on the page of the one thing: { id, text, began, over }
   closed: false, // "that's all" was said, and nothing has been put down since
   last: null, // the one thing that was shown last. Asked again it is still the same
   offered: 0, // the visit in which the line under a saved thought was counted
@@ -175,9 +178,10 @@ function compute() {
 // ---------- actions on tasks ----------
 
 // more: one other thing that can be done about it, { say, act }
-function toast(text, undo = null, more = null) {
+// undoSay: the word on the button that takes it back, where "Undo" would not say what it does
+function toast(text, undo = null, more = null, undoSay = 'Undo') {
   clearTimeout(toast.timer);
-  ui.toast = { text, undo, more };
+  ui.toast = { text, undo, more, undoSay };
   toast.timer = setTimeout(() => {
     ui.toast = null;
     renderToast();
@@ -256,8 +260,8 @@ const actions = {
     });
   },
   // "Not now" on the card: this one rests, and nothing about the task changes.
-  // ask: it was said to this step before, so the question what is in the way comes up as well. The question is an
-  // extra: the step rests from this moment, whatever becomes of the question. spot: where the button was, see coverSpot().
+  // ask: it was said to this step before, so "Get it moving" comes up as well. That is an extra: the step rests
+  // from this moment, whatever is chosen there or not. spot: where the button was, see coverSpot().
   rest(id, { ask = false, spot = null } = {}) {
     const row = model.rows.get(id);
     if (!row) return;
@@ -282,10 +286,10 @@ const actions = {
     };
     if (alone) count({ rested: 1 });
     if (ask) {
-      // Until an answer takes its place, no answer is "just not now". That is true as well when the page is thrown away.
+      // Until a choice takes its place, no choice is "just not now". That is true as well when the page is thrown away.
       count({ why: 1, whyNotNow: 1 });
-      ui.sheet = { type: 'why', id, at: Date.now(), step, before, said, back, spot };
-      ui.toast = null; // Undo for the one before would bring that one back under this question
+      ui.sheet = { type: 'move', id, at: Date.now(), step, before, said, back, spot, rested: true, fall: 'whyNotNow', from: 'card-rest' };
+      ui.toast = null; // Undo for the one before would bring that one back under this sheet
       renderToast();
       render();
       return;
@@ -469,6 +473,71 @@ const actions = {
     if (!item) return;
     store.update(id, { due: dueFor(item, day, time), duration: { amount: minutes, unit: 'minute' } }, `Block time for "${item.content}"`);
   },
+  // "Claude, do this": the task is marked for the Claude session that picks such tasks up, and that is all the app
+  // does. They stay here: on the page of the one thing it ends as Done and Not now do, on the empty page.
+  // It takes the id of a task and nothing else, and checks the switch itself, so any page can offer it.
+  hand(id) {
+    const item = store.item(id);
+    if (!item || !pickupOn() || !store.hand(id)) return false;
+    const shown = ui.card;
+    const alone = ui.view === 'one';
+    count({ handed: 1 });
+    if (alone) {
+      ui.card = null;
+      ui.last = null;
+      blank();
+    }
+    render();
+    toast('Handed to Claude.', () => {
+      store.unhand(id);
+      count({ tookBack: 1 });
+      if (!alone) return;
+      ui.last = shown;
+      showOne();
+    }, null, 'Take it back');
+    ui.toast.handed = id; // see hadAlready()
+    return true;
+  },
+  // "Take it back": the mark and the link come off, whatever a session has written there, and nothing else about
+  // the task changes. Only the app's own word can be put back, so only then is there an Undo. For the rest it asks first.
+  takeBack(id) {
+    const item = store.item(id);
+    if (!item || (!item.handed && !item.handed_link)) return;
+    const own = item.handed === 'asked';
+    if (!own && !window.confirm('Take this back from Claude? What Claude has written in its own session stays there. This task only forgets where that is.')) return;
+    if (!store.unhand(id)) return;
+    count({ tookBack: 1 });
+    render();
+    toast('Taken back.', own ? () => {
+      if (store.hand(id)) count({ tookBack: -1 });
+    } : null);
+    if (own) ui.toast.back = id; // see hadAlready()
+  },
+  // "Something comes first": what they named becomes a step of the same task, in front of the one on the page.
+  first(id, faceId, words) {
+    const row = model.rows.get(id);
+    const text = words.replace(/\s+/g, ' ').trim();
+    if (!row || !text) return;
+    const { parentId, order } = stepBefore(row, faceId, model.rows);
+    if (!store.item(parentId)) return;
+    const added = store.add({ content: text, labels: [row.area], parentId, order });
+    render();
+    toast('That comes first now.', () => {
+      // Taken out the way the app takes out anything it added: dropped, and kept in the history as that.
+      const shown = ui.view === 'one' && ui.card && ui.card.id === id && ui.card.face === added && { id, focus: ui.card.focus };
+      const item = store.item(added);
+      if (item) {
+        store.update(added, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Undo adding "${text}"`);
+        store.close(added, `Undo adding "${text}"`);
+      }
+      // The page showed the new step, and a step that is gone leaves the page empty. Here they took it out
+      // themselves, so the page shows the step that stood behind it.
+      if (shown) {
+        ui.last = shown;
+        showOne();
+      } else render();
+    });
+  },
   capture(text, via = 'typed') {
     const entry = sorter.capture(text, { marked: ui.captureArea, via });
     if (!entry) return;
@@ -572,8 +641,15 @@ function claudeLine(row) {
   return `<button class="claude" data-act="claude" data-id="${esc(row.id)}"><span class="claude-mark" aria-hidden="true"></span>${say}<span class="claude-go">Open</span></button>`;
 }
 
+// Handed to Claude: a small mark in the lists, in the words the page of the one thing uses.
+function handedTag(row) {
+  const words = handedWords(row);
+  return words ? `<span class="with-claude"><span class="claude-mark" aria-hidden="true"></span>${words}</span>` : '';
+}
+
 function detail(row) {
   const kids = row.children.map((id) => model.rows.get(id)).filter(Boolean);
+  const plan = row.handed === 'plan' ? planLink(row) : '';
   return `
     <div class="detail">
       ${row.description ? `<p class="desc">${block(row.description)}</p>` : ''}
@@ -593,6 +669,8 @@ function detail(row) {
         <button data-act="sheet-area" data-id="${esc(row.id)}">${row.area === 'work' ? 'Work' : 'Personal'}</button>
         ${row.bundle ? `<button data-act="unbundle" data-id="${esc(row.id)}">Not part of ${esc(row.bundle.name)}</button>` : ''}
         <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop'}</button>
+        ${plan ? `<a href="${esc(plan)}" target="_blank" rel="noopener">Open Claude’s plan</a>` : ''}
+        ${row.handed || row.handedLink ? `<button data-act="take-back" data-id="${esc(row.id)}">Take it back from Claude</button>` : ''}
       </div>
     </div>`;
 }
@@ -607,7 +685,7 @@ function taskRow(row, { reason = true, showDay = false, number = null, lead = fa
         <div class="task-body">
           <button class="title" data-act="toggle" data-id="${esc(row.id)}" aria-expanded="${open}">${inline(row.content)}</button>
           ${reason ? `<p class="reason${row.why ? ' from-claude' : ''}">${esc(row.reason)}</p>` : ''}
-          <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}${bundleTag(row)}</p>
+          <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}${bundleTag(row)}${handedTag(row)}</p>
           ${claudeLine(row)}
           ${lead ? `<div class="lead-actions"><button class="primary" data-act="done" data-id="${esc(row.id)}">Done</button><button data-act="sheet-later" data-id="${esc(row.id)}">Not now</button></div>` : ''}
         </div>
@@ -904,6 +982,7 @@ function viewLedger() {
       </form>
       ${savedHtml()}
       ${claudeBoxHtml()}
+      ${pickupBoxHtml()}
       ${memoryHtml()}
       ${todoistHtml()}
       <div class="choices quiet">
@@ -1298,7 +1377,10 @@ function go(view, { push = true } = {}) {
     sorter.seen();
     stopHearing();
   }
-  if (ui.view === 'one') ui.sheet = null; // it is about the one thing, and goes with it. What it asked about rests already
+  if (ui.view === 'one') {
+    ui.sheet = null; // it is about the one thing, and goes with it. What it asked about rests already
+    dropFive();
+  }
   ui.card = null;
   dropTiny();
   if (view === 'home') ui.allOpen = false;
@@ -1308,23 +1390,78 @@ function go(view, { push = true } = {}) {
   if (push) history[history.state && history.state.spare ? 'replaceState' : 'pushState'](null, '', view === 'home' ? location.pathname : `#${view}`);
 }
 
-// The question "What's in the way?", or the day sheet that "It's for another day" opens from it: the task it is about.
-// "Not now" was said before it came up, and took effect then (see actions.rest). Left by the phone's Back button, by
-// putting the phone away or by a reload, there is nothing more to do: the task rests, without another word about it.
-const unasked = (sheet) => (sheet && (sheet.type === 'why' || sheet.why) ? sheet.id : null);
+// "Get it moving" and the sheets behind it: "More ways", "Not today", the day sheet that "It's for another day" opens,
+// and the two that take words. The task they are about, or null.
+// It comes up in two ways. By a second "Not now" to the same step: that "Not now" took effect before the sheet came up
+// (see actions.rest), so left by the phone's Back button, by putting the phone away or by a reload there is nothing
+// more to do. The step rests, without another word about it. Or by "I'm stuck", which changes nothing until something
+// is chosen.
+const MOVE_SHEETS = ['move', 'ways', 'nottoday', 'first', 'talk'];
+const moving = (sheet) => (sheet && (MOVE_SHEETS.includes(sheet.type) || sheet.why) ? sheet.id : null);
 // A double tap is two taps within about half a second: phones and computers set that limit at 300 to 500 ms unless
-// someone changes it. The question comes up under the finger that has just said "Not now", so all of it takes no tap
+// someone changes it. Each of these sheets comes up under the finger that has just tapped, so all of it takes no tap
 // for twice the longest of those. Reading it takes longer than that.
 const WHY_QUIET = 1000;
-const justOpened = (sheet) => Boolean(sheet) && Date.now() - (sheet.at || 0) < (unasked(sheet) ? WHY_QUIET : 400);
-// An answer takes the place of "just not now", which stood for it from the moment the question came up.
-const answered = (how) => count({ whyNotNow: -1, [how]: 1 });
+const justOpened = (sheet) => Boolean(sheet) && Date.now() - (sheet.at || 0) < (moving(sheet) ? WHY_QUIET : 400);
+// What was chosen takes the place of "nothing chosen", which stood for it from the moment the sheet came up.
+const answered = (how, sheet = ui.sheet) => count({ [sheet.fall]: -1, [how]: 1 });
+// Where a button or a row is on the screen. The next sheet comes up under the finger that tapped it: see coverSpot().
+const spotOf = (el) => {
+  const b = el.getBoundingClientRect();
+  return { left: b.left, right: b.right, top: b.top, bottom: b.bottom };
+};
+// One of these sheets leads to the next: the same task, the same "Not now" behind it, and a quiet second of its own.
+const nextSheet = (type, el, more = {}) => ({ ...ui.sheet, type, at: Date.now(), spot: spotOf(el), ...more });
 
-// The question was closed without an answer: "Just not now", Escape or a tap beside it. The task rests already, so
-// the page is empty and says so, with the Undo of that "Not now", as after any other.
-function closeUnasked() {
-  const { said, back } = ui.sheet;
+// A choice that gets the step moving takes back the "Not now" that brought the sheet up: it does not rest after all.
+// What was counted for the step stays, so the next "Not now" to it does not bring the sheet up again.
+function unrest(sheet) {
+  if (!sheet.rested) return;
+  saveMemory({ ...sheet.before, skips: cardMemory().skips });
+  count({ rested: -1 });
+}
+// The step the sheet is about is still the one on the page. It can have been rewritten or finished on another device
+// while the sheet was open: what is chosen now was about the one before.
+function stillThat(sheet) {
+  compute(); // while words are being typed the page is not drawn, and what came in meanwhile is not read yet
+  const row = model.rows.get(sheet.id);
+  return Boolean(row && ui.card && ui.card.id === row.id && stepOf(shownFace(row, model.rows, cardMemory())) === sheet.step);
+}
+
+// It is not, so what was chosen is taken as no choice. words: they had typed or said something, and that must not go
+// without a word about it.
+const GONE = 'That was finished on another device.';
+function notThat(sheet, words = '') {
+  closeMoving();
+  if (!model.rows.has(sheet.id)) toast(GONE);
+  else if (words) toast('That step has changed meanwhile. Your words were not used.');
+}
+// Handed over or taken back here, and when that is saved the list says that a session has written there before: what this
+// tap asked for was not done, and the message must not say that it was. Once it is saved as asked for, the message is
+// true, whatever a session writes there after that.
+function hadAlready() {
+  const { handed, back, saved } = ui.toast || {};
+  const item = (handed || back) && !saved && store.item(handed || back);
+  if (!item || item._pending) return;
+  if (item.handed === (handed ? 'asked' : '')) {
+    ui.toast.saved = true;
+    return;
+  }
+  if (!item.handed || item.handed === 'asked') return;
+  count(handed ? { handed: -1 } : { tookBack: -1 });
+  toast(handed ? 'Claude had this already.' : 'Claude had started on this. It was not taken back.');
+}
+
+// Closed without a choice: Escape, a tap beside it, or "Just not now" after a "Not now". After "I'm stuck" nothing
+// has changed, and the step is still on the page. After a "Not now" the step rests already, so the page is empty
+// and says so, with the Undo of that "Not now", as after any other.
+function closeMoving() {
+  const { rested, said, back } = ui.sheet;
   ui.sheet = null;
+  if (!rested) {
+    render();
+    return;
+  }
   ui.card = null;
   ui.last = null;
   blank();
@@ -1332,16 +1469,16 @@ function closeUnasked() {
   toast(said, back);
 }
 
-// "Not now" has just been tapped, and the question comes up under the same finger. A second tap on that spot must
-// change nothing. So the two answers that change nothing are the last two, which is where the button was on a phone:
-// "It's for another day" only opens its sheet, and "Just not now" closes this one. Where the screen is such that one
-// of the others would still lie on the spot, the answers move up until none does.
+// A button has just been tapped, and the sheet comes up under the same finger. A second tap on that spot must change
+// nothing. What changes something is marked in the sheet (data-change, and the button that starts the microphone);
+// the rest only leads on or closes. The sheets are laid out so that what lies on the spot leads on. Where the screen
+// is such that something marked would still lie there, all of it moves up until nothing marked does.
 function coverSpot(sheet) {
-  const { spot, type } = ui.sheet;
-  if (!spot || type !== 'why') return;
-  const rows = [...sheet.querySelectorAll('.stack > :not([data-act="why-day"]):not([data-act="close-sheet"])')].reverse();
+  const { spot } = ui.sheet;
+  if (!spot || !MOVE_SHEETS.includes(ui.sheet.type)) return;
+  const rows = [...sheet.querySelectorAll('[data-change], .say')].reverse();
   // How far the lowest of them that a tap on the spot would reach goes into it. Under "Just not now", which stays at
-  // the foot of a low screen, an answer cannot be tapped.
+  // the foot of a low screen, a row cannot be tapped.
   const into = () => {
     for (const el of rows) {
       const b = el.getBoundingClientRect();
@@ -1352,25 +1489,38 @@ function coverSpot(sheet) {
   };
   const need = into();
   if (!need) return;
-  sheet.style.setProperty('--lift', `${need}px`); // room under the answers, or the sheet itself higher on a wide screen
-  sheet.scrollTop += into(); // a sheet as high as it may get does not grow: there the answers are scrolled up
+  sheet.style.setProperty('--lift', `${need}px`); // room under the rows, or the sheet itself higher on a wide screen
+  sheet.scrollTop += into(); // a sheet as high as it may get does not grow: there the rows are scrolled up
   if (!into() && sheet.getBoundingClientRect().top >= 0) return;
-  sheet.style.removeProperty('--lift'); // no room for that on this screen: the sheet stays as it was
+  sheet.style.removeProperty('--lift'); // no room for that on this screen: the sheet stays where it is
+  sheet.scrollTop = 0;
+  // A wide and low screen, where the sheet is in the middle and cannot go higher: it stays as high as it is, and
+  // its rows are scrolled up inside it.
+  sheet.style.maxHeight = `${sheet.getBoundingClientRect().height}px`;
+  sheet.style.setProperty('--room', `${need}px`);
+  sheet.scrollTop += into();
+  if (!into()) return;
+  sheet.style.removeProperty('--room');
+  sheet.style.maxHeight = '';
   sheet.scrollTop = 0;
 }
 
-// While the question is open nothing behind it can be done: the page takes no key and no tap, and the keyboard is in
-// the question. When it closes and the step is still there, the keyboard is back on "Not now", where it was.
-let asking = false;
+// While one of these sheets is open nothing behind it can be done: the page takes no key and no tap, and the keyboard
+// is in the sheet. When it closes and the step is still there, the keyboard is back on the button that opened it.
+let asking = '';
 function settleQuestion() {
-  const sheet = unasked(ui.sheet) ? $('#overlay .sheet') : null;
+  const sheet = moving(ui.sheet) ? $('#overlay .sheet') : null;
   $('#app').inert = Boolean(sheet);
   if (sheet) {
     coverSpot(sheet);
-    if (!sheet.contains(document.activeElement)) sheet.focus({ preventScroll: true });
-  } else if (asking && !$('#overlay').innerHTML && $('.one-do [data-act="card-rest"]')) $('.one-do [data-act="card-rest"]').focus({ preventScroll: true });
-  asking = Boolean(sheet);
+    if (!sheet.contains(document.activeElement)) (sheet.querySelector('input.field, textarea.field') || sheet).focus({ preventScroll: true });
+  } else if (asking && !$('#overlay').innerHTML && $(`.one-do [data-act="${asking}"]`)) $(`.one-do [data-act="${asking}"]`).focus({ preventScroll: true });
+  asking = sheet ? ui.sheet.from || 'card-rest' : '';
 }
+
+// Whether a step has the button "Claude, do this". Kept on this device, and off until it is turned on in the Ledger:
+// a task that is handed over only waits unless a Claude session is set up to pick such tasks up.
+const pickupOn = () => local.get('keel.pickup', false) === true;
 
 // How asking for the one thing goes, and the switch for the line that offers it. Only here, never on Home.
 function askingHtml() {
@@ -1378,9 +1528,20 @@ function askingHtml() {
   const on = mayOffer(u);
   return `<section><h3>The one thing</h3>
       <p>${u.asked ? `Asked for ${plural(u.asked, 'time')} on this device: ${u.done} finished, ${u.rested} put aside, ${u.smaller} made smaller.` : 'Type or say “What now?” on Home, or swipe there, and one step comes up on a page of its own.'}${u.offered ? ` The line under a saved thought was there ${plural(u.offered, 'time')} and used ${plural(u.taken, 'time')}.` : ''}</p>
-      ${u.why ? `<p>${esc(whyLine(u))}</p>` : ''}
+      ${u.why ? `<p id="move-line">${esc(moveLine(u))}</p>` : ''}
+      ${u.handed ? `<p id="hand-line">${esc(handLine(u))}</p>` : ''}
       <div class="choices"><button data-act="line-switch">${on ? 'Take the line “Show me one step” off Home' : 'Put the line “Show me one step” back on Home'}</button></div>
     </section>`;
+}
+
+// The switch for "Claude, do this". Only here, never on Home.
+function pickupBoxHtml() {
+  const on = pickupOn();
+  return `<div class="syncbox" id="pickup-box">
+        <h4 id="pickup-h">Claude picks up what I hand over</h4>
+        <p class="fine">With this on, a step has the button “Claude, do this”. It only works once the hourly pickup is running in your Claude account.</p>
+        <div class="choices"><button class="switch" role="switch" aria-checked="${on}" aria-labelledby="pickup-h" data-act="pickup-switch">${on ? 'On' : 'Off'}</button></div>
+      </div>`;
 }
 
 // Back to the empty page, without leaving the one thing behind the phone's Back button. The place it had there is
@@ -1405,6 +1566,7 @@ function askOne(how) {
   showOne();
 }
 function showOne() {
+  if (ui.toast && ui.toast.handed) ui.toast = null; // its "Take it back" is about the one before, and this one can have its own
   go('one');
   compute();
   const pick = pickOne(ui.last);
@@ -1617,6 +1779,7 @@ function viewOne() {
   }
   const { row, face } = one;
   ui.last = ui.card;
+  if (ui.five && ui.five.id === row.id) return fiveHtml();
   const busy = Boolean(ui.tiny && ui.tiny.id === face.id);
   const about = [];
   if (face.of) about.push(`<p>${inline(face.of)}</p>`);
@@ -1629,23 +1792,124 @@ function viewOne() {
           ${row.time && row.day === model.today ? `<p class="one-time">${esc(row.time)}</p>` : ''}
           <button class="one-step" data-act="one-about" aria-expanded="${ui.about}">${inline(face.text)}</button>
           ${ui.about ? `<div class="one-about">${about.join('')}<button class="link" data-act="sheet-step" data-id="${esc(face.id)}">Change it</button></div>` : ''}
+          ${busy ? '' : oneWays(row, face)}
         </div>
       </main>
       <div class="one-do">
         <button class="primary" data-act="card-done">Done</button>
         <button data-act="card-rest">Not now</button>
-        ${(face.times || 0) < SMALLER_MOST ? `<button data-act="one-smaller" ${busy ? 'aria-disabled="true"' : ''}>${busy ? 'One moment' : 'Smaller'}</button>` : '<button class="is-spent" disabled>Smaller</button>'}
+        <button data-act="one-stuck" ${busy ? 'aria-disabled="true"' : ''}>${busy ? 'One moment' : 'I’m stuck'}</button>
       </div>
     </div>`;
 }
+
+// Under the step: the place where it is done, when its words make that plain, and Claude. One of each at most.
+function oneWays(row, face) {
+  const shown = model.rows.get(face.id) || row;
+  const place = placeFor({ step: face.text, title: row.content, notes: [shown.id === row.id ? '' : shown.description, row.description].filter(Boolean).join('\n') });
+  const bits = [];
+  // A web address opens beside the app. Mail, a call and a text open their own app, and this page stays as it is.
+  if (place) bits.push(`<a class="door" data-act="one-place" data-kind="${place.kind}" href="${esc(place.href)}"${place.kind === 'link' ? ' target="_blank" rel="noopener"' : ''}>${place.say}</a>`);
+  const words = handedWords(row);
+  if (words) {
+    bits.push(`<span class="has"><span class="claude-mark" aria-hidden="true"></span>${words}</span>`);
+    // One thing in the place of "Claude, do this". With a plan that is the plan, and taking it back is in the lists.
+    const plan = row.handed === 'plan' ? planLink(row) : '';
+    bits.push(plan ? `<a class="door" data-act="one-plan" href="${esc(plan)}" target="_blank" rel="noopener">Open the plan</a>` : '<button class="link" data-act="one-take">Take it back</button>');
+  } else if (!row.handed && pickupOn()) {
+    bits.push('<button class="door" data-act="one-hand"><span class="claude-mark" aria-hidden="true"></span>Claude, do this</button>');
+  }
+  return bits.length ? `<div class="one-ways">${bits.join('')}</div>` : '';
+}
+
+// ---------- five minutes with a clock ----------
+// "Start with me, 5 minutes": only the step and the time left. It begins nothing on the task and ends nothing on it:
+// it is a clock to start beside. The time is counted from when it began, so a phone that was put away, or a page that
+// was not drawn for a while, shows the right time when it is looked at again.
+function fiveHtml() {
+  const f = ui.five;
+  const left = leftOf(f.began);
+  return `<div class="one five">
+      <main id="main">
+        <div class="one-thing">
+          <p class="one-step">${inline(f.text)}</p>
+          ${left ? `<p class="clock" id="five-clock" role="timer" aria-label="Time left">${clockWords(left)}</p>` : '<p class="clock is-over" id="five-clock" role="status">Five minutes are up.</p>'}
+        </div>
+      </main>
+      <div class="one-do">
+        ${left ? '<button data-act="five-stop">Stop</button>' : '<button class="primary" data-act="five-on">Keep going</button><button data-act="five-end">Stop here</button>'}
+      </div>
+    </div>`;
+}
+let fiveTick = 0;
+let screenLock = null;
+// Where the phone allows it, the screen stays on while the clock runs. Where it does not, the clock runs all the same.
+async function holdScreen() {
+  try {
+    if (!('wakeLock' in navigator) || screenLock || document.visibilityState !== 'visible') return;
+    const lock = await navigator.wakeLock.request('screen');
+    if (!ui.five || ui.five.over || screenLock) {
+      lock.release().catch(() => {});
+      return;
+    }
+    screenLock = lock;
+    lock.addEventListener('release', () => {
+      if (screenLock === lock) screenLock = null;
+    });
+  } catch {
+    /* not allowed here, or the battery is low */
+  }
+}
+function letScreenGo() {
+  if (screenLock) screenLock.release().catch(() => {});
+  screenLock = null;
+}
+function tickFive() {
+  if (!ui.five || ui.five.over) return;
+  const left = leftOf(ui.five.began);
+  const clock = $('#five-clock');
+  if (left) {
+    if (clock) clock.textContent = clockWords(left); // only the numbers change: nothing is drawn again
+    return;
+  }
+  ui.five.over = true;
+  clearInterval(fiveTick);
+  letScreenGo();
+  const on = document.activeElement && document.activeElement.dataset.act === 'five-stop';
+  render();
+  if (on && $('[data-act="five-on"]')) $('[data-act="five-on"]').focus({ preventScroll: true });
+}
+function startFive(row, face) {
+  dropFive();
+  ui.five = { id: row.id, text: face.text, began: Date.now(), over: false };
+  ui.about = false;
+  fiveTick = setInterval(tickFive, 250);
+  holdScreen();
+}
+function dropFive() {
+  clearInterval(fiveTick);
+  fiveTick = 0;
+  ui.five = null;
+  letScreenGo();
+}
+// Back on the step, where Done is. Nothing about the task has changed.
+function endFive() {
+  dropFive();
+  render();
+  if ($('.one-step')) $('.one-step').focus({ preventScroll: true });
+}
+// Still running, or over for less than two minutes: then the page is not cleared when the app is looked at again.
+const fiveOn = () => Boolean(ui.five) && Date.now() < ui.five.began + FIVE_MS + 2 * 60000;
 
 const dropTiny = () => {
   if (ui.tiny) ui.tiny.stop();
   ui.tiny = null;
   ui.about = false;
 };
-// "Smaller": Claude finds a smaller way in. When it cannot, or takes too long, the act stays and the time gets smaller.
-async function smaller() {
+// "Make it smaller": Claude finds a smaller way in. When it cannot, or takes too long, the act stays and the time gets smaller.
+// said: "Talk it through". What they said is in the way goes along, and the step that comes back fits that. When
+// Claude has nothing or was not reached, the step stays as it is and a line says which of the two it was.
+async function smaller(said = '') {
   const one = theOne();
   if (!one || ui.tiny) return;
   const { row, face } = one;
@@ -1653,14 +1917,18 @@ async function smaller() {
   const mine = { id: face.id, stop: () => asking.abort() };
   ui.tiny = mine;
   ui.about = false;
-  count({ smaller: 1 });
+  if (said) ui.said = { id: face.id, step: stepOf(face), words: said }; // in the box again until a step has come of it
+  else count({ smaller: 1 });
   render();
-  const late = setTimeout(() => asking.abort(), 12000);
+  const late = setTimeout(() => asking.abort(), said ? 20000 : 12000);
   const tooLate = new Promise((_, no) => { asking.signal.addEventListener('abort', () => no(new Error('late')), { once: true }); });
   let text = '';
+  let reached = false;
   if (assistant.hasKey) {
+    const about = { task: face.of || row.content, notes: row.description, signal: asking.signal };
     try {
-      text = await Promise.race([tooLate, sorter.smaller(face, { task: face.of || row.content, notes: row.description, signal: asking.signal })]);
+      text = await Promise.race([tooLate, said ? sorter.talk(face, { ...about, said }) : sorter.smaller(face, about)]);
+      reached = true;
     } catch {
       /* the two minutes below are the answer then */
     }
@@ -1668,6 +1936,12 @@ async function smaller() {
   clearTimeout(late);
   if (ui.tiny !== mine) return; // gone from the page meanwhile
   ui.tiny = null;
+  if (said && !text) {
+    render({ background: true });
+    toast(reached ? 'Claude found no first step for that. The step is as it was.' : 'Claude could not be reached. Your words are kept.');
+    return;
+  }
+  if (said) ui.said = null;
   saveMemory(withTiny(cardMemory(), face, text || twoMinutes(face.text), !text));
   render({ background: true }); // not over words being typed in Change it
 }
@@ -2031,30 +2305,72 @@ function sheetHtml() {
   let body = '';
   if (s.type === 'later') {
     body = `
-      <h2 id="sheet-h">Not now</h2>
+      <h2 id="sheet-h">${s.why ? 'Which day?' : 'Not now'}</h2>
       <p class="sheet-title">${inline(row.content)}</p>
       <div class="stack">
         <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
         <button data-act="move" data-id="${esc(row.id)}" data-days="3">In 3 days, ${esc(weekdayName(addDays(model.today, 3)))}</button>
         <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
         <label class="pick">Pick a day<input type="date" id="pick-day" min="${model.today}" data-id="${esc(row.id)}"></label>
-        <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
-        <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+        ${s.why ? '' : `<button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
+        <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>`}
       </div>`;
-  } else if (s.type === 'why') {
-    // On the page of the one thing, when "Not now" is said to the same step again. The step rests already: closing
-    // this is "Not now" and nothing more. The last two change nothing, and are where "Not now" was (see coverSpot).
+  } else if (s.type === 'move') {
+    // On the page of the one thing: after "I'm stuck", or when "Not now" is said to the same step again. Then the step
+    // rests already, and closing this is "Not now" and nothing more. The last two only lead on, and are where the
+    // button was (see coverSpot).
     const face = shownFace(row, model.rows, cardMemory());
     body = `
-      <h2 id="sheet-h">What’s in the way?</h2>
+      <h2 id="sheet-h">Get it moving</h2>
       <p class="sheet-title">${inline(row.content)}</p>
       <div class="stack">
-        ${(face.times || 0) < SMALLER_MOST ? '<button data-act="why-big">It’s too big or unclear</button>' : ''}
-        <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
-        <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
-        <button data-act="why-day">It’s for another day</button>
-        <button class="soft" data-act="close-sheet">Just not now</button>
+        ${!row.handed && pickupOn() ? '<button data-act="move-hand" data-change><span class="claude-mark" aria-hidden="true"></span>Claude, do this</button>' : ''}
+        ${(face.times || 0) < SMALLER_MOST ? '<button data-act="move-smaller" data-change>Make it smaller</button>' : ''}
+        <button data-act="move-ways">More ways</button>
+        <button data-act="move-nottoday">Not today</button>
       </div>`;
+  } else if (s.type === 'ways') {
+    // The second from the foot only leads on: that is where "More ways" was.
+    body = `
+      <h2 id="sheet-h">More ways</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        <button data-act="ways-five" data-change>Start with me, 5 minutes</button>
+        ${assistant.hasKey ? '<button data-act="ways-talk">Talk it through<small>Uses your Claude key</small></button>' : ''}
+        <button data-act="ways-first">Something comes first</button>
+        <a class="button" data-act="ways-cal" data-change href="${esc(calendarEvent({ step: s.step, title: row.content }))}" target="_blank" rel="noopener">Put it on my calendar</a>
+      </div>`;
+  } else if (s.type === 'nottoday') {
+    // After a "Not now" the step rests already, and "Just not now" only closes this. After "I'm stuck" it is what
+    // puts the step aside, so there it counts as a row that changes something.
+    body = `
+      <h2 id="sheet-h">Not today</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        <button data-act="waiting" data-id="${esc(row.id)}" data-change>I am waiting on someone for this</button>
+        <button data-act="drop" data-id="${esc(row.id)}" data-change>${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+        <button data-act="why-day">It’s for another day</button>
+        ${s.rested ? '<button class="soft" data-act="close-sheet">Just not now</button>' : '<button class="soft" data-act="move-notnow" data-change>Just not now</button>'}
+      </div>`;
+  } else if (s.type === 'first') {
+    body = `
+      <h2 id="sheet-h">What comes first?</h2>
+      <p class="sheet-title">Before: ${inline(s.step)}</p>
+      <form id="first-form" class="stack" data-id="${esc(row.id)}">
+        <div class="with-say"><input class="field" id="first-text" data-hold name="first" type="text" placeholder="What has to happen first" aria-label="What has to happen first" enterkeyhint="done" autocomplete="off" autocapitalize="sentences">${talkButton('first-text', 'what comes first')}</div>
+        <button class="primary" type="submit">Put it first</button>
+      </form>`;
+  } else if (s.type === 'talk') {
+    // What they said before about the same step, when no first step came of it.
+    const kept = ui.said && ui.said.step === s.step && ui.card && ui.said.id === ui.card.face ? ui.said.words : '';
+    body = `
+      <h2 id="sheet-h">Talk it through</h2>
+      <p class="sheet-title">${inline(s.step)}</p>
+      <form id="talk-form" class="stack" data-id="${esc(row.id)}">
+        <div class="with-say"><textarea class="field" id="talk-text" data-hold name="said" rows="3" maxlength="1500" placeholder="What is in the way?" aria-label="What is in the way" autocapitalize="sentences">${esc(kept)}</textarea>${talkButton('talk-text', 'what is in the way')}</div>
+        <p class="fine">Claude reads this and gives you one first step. It uses your Claude key.</p>
+        <button class="primary" type="submit">Find a first step</button>
+      </form>`;
   } else if (s.type === 'part') {
     body = `
       <h2>That step is done</h2>
@@ -2108,8 +2424,8 @@ function sheetHtml() {
         <button data-act="close-sheet">Close</button>
       </div>`;
   }
-  // The question, and the day sheet it leads to, take the keyboard: see settleQuestion().
-  return `<div class="scrim" data-act="close-sheet"></div><div class="sheet${s.type === 'why' ? ' why' : ''}" role="dialog" aria-modal="true"${unasked(s) ? ' aria-labelledby="sheet-h" tabindex="-1"' : ''}>${body}</div>`;
+  // "Get it moving" and the sheets behind it take the keyboard: see settleQuestion().
+  return `<div class="scrim" data-act="close-sheet"></div><div class="sheet${MOVE_SHEETS.includes(s.type) ? ' moving' : ''}" role="dialog" aria-modal="true"${moving(s) ? ' aria-labelledby="sheet-h" tabindex="-1"' : ''}>${body}</div>`;
 }
 
 function calendarLink(row, s) {
@@ -2389,7 +2705,7 @@ function renderToast() {
   const root = $('#toast');
   if (!root) return;
   root.innerHTML = ui.toast
-    ? `<div class="toast"><span>${esc(ui.toast.text)}</span>${ui.toast.more ? `<button data-act="toast-more">${esc(ui.toast.more.say)}</button>` : ''}${ui.toast.undo ? '<button data-act="undo">Undo</button>' : ''}</div>`
+    ? `<div class="toast"><span>${esc(ui.toast.text)}</span>${ui.toast.more ? `<button data-act="toast-more">${esc(ui.toast.more.say)}</button>` : ''}${ui.toast.undo ? `<button data-act="undo">${esc(ui.toast.undoSay || 'Undo')}</button>` : ''}</div>`
     : '';
 }
 
@@ -2398,7 +2714,7 @@ function filling() {
   const active = document.activeElement;
   if (!active || !active.closest) return false;
   // The question has the keyboard so that the page behind it does not. Nothing is being filled in there, but for a day.
-  const inSheet = ui.sheet && active.closest('.sheet') && !(unasked(ui.sheet) && active.tagName !== 'INPUT');
+  const inSheet = ui.sheet && active.closest('.sheet') && !(moving(ui.sheet) && !/^(INPUT|TEXTAREA)$/.test(active.tagName));
   return Boolean(inSheet || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form'));
 }
 
@@ -2422,8 +2738,14 @@ function render({ background = false } = {}) {
   }
   compute();
   // Finished on another device, or it turned out to be on the list already: the page is empty then, not on to the next.
-  if (ui.view === 'one' && ui.card && ![ui.card.id, ui.card.face || ui.card.id].every((id) => model.rows.has(id))) blank();
-  if (!unasked(ui.sheet)) app.inert = false; // before the page is drawn, so that its box can take the keyboard
+  // With a sheet open or the five minutes running that would come without a word, so then a line says why.
+  if (ui.view === 'one' && ui.card && ![ui.card.id, ui.card.face || ui.card.id].every((id) => model.rows.has(id))) {
+    const busy = Boolean(ui.five || moving(ui.sheet));
+    blank();
+    if (busy) toast(GONE);
+  }
+  hadAlready();
+  if (!moving(ui.sheet)) app.inert = false; // before the page is drawn, so that its box can take the keyboard
   document.body.dataset.mode = model.mode;
   document.body.dataset.view = ui.view;
   $('meta[name="theme-color"]').content = ['home', 'one'].includes(ui.view) ? '#FFFFFF' : '#E6ECF2';
@@ -2433,7 +2755,7 @@ function render({ background = false } = {}) {
   // Under the one thing the keyboard stays on the button it was on, also while a smaller step is being found.
   const oneOn = focused && focused.closest && focused.closest('.one-do') ? focused.dataset.act : '';
   // And in the question over it, on the answer it was on.
-  const answerOn = unasked(ui.sheet) && focused && focused.closest && focused.closest('#overlay .stack') && focused.dataset.act
+  const answerOn = moving(ui.sheet) && focused && focused.closest && focused.closest('#overlay .stack') && focused.dataset.act
     ? `#overlay .stack [data-act="${focused.dataset.act}"]${focused.dataset.days ? `[data-days="${focused.dataset.days}"]` : ''}` : '';
   if ($('#capture')) ui.addDraft = $('#capture').value;
   const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
@@ -2566,6 +2888,28 @@ document.addEventListener('touchend', (e) => {
 }, { passive: false });
 document.addEventListener('touchcancel', dropSwipe);
 
+// A second tap on the same spot. A tap on the page of the one thing, or in a sheet over it, can change what lies under
+// the finger: a sheet closes, the clock stops, another step comes. The second half of a double tap would then be for
+// something nobody has read. So for one second from that first tap, a tap close to its spot does nothing when what lies
+// there now is something else than what was tapped. A tap anywhere else counts at once, and so does the same button
+// again. This is the one place for it, for whatever changed the page and however: nothing has to report that it did.
+// A key is not a tap (it has no count in detail).
+const TAP_AGAIN = 1000;
+const TAP_NEAR = 40; // px. A finger does not come down twice on the same point, and the next button is further off than this
+let tapped = null;
+document.addEventListener('click', (e) => {
+  if (!e.detail) return;
+  const el = e.target.closest('[data-act], a[href], button');
+  const does = el ? [el.dataset.act || (el.form && el.form.id) || el.tagName, el.dataset.id, el.dataset.days, el.getAttribute('href')].join(' ') : '';
+  const again = tapped && Date.now() - tapped.at < TAP_AGAIN && Math.hypot(e.clientX - tapped.x, e.clientY - tapped.y) < TAP_NEAR;
+  if (again && does && does !== tapped.does && (tapped.one || ui.view === 'one')) {
+    e.preventDefault(); // a link is not followed and a form is not sent
+    e.stopImmediatePropagation();
+    return;
+  }
+  tapped = { x: e.clientX, y: e.clientY, at: Date.now(), does, one: ui.view === 'one' };
+}, true);
+
 // A phone does not let a page bring up the keyboard by itself, so the first touch anywhere on Home does it.
 // Where the box already has the cursor but no keyboard came, the cursor is taken off and put back within the touch.
 let held = false;
@@ -2581,7 +2925,10 @@ document.addEventListener('click', (e) => {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
-  if (justNow(ui.flipAt)) return; // the page has just changed under the finger
+  if (justNow(ui.flipAt)) { // the page has just changed under the finger
+    if (el.tagName === 'A') e.preventDefault();
+    return;
+  }
   const act = el.dataset.act;
   const id = el.dataset.id;
   const closeSheet = () => {
@@ -2613,8 +2960,133 @@ document.addEventListener('click', (e) => {
       ui.about = !ui.about;
       render();
       break;
-    case 'one-smaller':
-      if (!justNow(ui.cardAt)) smaller();
+    case 'one-stuck': {
+      // "I'm stuck": nothing changes until something is chosen in the sheet.
+      const row = ui.view === 'one' && ui.card && model.rows.get(ui.card.id);
+      if (!row || ui.tiny || ui.sheet || justNow(ui.cardAt) || ui.leaving.size) break;
+      const step = stepOf(shownFace(row, model.rows, cardMemory()));
+      count({ why: 1, mvNone: 1 });
+      ui.sheet = { type: 'move', id: row.id, at: Date.now(), step, spot: spotOf(el), rested: false, fall: 'mvNone', from: 'one-stuck' };
+      ui.toast = null; // Undo for the one before would bring that one back under this sheet
+      renderToast();
+      render();
+      break;
+    }
+    case 'one-place':
+    case 'one-plan':
+      // A link: the browser opens it. The card has just changed under the finger: then the tap was for the one before.
+      if (justNow(ui.cardAt)) e.preventDefault();
+      break;
+    case 'one-hand': {
+      const row = ui.view === 'one' && ui.card && model.rows.get(ui.card.id);
+      if (!row || ui.tiny || justNow(ui.cardAt) || ui.leaving.size) break;
+      const face = shownFace(row, model.rows, cardMemory());
+      // Changed since it was drawn: the tap was for what was on the screen.
+      if (`${row.id} ${face.id} ${face.text}` !== ui.cardWas) {
+        render();
+        break;
+      }
+      if (!actions.hand(row.id)) render(); // the switch was turned off in another window: the button goes
+      break;
+    }
+    case 'one-take':
+      if (ui.card && !justNow(ui.cardAt)) actions.takeBack(ui.card.id);
+      break;
+    case 'take-back':
+      actions.takeBack(id);
+      break;
+    case 'pickup-switch':
+      local.set('keel.pickup', !pickupOn());
+      render();
+      $('[data-act="pickup-switch"]').focus({ preventScroll: true });
+      break;
+    case 'move-hand': {
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      const sheet = ui.sheet;
+      if (!stillThat(sheet)) {
+        notThat(sheet);
+        break;
+      }
+      unrest(sheet); // with Claude it is not offered anyway, and when it is back it is their turn at once
+      answered('mvClaude');
+      closeSheet();
+      if (!actions.hand(sheet.id)) render();
+      break;
+    }
+    case 'move-smaller': {
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      if (!stillThat(ui.sheet)) {
+        notThat(ui.sheet);
+        break;
+      }
+      // It stays on the page and gets smaller, so it does not rest after all.
+      unrest(ui.sheet);
+      answered('whyBig');
+      closeSheet();
+      render();
+      smaller();
+      break;
+    }
+    case 'move-ways':
+    case 'move-nottoday':
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      ui.sheet = nextSheet(act === 'move-ways' ? 'ways' : 'nottoday', el);
+      render();
+      break;
+    case 'move-notnow': {
+      // After "I'm stuck": this is the "Not now", said here.
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      const sheet = ui.sheet;
+      answered('whyNotNow');
+      closeSheet();
+      if (ui.card && ui.card.id === sheet.id) actions.rest(sheet.id);
+      else render();
+      break;
+    }
+    case 'ways-five': {
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      const sheet = ui.sheet;
+      if (!stillThat(sheet)) {
+        notThat(sheet);
+        break;
+      }
+      const row = model.rows.get(sheet.id);
+      unrest(sheet);
+      answered('mvFive');
+      closeSheet();
+      startFive(row, shownFace(row, model.rows, cardMemory()));
+      render();
+      $('[data-act="five-stop"]').focus({ preventScroll: true });
+      break;
+    }
+    case 'ways-first':
+    case 'ways-talk':
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      ui.sheet = nextSheet(act === 'ways-first' ? 'first' : 'talk', el);
+      render();
+      break;
+    case 'ways-cal': {
+      // A link to a new event in Google Calendar, filled in. The app sends nothing and the task does not change.
+      if (!ui.sheet || justOpened(ui.sheet)) {
+        e.preventDefault();
+        break;
+      }
+      const sheet = ui.sheet;
+      answered('mvCal');
+      // After the browser has taken the link: a link that is gone from the page may not be followed.
+      setTimeout(() => {
+        if (ui.sheet === sheet) closeMoving();
+      }, 0);
+      break;
+    }
+    case 'five-stop':
+    case 'five-on':
+      endFive();
+      break;
+    case 'five-end':
+      ui.last = null;
+      blank();
+      render();
       break;
     case 'sort-undo':
       ui.fix = null;
@@ -2713,7 +3185,7 @@ document.addEventListener('click', (e) => {
       break;
     case 'move':
       if (justOpened(ui.sheet)) break;
-      if (unasked(ui.sheet) === id) answered('whyDay');
+      if (moving(ui.sheet) === id) answered('whyDay');
       closeSheet();
       offOne(id);
       render();
@@ -2721,7 +3193,7 @@ document.addEventListener('click', (e) => {
       break;
     case 'waiting':
       if (justOpened(ui.sheet)) break;
-      if (unasked(ui.sheet) === id) answered('whyWaiting');
+      if (moving(ui.sheet) === id) answered('whyWaiting');
       closeSheet();
       offOne(id);
       actions.waiting(id);
@@ -2741,7 +3213,7 @@ document.addEventListener('click', (e) => {
     case 'drop':
       if (justOpened(ui.sheet)) break;
       // A repeating task is not dropped: this time is skipped, and the Ledger says so.
-      if (unasked(ui.sheet) === id) answered(model.rows.get(id) && model.rows.get(id).recurring ? 'whySkipped' : 'whyDropped');
+      if (moving(ui.sheet) === id) answered(model.rows.get(id) && model.rows.get(id).recurring ? 'whySkipped' : 'whyDropped');
       closeSheet();
       offOne(id);
       render();
@@ -2765,8 +3237,8 @@ document.addEventListener('click', (e) => {
       break;
     case 'close-sheet': {
       if (justOpened(ui.sheet)) break; // the second half of a double tap
-      if (unasked(ui.sheet)) {
-        closeUnasked(); // no answer is an answer: just not now
+      if (moving(ui.sheet)) {
+        closeMoving(); // no answer is an answer: just not now
         break;
       }
       // Closed without a word after a step was done: Claude finds the next one.
@@ -2819,27 +3291,9 @@ document.addEventListener('click', (e) => {
       actions.rest(ui.card.id, { ask, spot: ask ? { left: at.left, right: at.right, top: at.top, bottom: at.bottom } : null });
       break;
     }
-    case 'why-big': {
-      if (!ui.sheet || justOpened(ui.sheet)) break;
-      const row = model.rows.get(ui.sheet.id);
-      // The step was rewritten on another device while the question was open: the answer was about the one before.
-      if (!row || !ui.card || ui.card.id !== row.id || stepOf(shownFace(row, model.rows, cardMemory())) !== ui.sheet.step) {
-        closeUnasked();
-        break;
-      }
-      // It stays on the page and gets smaller, so it does not rest after all. What was counted for the step stays:
-      // the next "Not now" to it does not ask again.
-      saveMemory({ ...ui.sheet.before, skips: cardMemory().skips });
-      count({ rested: -1 });
-      answered('whyBig');
-      closeSheet();
-      render();
-      smaller();
-      break;
-    }
     case 'why-day':
       if (!ui.sheet || justOpened(ui.sheet)) break;
-      ui.sheet = { ...ui.sheet, type: 'later', at: Date.now(), why: true }; // closed without a day, it is "Not now" still
+      ui.sheet = { ...ui.sheet, type: 'later', at: Date.now(), why: true }; // closed without a day, nothing more happens
       render();
       break;
     case 'part-all':
@@ -2987,6 +3441,7 @@ document.addEventListener('click', (e) => {
       if (ui.claude && ui.claude.stop) ui.claude.stop.abort();
       break;
     case 'box-talk':
+      if (moving(ui.sheet) && justOpened(ui.sheet)) break; // the sheet has just come up under the finger
       boxTalk(el.dataset.talk);
       break;
     case 'claude-talk':
@@ -3044,6 +3499,22 @@ document.addEventListener('submit', (e) => {
     if (words) actions.step(form.dataset.id, words, next);
     else if (next) sorter.findStep(form.dataset.id);
     render();
+  } else if (form.id === 'first-form' || form.id === 'talk-form') {
+    const sheet = ui.sheet;
+    const words = String(new FormData(form).get(form.id === 'first-form' ? 'first' : 'said') || '').replace(/\s+/g, ' ').trim();
+    if (!sheet || justOpened(sheet) || !words) return; // nothing to go on, or the second half of a double tap
+    if (!stillThat(sheet)) {
+      notThat(sheet, words);
+      return;
+    }
+    unrest(sheet);
+    answered(form.id === 'first-form' ? 'mvFirst' : 'mvTalk');
+    ui.sheet = null;
+    if (form.id === 'first-form') actions.first(sheet.id, ui.card.face || sheet.id, words);
+    else {
+      render();
+      smaller(words);
+    }
   } else if (form.id === 'teach-form') {
     const words = String(new FormData(form).get('text') || '').trim();
     if (!words) return;
@@ -3205,7 +3676,7 @@ document.addEventListener('change', (e) => {
     if (again) again.focus();
   } else if (e.target.id === 'pick-day' && e.target.value) {
     const id = e.target.dataset.id;
-    if (unasked(ui.sheet) === id) answered('whyDay');
+    if (moving(ui.sheet) === id) answered('whyDay');
     ui.sheet = null;
     offOne(id);
     render();
@@ -3232,13 +3703,15 @@ document.addEventListener('keydown', (e) => {
       render();
     } else if (ui.fix) {
       closeFix();
-    } else if (unasked(ui.sheet)) {
-      closeUnasked();
+    } else if (moving(ui.sheet)) {
+      closeMoving();
     } else if (ui.sheet) {
       const next = ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       ui.sheet = null;
       render();
       if (next) sorter.findStep(next);
+    } else if (ui.five) {
+      endFive();
     } else if (ui.view === 'one') {
       blank();
       render();
@@ -3271,7 +3744,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   // Not while the question is open: the keys for a new thought and for Tell Claude belong to the page behind it.
-  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix || unasked(ui.sheet)) return;
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix || moving(ui.sheet)) return;
   if (e.key === 'n' || e.key === '/') {
     e.preventDefault();
     ($('#dump') || $('#capture')).focus();
@@ -3381,7 +3854,12 @@ function look() {
   const gone = leftAt ? Date.now() - leftAt : 0;
   // The one thing was asked for then, not now. After a short look elsewhere, to copy a number, it is still there.
   // Only words typed in its sheet keep it open longer.
-  if (ui.view === 'one' && gone > 2 * 60000 && ![...document.querySelectorAll('#overlay input, #overlay textarea')].some((i) => i.value !== i.defaultValue)) {
+  // And the five minutes: a phone put away while they run shows them when it is looked at again.
+  if (ui.five) {
+    tickFive();
+    if (!ui.five.over) holdScreen(); // the phone let go of it when the app went out of sight
+  }
+  if (ui.view === 'one' && gone > 2 * 60000 && !fiveOn() && ![...document.querySelectorAll('#overlay input, #overlay textarea')].some((i) => i.value !== i.defaultValue)) {
     blank();
     render();
   }

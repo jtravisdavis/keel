@@ -5,10 +5,14 @@
 import { FIND, LABEL, dayString } from './core.js';
 import { nextRepeat, pinRepeat } from './repeat.js';
 import { CLOCKS, cleanPoint } from './space.js';
+import { readHanded } from './move.js';
 
 export const COLUMNS = [
   'Task', 'Status', 'Side', 'Due', 'Time', 'Repeats', 'Deadline', 'Minutes', 'Labels', 'Fixed day', 'First step', 'Step minutes', 'Bundle', 'Why', 'Notes', 'Comments',
   'Urgent', 'Impact', 'Focus', 'Action', 'Work', 'Weight', 'Sure', 'Loss', 'Clock', 'Placed', 'Step of', 'Order', 'Added', 'Changed', 'Finished', 'Id',
+  // Handed to Claude, see move.js. They come last, which is where a device with an older version of the app keeps
+  // columns it does not know: the two then agree on the order, whichever of them saved last.
+  'Claude', 'Claude link',
 ];
 // Where the task sits, on scales from 0 to 100, and the day it was put there. See space.js.
 const SCALES = { Urgent: 'urgent', Impact: 'impact', Focus: 'focus', Action: 'act', Work: 'work', Weight: 'weight', Sure: 'sure', Loss: 'loss' };
@@ -177,6 +181,8 @@ export function fromCsv(text) {
       added_at: get('Added') || null,
       updated_at: get('Changed') || get('Added') || null,
       finished_at: get('Finished') || null,
+      handed: readHanded(get('Claude')),
+      handed_link: get('Claude link'),
       ...(Object.keys(extra).length ? { extra } : {}),
     });
   });
@@ -214,6 +220,8 @@ function cellsOf(t) {
     Changed: t.updated_at,
     Finished: t.finished_at,
     Id: t.id,
+    Claude: t.handed || '',
+    'Claude link': t.handed_link || '',
   };
 }
 
@@ -239,7 +247,9 @@ export function applyOp(rows, op) {
   const t = rows.get(id);
   const at = op.createdAt || new Date().toISOString();
   const put = (key, value) => rows.set(key, value);
-  const finish = (task, status) => put(task.id, { ...task, status, checked: true, finished_at: at, updated_at: at, _pending: true });
+  // Finished or dropped, it is not with Claude any more: both cells are emptied, so that no session takes up or goes on
+  // with something that is over.
+  const finish = (task, status) => put(task.id, { ...task, status, checked: true, finished_at: at, updated_at: at, ...NOT_HANDED, _pending: true });
 
   if (op.kind === 'add') {
     if (t) return;
@@ -298,7 +308,7 @@ export function applyOp(rows, op) {
       const time = was ? was.slice(10) : '';
       const next = next0(was);
       // A rule the app cannot read: the task keeps its rule, loses its date, and asks for one under "No date yet".
-      put(id, { ...t, due: { ...t.due, string: next && was ? pinRepeat(t.due.string, was.slice(0, 10)) : t.due.string, date: next ? `${next}${time}` : null }, finished_at: at, updated_at: at, _pending: true });
+      put(id, { ...t, due: { ...t.due, string: next && was ? pinRepeat(t.due.string, was.slice(0, 10)) : t.due.string, date: next ? `${next}${time}` : null }, finished_at: at, updated_at: at, ...NOT_HANDED, _pending: true });
       // Its steps start again with it.
       for (const s of inside(rows, id)) if (s.status === 'done') put(s.id, { ...s, status: 'open', checked: false, finished_at: null, updated_at: at, _pending: true });
       return;
@@ -314,8 +324,20 @@ export function applyOp(rows, op) {
       // Nothing to undo: it is as it was already, or it has been finished once more after this Undo.
       if (now && ((now.finished_at || null) === (was.finished_at || null) || now.finished_at > at)) continue;
       const again = { status: was.status || 'open', checked: Boolean(was.checked), labels: was.labels || [], due: was.due || null, finished_at: was.finished_at || null };
-      put(was.id, { ...was, ...(now || {}), ...again, updated_at: at, _pending: true });
+      // Its hand-over to Claude comes back only as the app's own word for it. What a session wrote there is never
+      // written by the app, so that stays away, and so does its link. What stands there now is left alone.
+      const held = now && (now.handed || now.handed_link) ? { handed: now.handed, handed_link: now.handed_link } : { ...NOT_HANDED, handed: was.handed === 'asked' ? 'asked' : '' };
+      put(was.id, { ...was, ...(now || {}), ...again, ...held, updated_at: at, _pending: true });
     }
+  } else if (op.kind === 'hand') {
+    // "Claude, do this", and "Take it back". The first writes the one word the app may write, and only into an
+    // empty cell of an open task: a task that a session has taken up meanwhile is left as that session wrote it.
+    // The second empties both cells, whatever stands there, but for one case: taken back while it still said "asked"
+    // on that device, and a session has written there since. That is asked about first, so it is left as it is.
+    if (!t || t.status !== 'open') return;
+    if (op.back ? !t.handed && !t.handed_link : Boolean(t.handed)) return;
+    if (op.back && op.saw === 'asked' && t.handed && t.handed !== 'asked') return;
+    put(id, { ...t, handed: op.back ? '' : 'asked', handed_link: '', updated_at: at, _pending: true });
   } else if (op.kind === 'learn') {
     if (!t) put(id, { id, content: op.text, status: 'learned', checked: false, labels: [], added_at: at, updated_at: at, _pending: true });
   } else if (op.kind === 'forget') {
@@ -348,6 +370,8 @@ export function applyOp(rows, op) {
     for (const old of op.ids) if (rows.has(old) && rows.get(old).checked) rows.delete(old);
   }
 }
+
+const NOT_HANDED = { handed: '', handed_link: '' };
 
 /** The task a step is in, the task that one is in, and so on. */
 function above(rows, t) {

@@ -2950,7 +2950,7 @@ test('a swipe leads from Home to the lists on one side and the one thing on the 
   assert.equal(await page.inputValue('#dump'), 'half a thought');
   await swipe(-200);
   assert.equal(await at(), 'one', 'on the other side lies the one thing, with no list on the way');
-  assert.match(await page.locator('.one').innerText(), /^Làm gì\?\s+Book the venue\s+Done\s+Not now\s+Smaller$/);
+  assert.match(await page.locator('.one').innerText(), /^Làm gì\?\s+Book the venue\s+Done\s+Not now\s+I’m stuck$/);
   await swipe(-200);
   assert.equal(await at(), 'one', 'and nothing behind it');
   await swipe(200);
@@ -3146,7 +3146,7 @@ test('the page asks "Làm gì?" and it can be asked back, typed or at the end of
   await ctx.close();
 });
 
-test('Smaller gives a smaller way in for today, and Done then finishes only that', async () => {
+test('"Make it smaller" gives a smaller way in for today, and Done then finishes only that', async () => {
   const api = fakeSheet();
   const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
   const claude = fakeClaude();
@@ -3159,12 +3159,19 @@ test('Smaller gives a smaller way in for today, and Done then finishes only that
   await page.press('#dump', 'Enter');
   await page.waitForSelector('.one');
   await page.waitForTimeout(450);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /Open the letter/.test(document.querySelector('.one-step').innerText));
   await page.waitForTimeout(450);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /^Two minutes, then stop: Open the letter on the desk$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
-  assert.equal(await page.locator('[data-act="one-smaller"]').count(), 0, 'it never gets bigger again, and there it ends');
+  // It never gets bigger again, and there it ends: "Get it moving" does not offer it any more.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="one-stuck"]');
+  await page.waitForSelector('.sheet.moving');
+  assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.match(await stepText(page), /^Two minutes, then stop: /, '"I’m stuck", closed again, changed nothing');
   await settle(page);
   assert.equal(api.writes().length, before, 'nothing on the list changes');
 
@@ -3264,14 +3271,14 @@ const awake = (page, id) => page.evaluate((task) => {
   delete rest[task];
   localStorage.setItem('keel.card', JSON.stringify({ ...m, rest, last: [] }));
 }, id);
-const saidNotNow = (page, id) => page.evaluate((task) => ((JSON.parse(localStorage.getItem('keel.card')).skips || {})[task] || { n: 0 }).n, id);
+const saidNotNow = (page, id) => page.evaluate((task) => (((JSON.parse(localStorage.getItem('keel.card')) || {}).skips || {})[task] || { n: 0 }).n, id);
 // The step those were said to.
-const countedFor = (page, id) => page.evaluate((task) => ((JSON.parse(localStorage.getItem('keel.card')).skips || {})[task] || {}).step, id);
-const resting = (page, id) => page.evaluate((task) => Boolean(JSON.parse(localStorage.getItem('keel.card')).rest[task]), id);
+const countedFor = (page, id) => page.evaluate((task) => (((JSON.parse(localStorage.getItem('keel.card')) || {}).skips || {})[task] || {}).step, id);
+const resting = (page, id) => page.evaluate((task) => Boolean(((JSON.parse(localStorage.getItem('keel.card')) || {}).rest || {})[task]), id);
 const restsUntil = (page, id) => page.evaluate((task) => Date.parse(JSON.parse(localStorage.getItem('keel.card')).rest[task]), id);
 const whyTexts = (page) => page.locator('.sheet button').allInnerTexts();
-// How often the question came up, and how it was answered, in the Ledger's order:
-// too big, waiting, dropped, skipped this time, another day, just not now.
+// How often "Get it moving" came up after a second "Not now", and what was chosen, for the answers it had before it
+// got its name: made smaller, waiting, dropped, skipped this time, another day, just not now.
 const whyCounts = (page) => page.evaluate(() => {
   const u = JSON.parse(localStorage.getItem('keel.use')) || {};
   return ['why', 'whyBig', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow'].map((k) => u[k] || 0);
@@ -3280,12 +3287,29 @@ const whyCounts = (page) => page.evaluate(() => {
 const putAside = (page) => page.evaluate(() => (JSON.parse(localStorage.getItem('keel.use')) || {}).rested || 0);
 // "Not now" was said once before to the step each of these shows, so the next one asks.
 const saidOnce = (...tasks) => `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: ${JSON.stringify(Object.fromEntries(tasks.map((t) => [t.id, { n: 1, day: day(0), step: t.step || t.content }])))} }))`;
-// For a second after it comes up, the question takes no tap.
+// For a second after it comes up, a sheet of "Get it moving" takes no tap.
 const quiet = (page) => page.waitForTimeout(1100);
+// The four answers of "Not today" are one row further in: from "Get it moving" once it takes taps, or as soon as it is up.
+const toNotToday = async (page) => {
+  await page.click('.sheet [data-act="move-nottoday"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not today');
+  await quiet(page);
+};
+const notToday = async (page) => {
+  await quiet(page);
+  await toNotToday(page);
+};
+// "Make it smaller" left the row of buttons: it is "I'm stuck", and then that row.
+const makeSmaller = async (page) => {
+  await page.click('[data-act="one-stuck"]');
+  await page.waitForSelector('.sheet.moving');
+  await quiet(page);
+  await page.click('.sheet [data-act="move-smaller"]');
+};
 const sheetHead = (page) => page.locator('.sheet h2').innerText();
 const inert = (page) => page.evaluate(() => document.querySelector('#app').inert);
 
-test('the second "Not now" to the same step asks what is in the way, and no answer is just "Not now"', async () => {
+test('the second "Not now" to the same step brings up "Get it moving", and no choice there is just "Not now"', async () => {
   const api = fakeSheet();
   const venue = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], step: 'Open the booking page of the hall', stepMinutes: 3, minutes: 30, at: { ...AT, impact: 90 } });
   api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
@@ -3305,19 +3329,24 @@ test('the second "Not now" to the same step asks what is in the way, and no answ
   assert.equal(await stepText(page), 'Open the booking page of the hall');
   await page.click('[data-act="card-rest"]');
   await page.waitForSelector('.sheet');
-  assert.equal(await sheetHead(page), 'What’s in the way?');
-  assert.equal(await page.locator('.toast').count(), 0, 'the Undo of the "Not now" before is gone: it would put that one back under the question');
+  assert.equal(await sheetHead(page), 'Get it moving');
+  assert.equal(await page.locator('.toast').count(), 0, 'the Undo of the "Not now" before is gone: it would put that one back under the sheet');
   assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
-  assert.deepEqual(await whyTexts(page), ['It’s too big or unclear', 'I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  assert.deepEqual(await whyTexts(page), ['Make it smaller', 'More ways', 'Not today']);
   assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
   assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', 'the step is still behind it');
   // "Not now" has taken effect by now. The question is an extra on top of it.
   assert.equal(await resting(page, venue.id), true);
   assert.equal(await saidNotNow(page, venue.id), 2);
   assert.equal(await putAside(page), 2);
-  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'until an answer takes its place, it stands as "just not now"');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'until a choice takes its place, it stands as "just not now"');
 
-  await quiet(page);
+  // "Not today" holds what the question had before: waiting, dropping, another day, and just not now.
+  await notToday(page);
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
+  assert.deepEqual(await whyTexts(page), ['I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/);
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'looking at the answers is not one');
   await page.click('.sheet [data-act="close-sheet"]');
   await page.waitForSelector('#dump');
   assert.equal(await onHome(page), true);
@@ -3388,7 +3417,7 @@ test('the second "Not now" to the same step asks what is in the way, and no answ
   await ctx.close();
 });
 
-test('what is in the way: "Not now" has taken effect before any answer: left by Back, put away, reloaded, another list opened or closed, the step rests and is not asked about again', async () => {
+test('get it moving: "Not now" has taken effect before any answer: left by Back, put away, reloaded, another list opened or closed, the step rests and is not asked about again', async () => {
   const api = fakeSheet();
   const titles = ['Book the venue', 'Order the chairs', 'Buy soap', 'Water the plants', 'Sweep the yard'];
   const [venue, chairs, soap, plants, yard] = titles.map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - 15 * i } }));
@@ -3404,7 +3433,7 @@ test('what is in the way: "Not now" has taken effect before any answer: left by 
     assert.equal(await stepText(page), t.content);
     const from = await page.evaluate(() => Date.now());
     await page.click('[data-act="card-rest"]');
-    await page.waitForSelector('.sheet.why');
+    await page.waitForSelector('.sheet.moving');
     const to = await page.evaluate(() => Date.now());
     aside += 1;
     came += 1;
@@ -3475,9 +3504,9 @@ test('what is in the way: "Not now" has taken effect before any answer: left by 
 
   // "It's for another day", and then no day: closed, it is "Just not now", with the Undo of that "Not now".
   await ask(yard);
-  await quiet(page);
+  await notToday(page);
   await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
   assert.deepEqual(await whyCounts(page), [came, 0, 0, 0, 0, 0, came], 'not "for another day" before a day is given');
   await page.keyboard.press('Escape');
   await page.waitForSelector('#dump');
@@ -3502,7 +3531,7 @@ test('what is in the way: "Not now" has taken effect before any answer: left by 
   await ctx.close();
 });
 
-test('what is in the way: for one second after it comes up nothing in it takes a tap, and the same goes for the day sheet it opens', async () => {
+test('get it moving: for one second after it comes up nothing in it takes a tap, and the same goes for "Not today" and the day sheet behind it', async () => {
   const api = fakeSheet();
   const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(venue) });
@@ -3529,23 +3558,32 @@ test('what is in the way: for one second after it comes up nothing in it takes a
   };
 
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   // A double tap is over within half a second. 400 ms is what the app's other sheets wait.
   for (const ms of [0, 400, 999]) {
     await clockAt(ms);
-    await tapAll(['[data-act="why-big"]', '[data-act="waiting"]', '[data-act="drop"]', '[data-act="why-day"]', '[data-act="close-sheet"]']);
-    await untouched('What’s in the way?', ms);
+    await tapAll(['[data-act="move-smaller"]', '[data-act="move-ways"]', '[data-act="move-nottoday"]']);
+    await untouched('Get it moving', ms);
   }
   await clockAt(1000);
-  await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
-  // The day sheet came up under the same finger, a second after the question.
+  await page.click('.sheet [data-act="move-nottoday"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not today');
+  // "Not today" came up under the same finger, a second after "Get it moving".
   for (const ms of [1000, 1400, 1999]) {
     await clockAt(ms);
-    await tapAll(['[data-days="1"]', '[data-days="3"]', '[data-days="7"]', '[data-act="waiting"]', '[data-act="drop"]']);
-    await untouched('Not now', ms);
+    await tapAll(['[data-act="waiting"]', '[data-act="drop"]', '[data-act="why-day"]', '[data-act="close-sheet"]']);
+    await untouched('Not today', ms);
   }
   await clockAt(2000);
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
+  // And the day sheet a second after that.
+  for (const ms of [2000, 2400, 2999]) {
+    await clockAt(ms);
+    await tapAll(['[data-days="1"]', '[data-days="3"]', '[data-days="7"]']);
+    await untouched('Which day?', ms);
+  }
+  await clockAt(3000);
   await page.click('.sheet [data-days="1"]');
   await page.waitForSelector('#dump');
   await settle(page);
@@ -3555,7 +3593,7 @@ test('what is in the way: for one second after it comes up nothing in it takes a
   await ctx.close();
 });
 
-test('what is in the way: nothing that changes the task lies where "Not now" was, on a small, a low or a wide screen, and tapping there again changes nothing', async () => {
+test('get it moving: nothing that changes the task lies where "Not now" was, on a small, a low or a wide screen, and tapping there again changes nothing', async () => {
   for (const [width, height] of [[390, 844], [320, 568], [300, 440], [240, 480], [800, 360], [1280, 400]]) {
     const size = `${width}x${height}`;
     const api = fakeSheet();
@@ -3567,8 +3605,8 @@ test('what is in the way: nothing that changes the task lies where "Not now" was
     const spot = await page.locator('[data-act="card-rest"]').boundingBox();
     const [x, y] = [spot.x + spot.width / 2, spot.y + spot.height / 2];
     await page.mouse.dblclick(x, y);
-    await page.waitForSelector('.sheet.why');
-    assert.equal(await sheetHead(page), 'What’s in the way?', `${size}: the second half of the double tap did nothing`);
+    await page.waitForSelector('.sheet.moving');
+    assert.equal(await sheetHead(page), 'Get it moving', `${size}: the second half of the double tap did nothing`);
     // What a finger on that spot reaches now.
     const under = await page.evaluate((b) => {
       const acts = new Set();
@@ -3581,13 +3619,13 @@ test('what is in the way: nothing that changes the task lies where "Not now" was
       }
       return [...acts];
     }, spot);
-    assert.deepEqual(under.filter((a) => !['', 'close-sheet', 'why-day'].includes(a)), [], `${size}: only what changes nothing`);
-    // On a phone that is so by the order of the answers alone: nothing had to move. On the two small screens it had to.
-    const lifted = await page.evaluate(() => document.querySelector('.sheet.why').style.getPropertyValue('--lift') !== '');
-    if (height >= 560 || width >= 800) assert.equal(lifted, false, `${size}: the last two answers are where "Not now" was, or nothing is`);
-    else assert.equal(lifted, true, `${size}: the answers moved up`);
-    const skip = await page.locator('.sheet [data-act="close-sheet"]').boundingBox();
-    assert.ok(skip.y >= 0 && skip.y + skip.height <= height, `${size}: "Just not now" is in sight without scrolling`);
+    // Beside the sheet, on a wide screen, a tap closes it: that is "Just not now", which the step is already.
+    assert.deepEqual(under.filter((a) => !['', 'close-sheet', 'move-ways', 'move-nottoday'].includes(a)), [], `${size}: only what leads on or closes, and changes nothing`);
+    // That is so by the order of the rows alone: the last two only lead on, and nothing had to move.
+    const lifted = await page.evaluate(() => document.querySelector('.sheet.moving').style.getPropertyValue('--lift') !== '');
+    assert.equal(lifted, false, `${size}: the last two rows are where "Not now" was, or nothing is`);
+    const last = await page.locator('.sheet [data-act="move-nottoday"]').boundingBox();
+    assert.ok(last.y >= 0 && last.y + last.height <= height, `${size}: "Not today" is in sight without scrolling`);
     const head = await page.locator('.sheet h2').boundingBox();
     assert.ok(head.y + head.height > 0, `${size}: the question can be read`);
     // Once the question takes taps, a tap on the spot still changes nothing about the task.
@@ -3596,13 +3634,13 @@ test('what is in the way: nothing that changes the task lies where "Not now" was
     await settle(page);
     assert.equal(api.writes().length, before, `${size}: nothing on the list changed`);
     assert.deepEqual([hall.checked, hall.labels.includes('waiting'), hall.due.date], [false, false, day(0)], size);
-    assert.deepEqual((await whyCounts(page)).slice(1, 5), [0, 0, 0, 0], `${size}: not too big, not waiting, not dropped, not skipped`);
+    assert.deepEqual((await whyCounts(page)).slice(1, 5), [0, 0, 0, 0], `${size}: not made smaller, not waiting, not dropped, not skipped`);
     assert.deepEqual(errors, [], size);
     await ctx.close();
   }
 });
 
-test('what is in the way: while it is open, keys and the page behind it do nothing, and the keyboard is in the question and then back where it was', async () => {
+test('get it moving: while it is open, keys and the page behind it do nothing, and the keyboard is in the question and then back where it was', async () => {
   const api = fakeSheet();
   const rent = api.add('Pay the rent', { day: day(0), labels: ['work'], every: 'every month', at: { ...AT, impact: 90 } });
   const letter = api.add('Answer the letter', { day: day(0), labels: ['work'], step: 'Write the first paragraph', at: { ...AT, impact: 50 } });
@@ -3622,13 +3660,13 @@ test('what is in the way: while it is open, keys and the page behind it do nothi
   assert.equal(await stepText(page), 'Pay the rent');
   await page.focus('[data-act="card-rest"]');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   assert.equal(await focusOn(), 'the question');
   assert.equal(await inert(page), true);
   assert.equal(await page.evaluate(() => {
     const s = document.querySelector('.sheet');
     return `${s.getAttribute('role')}, ${s.getAttribute('aria-modal')}, ${document.getElementById(s.getAttribute('aria-labelledby')).innerText}`;
-  }), 'dialog, true, What’s in the way?');
+  }), 'dialog, true, Get it moving');
 
   // Done, behind it, cannot be reached with the keyboard.
   await page.evaluate(() => document.querySelector('[data-act="card-done"]').focus());
@@ -3637,7 +3675,7 @@ test('what is in the way: while it is open, keys and the page behind it do nothi
   // The page's own keys: a new thought, Tell Claude, and a letter, which elsewhere goes to the empty page.
   for (const key of ['n', '/', 'c', 'x']) {
     await page.keyboard.press(key);
-    assert.equal(await page.locator('.sheet.why').count(), 1, `the key ${key}`);
+    assert.equal(await page.locator('.sheet.moving').count(), 1, `the key ${key}`);
     assert.equal(await page.locator('#claude-key-form, #claude-text, .claude-sheet').count(), 0, `the key ${key}`);
     assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', `the key ${key}`);
     assert.equal(await focusOn(), 'the question', `the key ${key}`);
@@ -3649,12 +3687,12 @@ test('what is in the way: while it is open, keys and the page behind it do nothi
     stops.push(await page.evaluate(() => (document.activeElement.closest('#app') ? 'the page behind' : document.activeElement.innerText || '')));
   }
   assert.equal(stops.includes('the page behind'), false);
-  assert.deepEqual(stops.slice(0, 5), ['It’s too big or unclear', 'I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
+  assert.deepEqual(stops.slice(0, 3), ['Make it smaller', 'More ways', 'Not today']);
   await settle(page);
   assert.deepEqual([rent.checked, rent.due.date], [false, day(0)], 'nothing was done to it');
   assert.equal(api.writes().length, before);
   assert.equal(await page.locator('.toast').count(), 0);
-  assert.equal(await page.locator('.sheet.why').count(), 1);
+  assert.equal(await page.locator('.sheet.moving').count(), 1);
 
   // Escape closes it as "Just not now", and the empty page has the keyboard as it always does.
   await page.keyboard.press('Escape');
@@ -3668,10 +3706,10 @@ test('what is in the way: while it is open, keys and the page behind it do nothi
   assert.equal(await stepText(page), 'Write the first paragraph');
   await page.focus('[data-act="card-rest"]');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   await quiet(page);
   await page.keyboard.press('Tab');
-  assert.equal(await focusOn(), 'why-big');
+  assert.equal(await focusOn(), 'move-smaller');
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => /^Two minutes, then stop: Write the first paragraph$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
   assert.equal(await page.locator('.sheet').count(), 0);
@@ -3682,7 +3720,7 @@ test('what is in the way: while it is open, keys and the page behind it do nothi
   await ctx.close();
 });
 
-test('what is in the way: the count is for the step: rewritten with "Change it" or on another device it starts anew, and a smaller one made of it does not', async () => {
+test('get it moving: the count is for the step: rewritten with "Change it" or on another device it starts anew, and a smaller one made of it does not', async () => {
   const api = fakeSheet();
   const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter' });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
@@ -3698,7 +3736,7 @@ test('what is in the way: the count is for the step: rewritten with "Change it" 
     await restOver(page);
     await askNow(page);
     await page.click('[data-act="card-rest"]');
-    await page.waitForSelector('.sheet.why');
+    await page.waitForSelector('.sheet.moving');
     await page.keyboard.press('Escape');
     await page.waitForSelector('#dump');
     await restOver(page);
@@ -3725,7 +3763,7 @@ test('what is in the way: the count is for the step: rewritten with "Change it" 
 
   // A smaller one made of it for today is still that step: "Not now" was said to it twice, so this one does not ask.
   await askNow(page);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /^Two minutes, then stop: Look in the blue folder$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
   await page.waitForTimeout(450);
   await page.click('[data-act="card-rest"]');
@@ -3737,12 +3775,12 @@ test('what is in the way: the count is for the step: rewritten with "Change it" 
   await askNow(page);
   assert.match(await stepText(page), /^Two minutes, then stop: /);
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('what is in the way: a step that Tell Claude rewrote starts its count anew', async () => {
+test('get it moving: a step that Tell Claude rewrote starts its count anew', async () => {
   const api = fakeSheet();
   const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter' });
   const claude = fakeClaude();
@@ -3770,31 +3808,31 @@ test('what is in the way: a step that Tell Claude rewrote starts its count anew'
   await restOver(page);
   await askNow(page);
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('what is in the way: while it is open the step is rewritten or finished on another device: "too big" then makes nothing smaller, and nothing breaks', async () => {
+test('get it moving: while it is open the step is rewritten or finished on another device: "Make it smaller" then makes nothing smaller, and nothing breaks', async () => {
   const api = fakeSheet();
   const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], step: 'Count the guests', stepMinutes: 2, minutes: 40, at: { ...AT, impact: 90 } });
   const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(chairs, venue) });
   await settle(page);
 
-  // Rewritten elsewhere. "Too big" was about the step before, so it is no answer: the question closes as "Just not now".
+  // Rewritten elsewhere. "Make it smaller" was about the step before, so it does nothing: the sheet closes as "Just not now".
   await askNow(page);
   assert.equal(await stepText(page), 'Count the guests');
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   await quiet(page);
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await elsewhere(page, api, chairs, { step: 'Ask Dana how many are coming' });
-  assert.equal(await page.locator('.sheet.why').count(), 1, 'the question stays');
+  assert.equal(await page.locator('.sheet.moving').count(), 1, 'the question stays');
   assert.equal(await stepText(page), 'Ask Dana how many are coming', 'the page behind it is drawn anew');
-  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'waiting', 'and the keyboard is on the answer it was on');
-  await page.click('.sheet [data-act="why-big"]');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'move-ways', 'and the keyboard is on the row it was on');
+  await page.click('.sheet [data-act="move-smaller"]');
   await page.waitForSelector('#dump');
   await settle(page);
   assert.equal(await onHome(page), true);
@@ -3816,7 +3854,7 @@ test('what is in the way: while it is open the step is rewritten or finished on 
   await askNow(page);
   assert.equal(await stepText(page), 'Book the venue');
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   await elsewhere(page, api, venue, { checked: true, status: 'done', finished_at: new Date().toISOString() });
   assert.equal(await onHome(page), true);
   assert.equal(await page.locator('.sheet').count(), 0);
@@ -3826,7 +3864,7 @@ test('what is in the way: while it is open the step is rewritten or finished on 
   await ctx.close();
 });
 
-test('what is in the way: a new day, Waiting or a drop given from a list starts the count again too', async () => {
+test('get it moving: a new day, Waiting or a drop given from a list starts the count again too', async () => {
   const api = fakeSheet();
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], at: AT });
   const soap = api.add('Buy soap', { day: day(0), labels: ['personal'], at: AT });
@@ -3859,7 +3897,7 @@ test('what is in the way: a new day, Waiting or a drop given from a list starts 
   await ctx.close();
 });
 
-test('what is in the way: a step done, or a smaller one made of it done, starts the count of "Not now" again', async () => {
+test('get it moving: a step done, or a smaller one made of it done, starts the count of "Not now" again', async () => {
   const api = fakeSheet();
   const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter', stepMinutes: 2, minutes: 40 });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
@@ -3878,7 +3916,7 @@ test('what is in the way: a step done, or a smaller one made of it done, starts 
   // Made smaller, and that little bit done: the step is still there, and something was done about it.
   await askNow(page);
   assert.equal(await stepText(page), 'Find the letter');
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /^Two minutes, then stop: Find the letter$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
   assert.equal(await saidNotNow(page, letter.id), 1, 'making it smaller is not doing it');
   await page.waitForTimeout(450);
@@ -3891,7 +3929,7 @@ test('what is in the way: a step done, or a smaller one made of it done, starts 
   await ctx.close();
 });
 
-test('what is in the way: a step done on Now starts the count again as well, also the step of something that repeats', async () => {
+test('get it moving: a step done on Now starts the count again as well, also the step of something that repeats', async () => {
   const api = fakeSheet();
   const report = api.add('Write the report', { day: day(0), labels: ['work'], minutes: 120, step: 'Open the old one', stepMinutes: 5, at: { ...AT, impact: 90 } });
   const month = api.add('Close the month', { day: day(0), every: 'every month', labels: ['work'], minutes: 60, step: 'Open the bank', stepMinutes: 5, at: { ...AT, impact: 20 } });
@@ -3931,7 +3969,7 @@ test('what is in the way: a step done on Now starts the count again as well, als
   await ctx.close();
 });
 
-test('what is in the way: waiting, another day and dropping each do that on top of "Not now", lead back to the empty page and have their own Undo', async () => {
+test('get it moving: waiting, another day and dropping each do that on top of "Not now", lead back to the empty page and have their own Undo', async () => {
   const api = fakeSheet();
   const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
   const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
@@ -3941,8 +3979,8 @@ test('what is in the way: waiting, another day and dropping each do that on top 
   const ask = async () => {
     await askNow(page);
     await page.click('[data-act="card-rest"]');
-    await page.waitForSelector('.sheet.why');
-    await quiet(page);
+    await page.waitForSelector('.sheet.moving');
+    await notToday(page);
   };
   const counted = () => page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card')).skips).length);
 
@@ -3962,7 +4000,7 @@ test('what is in the way: waiting, another day and dropping each do that on top 
   await ask();
   assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Order the chairs');
   await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
   // The second half of a double tap lands where "Next week" now is.
   await page.evaluate(() => document.querySelector('.sheet [data-days="7"]').click());
   assert.equal(chairs.due.date, day(0));
@@ -4009,7 +4047,7 @@ test('what is in the way: waiting, another day and dropping each do that on top 
   await ctx.close();
 });
 
-test('what is in the way: "It’s too big" makes the step smaller and stays, so it does not rest after all, and the next "Not now" does not ask again', async () => {
+test('get it moving: "Make it smaller" makes the step smaller and stays, so it does not rest after all, and the next "Not now" does not ask again', async () => {
   const api = fakeSheet();
   const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
@@ -4017,10 +4055,10 @@ test('what is in the way: "It’s too big" makes the step smaller and stays, so 
   const before = api.writes().length;
   await askNow(page);
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   assert.deepEqual([await resting(page, letter.id), await putAside(page)], [true, 1]);
   await quiet(page);
-  await page.click('.sheet [data-act="why-big"]');
+  await page.click('.sheet [data-act="move-smaller"]');
   await page.waitForFunction(() => /^Two minutes, then stop: Write the first paragraph$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
   assert.equal(await page.locator('.sheet').count(), 0);
   assert.equal(await page.evaluate(() => document.body.dataset.view), 'one');
@@ -4038,8 +4076,8 @@ test('what is in the way: "It’s too big" makes the step smaller and stays, so 
   await restOver(page, { [letter.id]: 1 }); // as after a step done and one more "Not now"
   await askNow(page);
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
-  assert.deepEqual(await whyTexts(page), ['I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  await page.waitForSelector('.sheet.moving');
+  assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
   await settle(page);
   assert.equal(api.writes().length, before, 'nothing on the list changed');
   assert.deepEqual(await whyCounts(page), [2, 1, 0, 0, 0, 0, 1]);
@@ -4060,7 +4098,7 @@ const toHome = async (page) => {
   await page.waitForTimeout(450);
 };
 
-test('what is in the way: the Ledger says how often it came up and what was answered, in numbers only, and Home says nothing', async () => {
+test('get it moving: the Ledger says how often it came up and what was answered, in numbers only, and Home says nothing', async () => {
   const api = fakeSheet();
   const titles = ['Book the venue', 'Order the chairs', 'Buy soap', 'Answer the letter', 'Pay the rent', 'Water the plants'];
   const tasks = titles.map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - 10 * i }, ...(t === 'Pay the rent' ? { every: 'every month' } : {}) }));
@@ -4069,21 +4107,21 @@ test('what is in the way: the Ledger says how often it came up and what was answ
 
   // Before it has ever come up, the Ledger has no line for it.
   await toLedger(page);
-  assert.doesNotMatch(await oneThing(page).innerText(), /in the way/);
+  assert.doesNotMatch(await oneThing(page).innerText(), /Get it moving|came up|Handed/);
   assert.equal(await oneThing(page).locator('p').count(), 1);
   await toHome(page);
 
   const ask = async (title) => {
     await askNow(page);
     await page.click('[data-act="card-rest"]');
-    await page.waitForSelector('.sheet.why');
+    await page.waitForSelector('.sheet.moving');
     assert.equal(await page.locator('.sheet .sheet-title').innerText(), title);
     await quiet(page);
   };
-  // Too big or unclear: it stays on the page, so "Not now" then puts it aside without asking again.
+  // Made smaller: it stays on the page, so "Not now" then puts it aside without asking again.
   await ask('Book the venue');
-  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'counted when it comes up, and as "just not now" until an answer takes that place');
-  await page.click('.sheet [data-act="why-big"]');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'counted when it comes up, and as "just not now" until a choice takes that place');
+  await page.click('.sheet [data-act="move-smaller"]');
   await page.waitForFunction(() => /^Two minutes, then stop: /.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
   assert.deepEqual(await whyCounts(page), [1, 1, 0, 0, 0, 0, 0]);
   await page.waitForTimeout(450);
@@ -4092,14 +4130,16 @@ test('what is in the way: the Ledger says how often it came up and what was answ
   assert.deepEqual(await whyCounts(page), [1, 1, 0, 0, 0, 0, 0], 'a "Not now" that does not ask is not counted here');
 
   await ask('Order the chairs');
+  await toNotToday(page);
   await page.click('.sheet [data-act="waiting"]');
   await page.waitForSelector('#dump');
   await settle(page);
   assert.deepEqual(await whyCounts(page), [2, 1, 1, 0, 0, 0, 0]);
 
   await ask('Buy soap');
+  await toNotToday(page);
   await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
   assert.deepEqual(await whyCounts(page), [3, 1, 1, 0, 0, 0, 1], 'not before a day is given');
   await quiet(page);
   await page.click('.sheet [data-days="1"]');
@@ -4108,14 +4148,16 @@ test('what is in the way: the Ledger says how often it came up and what was answ
   assert.deepEqual(await whyCounts(page), [3, 1, 1, 0, 0, 1, 0]);
 
   await ask('Answer the letter');
+  await toNotToday(page);
   await page.click('.sheet [data-act="drop"]');
   await page.waitForSelector('#dump');
   await settle(page);
   assert.deepEqual(await whyCounts(page), [4, 1, 1, 1, 0, 1, 0]);
 
-  // What repeats is not dropped: this time is skipped, and the question and the Ledger say so.
+  // What repeats is not dropped: this time is skipped, and the sheet and the Ledger say so.
   await ask('Pay the rent');
-  assert.deepEqual(await whyTexts(page), ['It’s too big or unclear', 'I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
+  await toNotToday(page);
+  assert.deepEqual(await whyTexts(page), ['I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
   await page.click('.sheet [data-act="drop"]');
   await page.waitForSelector('#dump');
   assert.match(await page.locator('.toast').innerText(), /^Skipped this time\.\s*Undo$/);
@@ -4130,7 +4172,7 @@ test('what is in the way: the Ledger says how often it came up and what was answ
   // Home stays as empty as it opens: no count, no badge, no word about any of this.
   assert.equal(await onHome(page), true);
   assert.equal((await page.locator('.home').innerText()).trim(), '');
-  assert.doesNotMatch(await page.locator('body').innerText(), /in the way|came up/);
+  assert.doesNotMatch(await page.locator('body').innerText(), /moving|came up|stuck|Claude/i);
 
   // Numbers only: nothing of a task is kept with them.
   const kept = await page.evaluate(() => localStorage.getItem('keel.use'));
@@ -4141,7 +4183,7 @@ test('what is in the way: the Ledger says how often it came up and what was answ
   await toLedger(page);
   const lines = await oneThing(page).locator('p').allInnerTexts();
   assert.equal(lines.length, 2);
-  assert.equal(lines[1], '“What’s in the way?” came up 6 times on this device: 1 too big or unclear, 1 waiting on someone, 1 dropped, 1 skipped this time, 1 for another day, 1 just not now.');
+  assert.equal(lines[1], '“Get it moving” came up 6 times on this device: 1 made smaller, 1 waiting on someone, 1 dropped, 1 skipped this time, 1 for another day, 1 just not now.');
   assert.doesNotMatch(lines[1], /venue|chairs|soap|letter|rent|plants/i);
 
   // Each number stands next to its own words: with a different number for each, no two can change places unseen.
@@ -4151,12 +4193,12 @@ test('what is in the way: the Ledger says how often it came up and what was answ
   });
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.view === 'ledger' && document.querySelector('h3'));
-  assert.equal((await oneThing(page).locator('p').allInnerTexts())[1], '“What’s in the way?” came up 21 times on this device: 2 too big or unclear, 1 waiting on someone, 4 dropped, 5 skipped this time, 3 for another day, 6 just not now.');
+  assert.equal((await oneThing(page).locator('p').allInnerTexts())[1], '“Get it moving” came up 21 times on this device: 2 made smaller, 1 waiting on someone, 4 dropped, 5 skipped this time, 3 for another day, 6 just not now.');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('what is in the way meets whose day it is: Waiting gives up a day of their own, and another day they pick becomes theirs', async () => {
+test('get it moving meets whose day it is: Waiting gives up a day of their own, and another day they pick becomes theirs', async () => {
   const api = fakeSheet();
   const own = api.add('Send the form to the school', { day: day(0), labels: ['work'], fixed: true, at: { ...AT, impact: 90 } });
   const picked = api.add('Sort the shelf', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
@@ -4167,9 +4209,9 @@ test('what is in the way meets whose day it is: Waiting gives up a day of their 
   const ask = async (title) => {
     await askNow(page);
     await page.click('[data-act="card-rest"]');
-    await page.waitForSelector('.sheet.why');
+    await page.waitForSelector('.sheet.moving');
     assert.equal(await page.locator('.sheet .sheet-title').innerText(), title);
-    await quiet(page);
+    await notToday(page);
   };
   // After an Undo it is on the list again, and still rests as "Not now" said. Its 3 hours over, it has no count.
   const backWithNoCount = async (t) => {
@@ -4199,7 +4241,7 @@ test('what is in the way meets whose day it is: Waiting gives up a day of their 
   assert.deepEqual(state(picked), [false, day(0), false]);
   await ask('Sort the shelf');
   await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
   await quiet(page);
   await page.click('.sheet [data-days="1"]');
   await page.waitForSelector('#dump');
@@ -4214,7 +4256,8 @@ test('what is in the way meets whose day it is: Waiting gives up a day of their 
   // Another day, from the calendar: the same, and it counts as "for another day".
   await ask('Label the boxes');
   await page.click('.sheet [data-act="why-day"]');
-  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
+  assert.deepEqual((await page.locator('.sheet .stack > *').allInnerTexts()).map((t) => t.split(/[,\n]/)[0].trim()), ['Tomorrow', 'In 3 days', 'Next week', 'Pick a day'], 'only days: waiting and drop were on the sheet before');
   await quiet(page);
   await page.fill('#pick-day', day(9));
   await page.waitForSelector('#dump');
@@ -4231,7 +4274,7 @@ test('what is in the way meets whose day it is: Waiting gives up a day of their 
   await ctx.close();
 });
 
-test('what is in the way: the card on Now never asks, and a "Not now" there counts for the step all the same', async () => {
+test('get it moving: the card on Now never asks, and a "Not now" there counts for the step all the same', async () => {
   const api = fakeSheet();
   const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
   const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
@@ -4260,10 +4303,1756 @@ test('what is in the way: the card on Now never asks, and a "Not now" there coun
   await askNow(page);
   assert.equal(await stepText(page), 'Order the chairs');
   await page.click('[data-act="card-rest"]');
-  await page.waitForSelector('.sheet.why');
+  await page.waitForSelector('.sheet.moving');
   assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1]);
   assert.deepEqual(errors, []);
   await ctx.close();
+});
+
+// ---------- Get it moving: the place a step is done, Claude, and the ways on when stuck ----------
+
+// "Claude picks up what I hand over" is on, as after the switch in the Ledger.
+const PICKUP = "localStorage.getItem('keel.pickup') || localStorage.setItem('keel.pickup', 'true');";
+// The address a Claude session writes into the list, in the shape the pickup uses.
+const SESSION = 'https://claude.ai/code/session_01AbCdEfGhJkLmNpQrStUv';
+// Everything the device counts about "Get it moving" and handing over, the ones above zero.
+const MOVE_KEYS = ['why', 'mvClaude', 'whyBig', 'mvFive', 'mvTalk', 'mvFirst', 'mvCal', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow', 'mvNone', 'handed', 'tookBack'];
+const moveCounts = (page) => page.evaluate((keys) => {
+  const u = JSON.parse(localStorage.getItem('keel.use')) || {};
+  return Object.fromEntries(keys.filter((k) => u[k]).map((k) => [k, u[k]]));
+}, MOVE_KEYS);
+const stuck = async (page) => {
+  await page.waitForTimeout(450); // a tap on a page that has just been drawn is taken for the one before
+  await page.click('[data-act="one-stuck"]');
+  await page.waitForSelector('.sheet.moving');
+  await quiet(page);
+};
+const toWays = async (page) => {
+  await page.click('.sheet [data-act="move-ways"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'More ways');
+  await quiet(page);
+};
+const sheetRows = (page) => page.locator('.sheet .stack > *').evaluateAll((els) => els.map((el) => el.innerText.replace(/\s*\n\s*/g, ' / ')));
+const waysOnPage = (page) => page.locator('.one-ways > *').allInnerTexts();
+const head = (api) => api.files.get('tasks.csv').text.split('\n')[0];
+// What the list holds for a task, without the cells that say where it stands with Claude and when it last changed.
+const rest = (api, t) => {
+  const { handed, handed_link: link, updated_at: changed, ...others } = api.rows().get(t.id);
+  return JSON.stringify(others);
+};
+// A place that is opened in a new tab answers here, so that no test reaches out to the web.
+const standIn = async (ctx, host) => {
+  const seen = [];
+  await ctx.route(`https://${host}/**`, (route) => {
+    seen.push(route.request());
+    return route.fulfill({ status: 200, contentType: 'text/html', body: '<title>stand-in</title>' });
+  });
+  return seen;
+};
+
+test('the step page: the place where the step is done is one tap away when its words make it plain, and below are Done, Not now and I’m stuck', async () => {
+  const api = fakeSheet();
+  const cases = {
+    'Email the caterer the headcount': ['Book the caterer', '', 'Open Mail', 'mail', 'mailto:?subject=Book%20the%20caterer'],
+    'Call the print shop on 555 010 7788': ['Print the banner', '', 'Call', 'call', 'tel:5550107788'],
+    'Text the neighbour about Friday': ['Find a sitter', '', 'Text', 'text', 'sms:'],
+    'Fill in the form at https://example.org/forms/7.': ['Renew the pass', '', 'Open the link', 'link', 'https://example.org/forms/7'],
+    'Check the amount': ['Pay the invoice', 'Portal: https://example.org/pay', 'Open the link', 'link', 'https://example.org/pay'],
+    'Phone the venue': ['Ask about the hall', 'Front desk 555 010 2030', 'Call', 'call', 'tel:5550102030'],
+    'Call the print shop about the banner': ['Ask about the banner', '', null],
+    'Water the plants': ['Water the plants', '', null],
+  };
+  Object.entries(cases).forEach(([step, [title, description]], i) => api.add(title, { day: day(0), labels: ['work'], step: step === title ? '' : step, description, at: { ...AT, impact: 95 - 5 * i } }));
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  const web = await standIn(ctx, 'example.org');
+  await settle(page);
+  const before = api.writes().length;
+  const seen = [];
+  for (let i = 0; i < Object.keys(cases).length; i += 1) {
+    await askNow(page);
+    // A web address in a step is shown as the name of its site.
+    const shown = await stepText(page);
+    const step = Object.keys(cases).find((s) => s.replace(/https:\/\/([^/\s]+)\S*/, '$1') === shown);
+    seen.push(step);
+    const [title, , say, kind, href] = cases[step];
+    assert.deepEqual(await page.locator('.one-do button').allInnerTexts(), ['Done', 'Not now', 'I’m stuck'], title);
+    if (!say) {
+      assert.equal(await page.locator('.one-ways').count(), 0, `${title}: nothing to open, so no button, and none for Claude while the switch is off`);
+    } else {
+      assert.deepEqual(await waysOnPage(page), [say], `${title}: one button, and no more`);
+      const door = page.locator('[data-act="one-place"]');
+      assert.deepEqual([await door.getAttribute('data-kind'), await door.getAttribute('href'), await door.getAttribute('target')], [kind, href, kind === 'link' ? '_blank' : null], title);
+      if (kind === 'link') {
+        // A web address opens beside the app, and the step is still there to come back to.
+        const [tab] = await Promise.all([ctx.waitForEvent('page'), door.click()]);
+        await tab.waitForLoadState();
+        assert.equal(tab.url(), href);
+        await tab.close();
+      } else {
+        // Mail, a call and a text belong to the phone. Here nothing answers them, and the page stays as it is.
+        await door.click();
+        await page.waitForTimeout(150);
+      }
+      assert.equal(await stepText(page), shown, `${title}: the step is still on the page`);
+      assert.equal(await page.locator('.sheet').count(), 0);
+    }
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    await page.waitForTimeout(450);
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(cases).sort(), 'each of them came up once');
+  await settle(page);
+  assert.equal(api.writes().length, before, 'opening a place changes nothing on the list');
+  assert.ok(web.length >= 2 && web.every((r) => r.frame().page() !== page), 'and the app itself asked the web for nothing');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the step page: the notes of a step inside a task are read for a place too, and a tap in the moment the step changes opens nothing', async () => {
+  const api = fakeSheet();
+  const outing = api.add('Plan the outing', { day: day(0), labels: ['work'], at: AT });
+  const trail = api.add('Look at the trail', { parent: outing.id, order: 1, description: 'Map: https://example.org/map' });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  const web = await standIn(ctx, 'example.org');
+  await settle(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Look at the trail');
+  assert.deepEqual(await waysOnPage(page), ['Open the link']);
+  assert.equal(await page.locator('[data-act="one-place"]').getAttribute('href'), 'https://example.org/map');
+  // Another device rewrites the step while a finger comes down: that tap was meant for the button before.
+  await page.evaluate(() => {
+    window.__early = null;
+    const look = new MutationObserver(() => {
+      const door = document.querySelector('[data-act="one-place"]');
+      if (!door || !door.href.endsWith('/parking')) return;
+      look.disconnect();
+      const tap = new MouseEvent('click', { bubbles: true, cancelable: true });
+      door.dispatchEvent(tap);
+      window.__early = tap.defaultPrevented;
+    });
+    look.observe(document.body, { childList: true, subtree: true });
+  });
+  await elsewhere(page, api, trail, { content: 'Look at https://example.org/parking' });
+  await page.waitForFunction(() => window.__early !== null);
+  assert.equal(await page.evaluate(() => window.__early), true, 'nothing was opened');
+  assert.equal(web.length, 0);
+  await page.waitForTimeout(450);
+  const [tab] = await Promise.all([ctx.waitForEvent('page'), page.click('[data-act="one-place"]')]);
+  await tab.waitForLoadState();
+  assert.equal(tab.url(), 'https://example.org/parking', 'a moment later a tap opens it');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"I’m stuck" brings up "Get it moving" and changes nothing by itself: closed again, the step is still there and does not rest', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], step: 'Open the booking page of the hall', at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  const before = api.writes().length;
+  const asItWas = async (why) => {
+    assert.equal(await page.locator('.sheet').count(), 0, why);
+    assert.deepEqual([await resting(page, venue.id), await saidNotNow(page, venue.id), await putAside(page)], [false, 0, 0], `${why}: it does not rest, and no "Not now" was said`);
+    assert.equal(await page.locator('.toast').count(), 0, why);
+  };
+
+  await askNow(page);
+  await page.click('[data-act="one-stuck"]');
+  await page.waitForSelector('.sheet.moving');
+  assert.equal(await sheetHead(page), 'Get it moving');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
+  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today'], 'no row for Claude while the switch is off');
+  assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
+  assert.equal(await inert(page), true);
+  assert.deepEqual(await moveCounts(page), { why: 1, mvNone: 1 }, 'until something is chosen it stands as closed without choosing');
+  assert.deepEqual([await resting(page, venue.id), await saidNotNow(page, venue.id), await putAside(page)], [false, 0, 0], 'asking for help is not "Not now"');
+
+  // Escape, a tap beside it and the phone's Back button.
+  await quiet(page);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'one-stuck', 'the keyboard is back on the button that opened it');
+  assert.equal(await inert(page), false);
+  await asItWas('Escape');
+  await stuck(page);
+  await page.click('.scrim', { position: { x: 5, y: 5 } });
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  await asItWas('a tap beside it');
+  await stuck(page);
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  await asItWas('Back');
+
+  // "More ways" and back out of it.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Open the booking page of the hall', 'it is offered again at once');
+  await stuck(page);
+  await toWays(page);
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
+  assert.deepEqual(await sheetRows(page), ['Start with me, 5 minutes', 'Something comes first', 'Put it on my calendar'], 'without a Claude key there is no "Talk it through"');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  await asItWas('"More ways", closed');
+
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.deepEqual(await moveCounts(page), { why: 4, mvNone: 4 });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Not today" after "I’m stuck": "Just not now" is the "Not now", and waiting, dropping and another day do what they always did', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 70 } });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['work'], at: { ...AT, impact: 50 } });
+  const rent = api.add('Pay the rent', { day: day(0), labels: ['work'], every: 'every month', at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  const ask = async (t) => {
+    await askNow(page);
+    assert.equal(await stepText(page), t.content);
+    await stuck(page);
+    await toNotToday(page);
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), t.content);
+  };
+
+  // Just not now: said here, it rests the step for 3 hours and counts as the first "Not now" to it.
+  await ask(venue);
+  assert.deepEqual(await sheetRows(page), ['I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  assert.equal(await resting(page, venue.id), false, 'not before it is said');
+  const from = await page.evaluate(() => Date.now());
+  await page.click('.sheet [data-act="move-notnow"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  const until = await restsUntil(page, venue.id);
+  assert.ok(until >= from + 3 * 3600000 && until <= Date.now() + 3 * 3600000 + 5000, 'it rests 3 hours from the tap');
+  assert.deepEqual([await saidNotNow(page, venue.id), await countedFor(page, venue.id), await putAside(page)], [1, 'Book the venue', 1]);
+  assert.deepEqual(await moveCounts(page), { why: 1, whyNotNow: 1 });
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForSelector('.one');
+  assert.equal(await stepText(page), 'Book the venue');
+  assert.deepEqual([await resting(page, venue.id), await saidNotNow(page, venue.id), await putAside(page)], [false, 0, 0], 'Undo takes that "Not now" back');
+  await page.waitForTimeout(450);
+
+  // Waiting.
+  await stuck(page);
+  await toNotToday(page);
+  await page.click('.sheet [data-act="waiting"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true, 'no other one is offered in its place');
+  assert.match(await page.locator('.toast').innerText(), /^In Waiting\. It comes back \S+ if nothing arrives\.\s*Undo$/);
+  assert.deepEqual([venue.labels.includes('waiting'), venue.due.date], [true, day(3)]);
+  assert.equal(await putAside(page), 0, 'nothing was put aside by a "Not now"');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([venue.labels.includes('waiting'), venue.due.date], [false, day(0)], 'Undo puts it back');
+  await page.waitForTimeout(450);
+  if (!(await page.locator('.one').count())) await askNow(page);
+  assert.equal(await stepText(page), 'Book the venue', 'and it is offered again, because it was not put aside');
+  await page.click('.one [data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+
+  // Dropped, and what repeats is skipped this time.
+  await ask(chairs);
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.match(await page.locator('.toast').innerText(), /^Dropped\. It stays in your history\.\s*Undo$/);
+  assert.deepEqual([chairs.checked, chairs.labels.includes('dropped')], [true, true]);
+  await page.waitForTimeout(450);
+
+  // Another day: the day sheet, and closed without a day nothing has happened.
+  await ask(soap);
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
+  await quiet(page);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await stepText(page), 'Buy soap', 'no day was given, and it was not put aside either');
+  assert.deepEqual([soap.due.date, await resting(page, soap.id)], [day(0), false]);
+  await stuck(page);
+  await toNotToday(page);
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Which day?');
+  await quiet(page);
+  await page.click('.sheet [data-days="1"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.match(await page.locator('.toast').innerText(), /^Moved to .+\.\s*Undo$/);
+  assert.deepEqual([soap.due.date, soap.fixed], [day(1), true], 'a day they chose');
+  await page.waitForTimeout(450);
+
+  await ask(rent);
+  assert.deepEqual(await sheetRows(page), ['I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Skipped this time\.\s*Undo$/);
+  await settle(page);
+
+  assert.deepEqual(await moveCounts(page), { why: 6, whyWaiting: 1, whyDropped: 1, whySkipped: 1, whyDay: 1, whyNotNow: 1, mvNone: 1 }, 'one for each time it came up, and the Undo of an answer does not take it back');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('get it moving: on every sheet a second tap where the button was changes nothing, on a phone, a small, a low and a wide screen', async () => {
+  for (const [width, height] of [[390, 844], [320, 568], [300, 440], [240, 480], [800, 360], [1280, 400]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const hall = api.add('Book the hall', { day: day(0), labels: ['work'], step: 'Email the caretaker', at: { ...AT, impact: 90 } });
+    const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+    const claude = fakeClaude();
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', width, height, claude, init: `${TALKS}${withKey()}${PICKUP}${saidOnce(chairs)}` });
+    await settle(page);
+    const before = api.writes().length;
+    // Taps twice on a button, and says what a finger on that spot reaches once the sheet is up.
+    const twice = async (selector) => {
+      const el = page.locator(selector);
+      await el.scrollIntoViewIfNeeded();
+      const spot = await el.boundingBox();
+      await page.mouse.dblclick(spot.x + spot.width / 2, spot.y + spot.height / 2);
+      await page.waitForTimeout(120);
+      return page.evaluate((b) => {
+        const marked = new Set();
+        for (let i = 0; i <= 8; i += 1) {
+          for (let j = 0; j <= 4; j += 1) {
+            const el = document.elementFromPoint(b.x + 1 + ((b.width - 2) * i) / 8, b.y + 1 + ((b.height - 2) * j) / 4);
+            const hit = el && el.closest('[data-change], .say');
+            if (hit) marked.add(hit.dataset.act || hit.className);
+          }
+        }
+        return [...marked];
+      }, spot);
+    };
+    const unchanged = async (why) => {
+      await settle(page);
+      assert.equal(api.writes().length, before, `${size}, ${why}: nothing on the list changed`);
+      assert.deepEqual([hall.handed, hall.step, hall.checked, hall.due.date, api.rows().size], ['', 'Email the caretaker', false, day(0), 2], `${size}, ${why}`);
+      assert.equal(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card') || '{}').tiny || {}).length), 0, `${size}, ${why}: nothing was made smaller`);
+    };
+
+    // "I'm stuck": the sheet with every row it can have.
+    await askNow(page);
+    assert.equal(await stepText(page), 'Email the caretaker');
+    assert.deepEqual(await twice('[data-act="one-stuck"]'), [], `${size}: nothing that changes the task lies where "I’m stuck" was`);
+    assert.equal(await sheetHead(page), 'Get it moving', `${size}: the second half of the double tap did nothing`);
+    assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+    await unchanged('I’m stuck');
+    // "More ways".
+    await quiet(page);
+    assert.deepEqual(await twice('.sheet [data-act="move-ways"]'), [], `${size}: nor where "More ways" was`);
+    assert.equal(await sheetHead(page), 'More ways', size);
+    assert.deepEqual(await sheetRows(page), ['Start with me, 5 minutes', 'Talk it through / Uses your Claude key', 'Something comes first', 'Put it on my calendar']);
+    assert.equal(await page.locator('.five').count(), 0, `${size}: no clock was started`);
+    assert.equal(ctx.pages().length, 1, `${size}: no calendar was opened`);
+    await unchanged('More ways');
+    // "Something comes first": a box to type in. A second tap neither saves nor starts the microphone.
+    await quiet(page);
+    assert.deepEqual(await twice('.sheet [data-act="ways-first"]'), [], `${size}: nor where "Something comes first" was`);
+    assert.equal(await sheetHead(page), 'What comes first?', size);
+    assert.equal(await page.evaluate(() => window.__started), 0, `${size}: the microphone was not started`);
+    await unchanged('Something comes first');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.sheet'));
+    // "Talk it through".
+    await stuck(page);
+    await toWays(page);
+    assert.deepEqual(await twice('.sheet [data-act="ways-talk"]'), [], `${size}: nor where "Talk it through" was`);
+    assert.equal(await sheetHead(page), 'Talk it through', size);
+    assert.equal(claude.requests.filter((r) => r.path === '/v1/messages').length, 0, `${size}: Claude was not asked`);
+    assert.equal(await page.evaluate(() => window.__started), 0, `${size}: the microphone was not started`);
+    await unchanged('Talk it through');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.sheet'));
+    // "Not today" after "I'm stuck": there "Just not now" changes something, so it may not lie under the finger.
+    await stuck(page);
+    assert.deepEqual(await twice('.sheet [data-act="move-nottoday"]'), [], `${size}: nor where "Not today" was`);
+    assert.equal(await sheetHead(page), 'Not today', size);
+    assert.equal(await resting(page, hall.id), false, `${size}: it was not put aside`);
+    await unchanged('Not today');
+    // "Just not now" is the "Not now" here, so it is marked as a row that changes something. After a "Not now" it only closes.
+    assert.equal(await page.locator('.sheet [data-act="move-notnow"][data-change]').count(), 1, size);
+    // Every row can still be reached.
+    await quiet(page);
+    await page.click('.sheet [data-act="move-notnow"]');
+    await page.waitForSelector('#dump');
+    assert.equal(await resting(page, hall.id), true, `${size}: "Just not now" can be reached and rests it`);
+    await quiet(page); // the next "Not now" lies near this one
+
+    // After a second "Not now" the step rests already, and "Just not now" only closes.
+    await askNow(page);
+    assert.equal(await stepText(page), 'Order the chairs');
+    assert.deepEqual(await twice('[data-act="card-rest"]'), [], `${size}: nor where "Not now" was`);
+    assert.equal(await sheetHead(page), 'Get it moving', size);
+    await quiet(page);
+    assert.deepEqual(await twice('.sheet [data-act="move-nottoday"]'), [], `${size}: nor where "Not today" was, after "Not now"`);
+    assert.equal(await sheetHead(page), 'Not today', size);
+    await settle(page);
+    assert.deepEqual([chairs.checked, chairs.labels.includes('waiting'), chairs.due.date], [false, false, day(0)], size);
+    await quiet(page);
+    assert.equal(await page.locator('.sheet [data-act="close-sheet"]:not([data-change])').count(), 1, size);
+    await page.click('.sheet [data-act="close-sheet"]');
+    await page.waitForSelector('#dump');
+    await page.waitForTimeout(450);
+
+    // "Claude, do this" on the page: the second half lands on the empty page and takes nothing back.
+    // The message of the "Not now" before goes first: on the smallest screen it lies over the button while it is up.
+    await page.waitForFunction(() => !document.querySelector('#toast .toast'), null, { timeout: 9000 });
+    await awake(page, hall.id);
+    await askNow(page);
+    assert.equal(await stepText(page), 'Email the caretaker');
+    const hand = await page.locator('[data-act="one-hand"]').boundingBox();
+    await page.mouse.dblclick(hand.x + hand.width / 2, hand.y + hand.height / 2);
+    await page.waitForSelector('#dump');
+    await settle(page);
+    assert.equal(hall.handed, 'asked', `${size}: handed over once, and not taken back by the second tap`);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('"Start with me, 5 minutes": only the step and the time left, counted from when it began, and nothing about the task changes', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
+  // The phone's way to keep the screen on, as far as the app uses it.
+  const locks = `window.locks = []; Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: async (kind) => {
+    const lock = { kind, released: false, heard: [], addEventListener(name, fn) { this.heard.push(fn); }, release: async () => { lock.end(); }, end() { if (lock.released) return; lock.released = true; lock.heard.forEach((fn) => fn()); } };
+    window.locks.push(lock);
+    return lock;
+  } } });`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: locks });
+  await settle(page);
+  const before = api.writes().length;
+  const later = (ms) => page.evaluate((by) => {
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + by;
+  }, ms);
+  const seconds = async () => {
+    const [m, s] = (await page.locator('#five-clock').innerText()).split(':').map(Number);
+    return m * 60 + s;
+  };
+  const lockState = () => page.evaluate(() => window.locks.map((l) => `${l.kind} ${l.released ? 'let go' : 'held'}`));
+  const start = async () => {
+    await stuck(page);
+    await toWays(page);
+    await page.click('.sheet [data-act="ways-five"]');
+    await page.waitForSelector('.five');
+  };
+  const untouched = async (why) => {
+    await settle(page);
+    assert.equal(api.writes().length, before, `${why}: nothing on the list changed`);
+    assert.deepEqual([letter.step, letter.checked, await resting(page, letter.id), await saidNotNow(page, letter.id), await putAside(page)], ['Write the first paragraph', false, false, 0, 0], why);
+    assert.equal(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card') || '{}').tiny || {}).length), 0, `${why}: nothing was made smaller`);
+  };
+
+  await askNow(page);
+  await start();
+  assert.match(await page.locator('.five').innerText(), /^Write the first paragraph\s+(5:00|4:5\d)\s+Stop$/, 'only the step, the time left and a way out');
+  assert.equal(await page.locator('.five [data-act="card-done"], .five [data-act="card-rest"], .five [data-act="one-stuck"], .five .one-write, .five .one-ways').count(), 0);
+  assert.equal(await page.locator('.sheet, .toast').count(), 0);
+  assert.deepEqual(await lockState(), ['screen held'], 'the screen stays on where the phone allows it');
+  assert.deepEqual(await moveCounts(page), { why: 1, mvFive: 1 });
+
+  // A minute on: the clock shows it without the page being drawn again.
+  await page.evaluate(() => { document.querySelector('.five').dataset.same = 'yes'; });
+  await later(61000);
+  await page.waitForFunction(() => /^3:5\d$/.test(document.querySelector('#five-clock').innerText));
+  assert.equal(await page.evaluate(() => document.querySelector('.five').dataset.same), 'yes');
+
+  // The phone put away for two minutes. The screen lock goes with that, as phones do it. Looked at again, the clock
+  // is still there, at the time it would have had, and the page was not cleared as a step page would be.
+  await flip(page, 'hidden');
+  await page.evaluate(() => window.locks[0].end());
+  await later(120000);
+  await flip(page, 'visible');
+  await page.waitForFunction(() => /^1:5\d$/.test((document.querySelector('#five-clock') || {}).innerText || ''));
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'one');
+  assert.ok(await seconds() <= 119);
+  assert.deepEqual(await lockState(), ['screen let go', 'screen held'], 'and the screen is kept on again');
+
+  // The time is up: two ways on, and neither changes the task.
+  await later(125000);
+  await page.waitForFunction(() => /Five minutes are up\./.test(document.querySelector('.five').innerText));
+  assert.match(await page.locator('.five').innerText(), /^Write the first paragraph\s+Five minutes are up\.\s+Keep going\s+Stop here$/);
+  assert.deepEqual(await lockState(), ['screen let go', 'screen let go']);
+  await untouched('the time is up');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="five-on"]');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  assert.equal(await stepText(page), 'Write the first paragraph');
+  assert.deepEqual(await page.locator('.one-do button').allInnerTexts(), ['Done', 'Not now', 'I’m stuck'], '"Keep going": the step page, as it was');
+  await untouched('Keep going');
+
+  // Stopped early, by the button and by Escape: the step page again, and nothing happened.
+  await page.waitForTimeout(450);
+  await start();
+  await page.waitForTimeout(450);
+  await page.click('[data-act="five-stop"]');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  await untouched('Stop');
+  assert.ok((await lockState()).every((l) => l === 'screen let go'), 'the phone may turn its screen off again');
+  await page.waitForTimeout(450);
+  await start();
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  assert.equal(await stepText(page), 'Write the first paragraph');
+  await untouched('Escape');
+  assert.ok((await lockState()).every((l) => l === 'screen let go'), 'after Escape as well');
+
+  // Run out, and "Stop here": the empty page. The step is not put aside: it is offered again when asked.
+  await page.waitForTimeout(450);
+  await start();
+  await later(301000);
+  await page.waitForSelector('[data-act="five-end"]');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="five-end"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.toast').count(), 0);
+  await untouched('Stop here');
+  await askNow(page);
+  assert.equal(await stepText(page), 'Write the first paragraph');
+  assert.deepEqual(await moveCounts(page), { why: 4, mvFive: 4 });
+  assert.ok((await lockState()).every((l) => l === 'screen let go'), 'no screen is kept on once the clock is gone');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Something comes first": what they name becomes a step in front of this one in the same task, and Undo takes it out', async () => {
+  const api = fakeSheet();
+  const caterer = api.add('Book the caterer', { day: day(0), labels: ['work'], step: 'Email the caterer the headcount', at: { ...AT, impact: 90 } });
+  const party = api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const date = api.add('Pick a date', { parent: party.id, order: 1 });
+  api.add('Send the invitations', { parent: party.id, order: 2 });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  const first = async () => {
+    await stuck(page);
+    await toWays(page);
+    await page.click('.sheet [data-act="ways-first"]');
+    await page.waitForSelector('#first-text');
+  };
+  const added = (title) => [...api.rows().values()].find((t) => t.content === title);
+
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caterer the headcount');
+  await first();
+  assert.equal(await sheetHead(page), 'What comes first?');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Before: Email the caterer the headcount');
+  assert.equal(await page.locator('.sheet .say[data-talk="first-text"]').count(), 1, 'it can be said as well as typed');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'first-text', 'the keyboard is in the box');
+  // Nothing typed: nothing happens.
+  await quiet(page);
+  await page.press('#first-text', 'Enter');
+  await page.fill('#first-text', '   ');
+  await page.press('#first-text', 'Enter');
+  assert.equal(await sheetHead(page), 'What comes first?');
+  assert.equal(api.rows().size, 4);
+  await page.fill('#first-text', '  Ask the office   how many are coming ');
+  await page.press('#first-text', 'Enter');
+  await page.waitForFunction(() => !document.querySelector('.sheet') && document.querySelector('.one-step').innerText === 'Ask the office how many are coming');
+  assert.match(await page.locator('.toast').innerText(), /^That comes first now\.\s*Undo$/);
+  await settle(page);
+  const step = added('Ask the office how many are coming');
+  assert.deepEqual([step.parent_id, step.child_order, step.status, step.labels.includes('work')], [caterer.id, -1, 'open', true], 'a step of the same task, in front');
+  assert.deepEqual([caterer.step, caterer.checked, await resting(page, caterer.id)], ['Email the caterer the headcount', false, false], 'the step it stands in front of is as it was');
+  assert.deepEqual(await moveCounts(page), { why: 1, mvFirst: 1 });
+  // Undo takes it out again, and the page shows the step of before.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForFunction(() => (document.querySelector('.one-step') || {}).innerText === 'Email the caterer the headcount');
+  await settle(page);
+  assert.deepEqual([added('Ask the office how many are coming').status, added('Ask the office how many are coming').checked], ['dropped', true], 'out of the list, and kept in the history as that');
+  assert.equal(caterer.step, 'Email the caterer the headcount');
+
+  // A task that has steps inside: the new one goes in front of the one on the page.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Pick a date');
+  await first();
+  await quiet(page);
+  await page.fill('#first-text', 'Ask who can come in May');
+  await page.click('#first-form button[type="submit"]');
+  await page.waitForFunction(() => !document.querySelector('.sheet') && document.querySelector('.one-step').innerText === 'Ask who can come in May');
+  await settle(page);
+  const sooner = added('Ask who can come in May');
+  assert.deepEqual([sooner.parent_id, sooner.child_order < date.child_order], [party.id, true]);
+  assert.equal(date.status, 'open');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Put it on my calendar" opens a new event, filled in, in a new tab, and the task does not change', async () => {
+  const api = fakeSheet();
+  const caterer = api.add('Book the caterer', { day: day(0), labels: ['work'], step: 'Email the caterer & ask for a price', at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(chairs) });
+  const calendar = await standIn(ctx, 'calendar.google.com');
+  await settle(page);
+  const before = api.writes().length;
+  const was = rest(api, caterer);
+
+  await askNow(page);
+  await stuck(page);
+  // A tap in the first second, the second half of a double tap, opens nothing.
+  await page.click('.sheet [data-act="move-ways"]');
+  await page.click('.sheet [data-act="ways-cal"]');
+  await quiet(page);
+  assert.deepEqual([ctx.pages().length, await sheetHead(page), calendar.length], [1, 'More ways', 0]);
+  const link = page.locator('.sheet [data-act="ways-cal"]');
+  const href = await link.getAttribute('href');
+  assert.match(href, /^https:\/\/calendar\.google\.com\/calendar\/render\?action=TEMPLATE&text=Email%20the%20caterer%20%26%20ask%20for%20a%20price&details=Book%20the%20caterer&dates=\d{8}T\d{4}00\/\d{8}T\d{4}00$/);
+  assert.deepEqual([await link.getAttribute('target'), await link.getAttribute('rel')], ['_blank', 'noopener']);
+  // 30 minutes, from the next half hour on the phone's own clock.
+  const fits = await page.evaluate((address) => {
+    const [from, to] = new URL(address).searchParams.get('dates').split('/').map((d) => new Date(+d.slice(0, 4), d.slice(4, 6) - 1, +d.slice(6, 8), +d.slice(9, 11), +d.slice(11, 13)).getTime());
+    const now = Date.now();
+    return [to - from === 30 * 60000, from > now && from - now <= 30 * 60000, new Date(from).getMinutes() % 30 === 0];
+  }, href);
+  assert.deepEqual(fits, [true, true, true]);
+  const [tab] = await Promise.all([ctx.waitForEvent('page'), link.click()]);
+  await tab.waitForLoadState();
+  assert.equal(tab.url(), href);
+  await tab.close();
+  // The app: the sheet is gone, the step is still there, and nothing was sent or saved.
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await stepText(page), 'Email the caterer & ask for a price');
+  assert.equal(await page.locator('.toast').count(), 0);
+  await settle(page);
+  assert.equal(api.writes().length, before);
+  assert.equal(rest(api, caterer), was, 'the task is as it was');
+  assert.equal(await resting(page, caterer.id), false);
+  assert.ok(calendar.length >= 1 && calendar.every((r) => r.frame().page() !== page), 'only the new tab went there');
+  assert.deepEqual(await moveCounts(page), { why: 1, mvCal: 1 });
+
+  // After a second "Not now" the step rests already. The calendar leaves that as it is.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.moving');
+  await quiet(page);
+  await toWays(page);
+  const [second] = await Promise.all([ctx.waitForEvent('page'), page.click('.sheet [data-act="ways-cal"]')]);
+  await second.waitForLoadState();
+  assert.match(second.url(), /text=Order%20the%20chairs&dates=/, 'a task without a step of its own is not named twice');
+  await second.close();
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await resting(page, chairs.id), true);
+  await settle(page);
+  assert.equal(api.writes().length, before);
+  assert.deepEqual(await moveCounts(page), { why: 2, mvCal: 2 });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Talk it through": what they say goes to their own Claude, and one first step comes back, shown like a smaller step', async () => {
+  const api = fakeSheet();
+  const caterer = api.add('Book the caterer', { day: day(0), labels: ['work'], step: 'Email the caterer the headcount', description: 'They close at five', at: { ...AT, impact: 90 } });
+  const claude = fakeClaude();
+  let answer = { step: 'Ask the office how many are coming' };
+  claude.answer = () => ({ text: JSON.stringify(answer) });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', claude, init: withKey() });
+  await settle(page);
+  const before = api.writes().length;
+  const asked = () => claude.requests.filter((r) => r.path === '/v1/messages');
+  const talk = async (words) => {
+    await stuck(page);
+    await toWays(page);
+    await page.click('.sheet [data-act="ways-talk"]');
+    await page.waitForSelector('#talk-text');
+    await quiet(page);
+    if (words !== null) await page.fill('#talk-text', words);
+  };
+
+  await askNow(page);
+  await stuck(page);
+  await toWays(page);
+  assert.deepEqual(await sheetRows(page), ['Start with me, 5 minutes', 'Talk it through / Uses your Claude key', 'Something comes first', 'Put it on my calendar'], 'the row says whose key it uses');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+
+  await talk(null);
+  assert.equal(await sheetHead(page), 'Talk it through');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Email the caterer the headcount');
+  assert.match(await page.locator('.sheet').innerText(), /Claude reads this and gives you one first step\. It uses your Claude key\./);
+  assert.equal(await page.locator('.sheet .say[data-talk="talk-text"]').count(), 1, 'it can be said as well as typed');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'talk-text');
+  // Nothing said: nothing is sent.
+  await page.click('#talk-form button[type="submit"]');
+  await page.waitForTimeout(200);
+  assert.equal(await sheetHead(page), 'Talk it through');
+  assert.equal(asked().length, 0);
+  await page.fill('#talk-text', 'I do not know how many are coming');
+  await page.click('#talk-form button[type="submit"]');
+  await page.waitForFunction(() => !document.querySelector('.sheet') && document.querySelector('.one-step').innerText === 'Ask the office how many are coming', null, { timeout: 5000 });
+  assert.equal(asked().length, 1, 'one request');
+  const sent = asked()[0];
+  assert.match(sent.raw, /What they said is in the way/);
+  assert.match(sent.raw, /I do not know how many are coming/);
+  assert.match(sent.raw, /Email the caterer the headcount/);
+  assert.match(sent.raw, /They close at five/, 'the notes of the task go along, as for a smaller step');
+  assert.deepEqual(await moveCounts(page), { why: 2, mvTalk: 1, mvNone: 1 }, 'the look at the rows before, and this');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.use')).smaller), 0, 'and it does not count as "made smaller" on top');
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changes: it is a way in for today');
+  assert.equal(caterer.step, 'Email the caterer the headcount');
+  assert.equal(await resting(page, caterer.id), false);
+
+  // It is done like a smaller step: one tap, and the rest stays on the list.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-done"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /The rest stays on your list/);
+  await settle(page);
+  assert.equal(caterer.checked, false);
+  await page.waitForTimeout(450);
+
+  // The same path as "Make it smaller": the same model, asked in the same way.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caterer the headcount');
+  answer = { step: 'Find the last headcount' };
+  await makeSmaller(page);
+  await page.waitForFunction(() => document.querySelector('.one-step').innerText === 'Find the last headcount', null, { timeout: 5000 });
+  const small = asked()[1];
+  const how = (r) => JSON.stringify([r.body.model, r.body.output_config, r.body.thinking, r.body.max_tokens]);
+  assert.equal(how(sent), how(small));
+  assert.doesNotMatch(small.raw, /What they said is in the way/);
+
+  // Claude has nothing, or cannot be reached: the step stays as it is, and a line says which of the two it was.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await awake(page, caterer.id);
+  await page.waitForTimeout(450);
+  await askNow(page);
+  const shown = await stepText(page);
+  for (const fails of ['nothing', 'offline']) {
+    if (fails === 'nothing') answer = { step: '' };
+    else claude.offline = true;
+    await talk('It is all too much');
+    await page.click('#talk-form button[type="submit"]');
+    const line = fails === 'nothing' ? 'Claude found no first step for that. The step is as it was.' : 'Claude could not be reached. Your words are kept.';
+    await page.waitForFunction((l) => ((document.querySelector('.toast') || {}).innerText || '').trim() === l, line, { timeout: 25000 });
+    assert.equal(await stepText(page), shown, fails);
+    assert.deepEqual(await page.locator('.one-do button').allInnerTexts(), ['Done', 'Not now', 'I’m stuck'], fails);
+    await page.waitForTimeout(450);
+  }
+  await settle(page);
+  assert.equal(api.writes().length, before);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Claude, do this": the task is marked in the list for Claude, the page is empty again, and it is not offered until Claude has a plan', async () => {
+  const api = fakeSheet();
+  const caterer = api.add('Email the caterer the headcount', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: PICKUP });
+  const claudeAi = await standIn(ctx, 'claude.ai');
+  await settle(page);
+  const was = rest(api, caterer);
+
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caterer the headcount');
+  assert.deepEqual(await waysOnPage(page), ['Open Mail', 'Claude, do this']);
+  assert.equal(await page.locator('.one-do button, .one-ways a, .one-ways button').count(), 5, 'five things to tap, besides the step itself and the way back');
+  // The switch was turned off in another window since the page was drawn: nothing is handed over, and the button goes.
+  await page.evaluate(() => localStorage.setItem('keel.pickup', 'false'));
+  await page.click('[data-act="one-hand"]');
+  await page.waitForFunction(() => document.querySelector('.one') && !document.querySelector('[data-act="one-hand"]'));
+  await settle(page);
+  assert.equal(caterer.handed || '', '');
+  await page.evaluate(() => localStorage.setItem('keel.pickup', 'true'));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true, 'back on the empty page, as after Done');
+  assert.equal((await page.locator('.home').innerText()).trim(), '');
+  assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
+  await settle(page);
+  assert.deepEqual([caterer.handed, caterer.handed_link, caterer.status], ['asked', '', 'open']);
+  assert.ok(head(api).endsWith(',Id,Claude,Claude link'), 'the saved list has both columns');
+  assert.equal(rest(api, caterer), was, 'and nothing else about the task changed');
+  assert.deepEqual(await moveCounts(page), { handed: 1 });
+
+  // "Take it back", in the message: it is on the page again and the mark is gone.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForSelector('.one');
+  assert.equal(await stepText(page), 'Email the caterer the headcount');
+  await settle(page);
+  assert.deepEqual([caterer.handed, caterer.handed_link], ['', '']);
+  assert.ok(head(api).endsWith(',Id,Claude,Claude link'), 'the columns stay when the last mark is gone');
+  assert.deepEqual(await moveCounts(page), { handed: 1, tookBack: 1 });
+
+  // Handed over again. While Claude has it, it is not the one thing: the next one is.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(caterer.handed, 'asked');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  assert.deepEqual(await waysOnPage(page), ['Claude, do this']);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  // A session takes it, and writes where it is.
+  await elsewhere(page, api, caterer, { handed: 'has', handed_link: SESSION });
+  await askNow(page);
+  assert.equal(await page.locator('.one-none').innerText(), 'Nothing needs you right now.', 'not while a session has it either');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+
+  // The plan is there: it comes up again, says so, and one button opens the session beside the app.
+  await elsewhere(page, api, caterer, { handed: 'plan' });
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caterer the headcount');
+  assert.deepEqual(await waysOnPage(page), ['Open Mail', 'Claude has a plan', 'Open the plan'], 'one thing in the place of “Claude, do this”: taking it back is in the lists');
+  assert.equal(await page.locator('.one-do button, .one-ways a, .one-ways button').count(), 5, 'five things to tap');
+  const plan = page.locator('[data-act="one-plan"]');
+  assert.deepEqual([await plan.getAttribute('href'), await plan.getAttribute('target'), await plan.getAttribute('rel')], [SESSION, '_blank', 'noopener']);
+  const [tab] = await Promise.all([ctx.waitForEvent('page'), plan.click()]);
+  await tab.waitForLoadState();
+  assert.equal(tab.url(), SESSION);
+  await tab.close();
+  assert.equal(await stepText(page), 'Email the caterer the headcount', 'the step is still there');
+  assert.ok(claudeAi.every((r) => r.frame().page() !== page), 'the app itself asked claude.ai for nothing');
+  // "I'm stuck" has no row for Claude while Claude has it.
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+
+  // Claude did its part.
+  await elsewhere(page, api, caterer, { handed: 'done' });
+  assert.deepEqual(await waysOnPage(page), ['Open Mail', 'Claude did its part', 'Take it back']);
+  // Done ends it: both cells are empty, so that no session goes on with something that is over.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-done"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual([caterer.checked, caterer.handed, caterer.handed_link], [true, '', '']);
+
+  // Dropped, with a plan from Claude: the same.
+  await awake(page, chairs.id);
+  await elsewhere(page, api, chairs, { handed: 'plan', handed_link: SESSION });
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  await stuck(page);
+  await toNotToday(page);
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual([chairs.checked, chairs.labels.includes('dropped'), chairs.handed, chairs.handed_link], [true, true, '', '']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what Claude holds can always be found and taken back: in the lists and on the step page, and only an address on claude.ai is ever a link', async () => {
+  const api = fakeSheet();
+  const fresh = new Date().toISOString();
+  const has = api.add('Book the caterer', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 }, handed: 'has', link: SESSION, step: 'Email the caterer' });
+  const plan = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 80 }, handed: 'plan', link: 'https://example.org/claude.ai/code/session_01AbCdEfGhJk' });
+  const done = api.add('Print the banner', { day: day(0), labels: ['work'], at: { ...AT, impact: 70 }, handed: 'done', link: SESSION });
+  const asked = api.add('Find a sitter', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 }, handed: 'asked', updated_at: fresh });
+  const old = api.add('Renew the pass', { day: day(0), labels: ['work'], at: { ...AT, impact: 50 }, handed: 'asked', updated_at: '2026-01-05T09:00:00.000Z' });
+  const odd = api.add('Water the plants', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 }, handed: 'Paused', link: 'javascript:alert(1)' });
+  const free = api.add('Sweep the yard', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api, { view: 'now', mode: 'work' });
+  await settle(page);
+  // Now shows three and keeps the others one tap away.
+  await page.click('[data-act="rest"][aria-expanded="false"]');
+  await page.waitForTimeout(420);
+  const before = api.writes().length;
+  const mark = async (t) => ((await page.locator(`[data-row="${t.id}"] .with-claude`).count()) ? page.locator(`[data-row="${t.id}"] .with-claude`).innerText() : '');
+  const said = [];
+  page.on('dialog', (d) => {
+    said.push(d.message());
+    return said.length === 1 ? d.dismiss() : d.accept();
+  });
+
+  // Every one of them is in the list, with where it stands.
+  assert.deepEqual([await mark(has), await mark(plan), await mark(done), await mark(asked), await mark(old), await mark(odd), await mark(free)],
+    ['Claude has this', 'Claude has a plan', 'Claude did its part', 'Claude has this', 'Claude has not picked this up', '', '']);
+  assert.equal(await page.locator('a[href*="example.org"], a[href^="javascript"]').count(), 0, 'an address that is not on claude.ai is never a link');
+  assert.doesNotMatch(await page.locator('#app').innerHTML(), /example\.org|javascript:/);
+
+  // One that a session took and never finished: taken back from its row. It asks first, because there is no Undo.
+  const was = rest(api, has);
+  await page.click(`[data-row="${has.id}"] [data-act="toggle"]`);
+  assert.equal(await page.locator(`[data-row="${has.id}"] .detail a`).count(), 0, 'no plan yet, so no link to one');
+  await page.click(`[data-row="${has.id}"] .detail [data-act="take-back"]`);
+  await settle(page);
+  assert.equal(said.length, 1);
+  assert.match(said[0], /^Take this back from Claude\?/);
+  assert.deepEqual([has.handed, has.handed_link, api.writes().length], ['has', SESSION, before], 'answered no: nothing changes');
+  await page.click(`[data-row="${has.id}"] .detail [data-act="take-back"]`);
+  await settle(page);
+  assert.deepEqual([has.handed, has.handed_link], ['', ''], 'both cells are empty');
+  assert.equal(rest(api, has), was, 'and nothing else about the task changed');
+  assert.equal((await page.locator('.toast').innerText()).trim(), 'Taken back.', 'no Undo: the app never writes what a session wrote');
+  assert.equal(await mark(has), '');
+  assert.equal(await page.locator(`[data-row="${has.id}"] [data-act="take-back"]`).count(), 0);
+
+  // With a plan and a real address, the row has the link. With any other address it has none.
+  await page.click(`[data-row="${done.id}"] [data-act="toggle"]`);
+  assert.equal(await page.locator(`[data-row="${done.id}"] .detail a`).count(), 0, 'Claude did its part: nothing to open');
+  await page.click(`[data-row="${plan.id}"] [data-act="toggle"]`);
+  assert.equal(await page.locator(`[data-row="${plan.id}"] .detail a`).count(), 0);
+  await elsewhere(page, api, plan, { handed_link: SESSION });
+  const link = page.locator(`[data-row="${plan.id}"] .detail a`);
+  assert.deepEqual([await link.innerText(), await link.getAttribute('href'), await link.getAttribute('target')], ['Open Claude’s plan', SESSION, '_blank']);
+  await elsewhere(page, api, plan, { handed_link: 'https://example.org/claude.ai/code/session_01AbCdEfGhJk' });
+  // A word the app does not know: no mark, and it can still be cleared.
+  await page.click(`[data-row="${odd.id}"] [data-act="toggle"]`);
+  await page.click(`[data-row="${odd.id}"] .detail [data-act="take-back"]`);
+  await settle(page);
+  assert.deepEqual([odd.handed, odd.handed_link, said.length], ['', '', 3]);
+
+  // On the step page. The one with a plan is the first that may be offered: "has" and a fresh "asked" are not.
+  await page.click('.tab[data-view="home"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caterer', 'taken back, it is offered again');
+  assert.deepEqual(await waysOnPage(page), ['Open Mail'], 'and the switch being off, without a button for Claude');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  assert.deepEqual(await waysOnPage(page), ['Claude has a plan', 'Take it back'], 'the address is not Claude’s, so there is nothing to open');
+  await page.click('[data-act="one-take"]');
+  await settle(page);
+  assert.deepEqual([plan.handed, plan.handed_link, said.length], ['', '', 4]);
+  assert.equal(await stepText(page), 'Order the chairs', 'it stays on the page');
+  assert.equal(await page.locator('.one-ways').count(), 0);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Print the banner');
+  assert.deepEqual(await waysOnPage(page), ['Claude did its part', 'Take it back']);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  // Asked a long time ago and never picked up: it is offered again, and says so. Its own word has an Undo, and no question.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Renew the pass', 'the one asked for a moment ago is still with Claude');
+  assert.deepEqual(await waysOnPage(page), ['Claude has not picked this up', 'Take it back']);
+  await page.click('[data-act="one-take"]');
+  await settle(page);
+  assert.deepEqual([old.handed, said.length], ['', 4], 'no question for what the app wrote itself');
+  assert.match(await page.locator('.toast').innerText(), /^Taken back\.\s*Undo$/);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(old.handed, 'asked');
+  assert.equal(asked.handed, 'asked');
+  assert.deepEqual(await moveCounts(page), { tookBack: 3 });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a list from before, without the two columns for Claude, is read as it is, and the next save has both', async () => {
+  const api = fakeSheet();
+  const caterer = api.add('Book the caterer', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  // As the version before wrote it.
+  const text = api.files.get('tasks.csv').text;
+  assert.ok(head(api).endsWith(',Id,Claude,Claude link'));
+  api.put('tasks.csv', text.split('\n').map((line) => (line ? line.replace(/,Claude,Claude link$|,,$/, '') : line)).join('\n'));
+  assert.ok(head(api).endsWith(',Finished,Id'));
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: PICKUP });
+  await settle(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the caterer');
+  assert.deepEqual(await waysOnPage(page), ['Claude, do this']);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.ok(head(api).endsWith(',Finished,Id,Claude,Claude link'), 'both columns, with the first hand-over');
+  assert.deepEqual([caterer.handed, caterer.handed_link], ['asked', '']);
+  assert.equal(api.rows().size, 2);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the Ledger has the switch for "Claude, do this", off until it is turned on, and counts what was chosen; Home shows nothing of any of it', async () => {
+  const fill = (api, withClaude) => {
+    const more = (o) => (withClaude ? o : {});
+    return [
+      api.add('Book the caterer', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } }),
+      api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 }, ...more({ handed: 'plan', link: SESSION }) }),
+      api.add('Print the banner', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 }, ...more({ handed: 'has', link: SESSION }) }),
+    ];
+  };
+  // Home as it is for someone who never used any of this.
+  const plainApi = fakeSheet();
+  fill(plainApi, false);
+  const plain = await open(plainApi, { view: 'home', mode: 'work' });
+  await settle(plain.page);
+  const homeOf = (p) => p.locator('#app').innerHTML();
+  const empty = await homeOf(plain.page);
+  await plain.ctx.close();
+
+  const api = fakeSheet();
+  const [caterer] = fill(api, true);
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  assert.equal(await homeOf(page), empty, 'with tasks that Claude holds, Home is the same to the letter');
+
+  // Off: no button on the step, and no row in the sheet.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the caterer');
+  assert.equal(await page.locator('.one-ways').count(), 0);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+
+  await toLedger(page);
+  const box = page.locator('#pickup-box');
+  assert.equal(await box.locator('h4').innerText(), 'Claude picks up what I hand over');
+  assert.equal(await box.locator('p').innerText(), 'With this on, a step has the button “Claude, do this”. It only works once the hourly pickup is running in your Claude account.');
+  const sw = box.locator('[data-act="pickup-switch"]');
+  assert.deepEqual([await sw.innerText(), await sw.getAttribute('role'), await sw.getAttribute('aria-checked')], ['Off', 'switch', 'false']);
+  assert.equal(await sw.evaluate((el) => document.getElementById(el.getAttribute('aria-labelledby')).innerText), 'Claude picks up what I hand over');
+  const lines = () => oneThing(page).locator('p').allInnerTexts();
+  assert.deepEqual((await lines()).slice(1), ['“Get it moving” came up once on this device: 1 closed without choosing.'], 'what was counted so far, and no line about handing over');
+  await sw.click();
+  assert.deepEqual([await sw.innerText(), await sw.getAttribute('aria-checked')], ['On', 'true']);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'pickup-switch', 'the keyboard stays on the switch');
+  assert.equal(await page.evaluate(() => localStorage.getItem('keel.pickup')), 'true', 'kept on this device');
+  assert.equal(api.writes().length, 0, 'and not in the list or the settings file');
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.view === 'ledger' && document.querySelector('#pickup-box'));
+  assert.equal(await page.locator('[data-act="pickup-switch"]').getAttribute('aria-checked'), 'true');
+  await toHome(page);
+  assert.equal(await homeOf(page), empty, 'the switch on: Home is the same');
+
+  // On: the button on the step and the first row of the sheet. From the sheet it is counted as what was chosen.
+  await askNow(page);
+  assert.deepEqual(await waysOnPage(page), ['Claude, do this']);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+  await page.click('.sheet [data-act="move-hand"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
+  await settle(page);
+  assert.equal(caterer.handed, 'asked');
+  assert.deepEqual(await moveCounts(page), { why: 2, mvClaude: 1, mvNone: 1, handed: 1 });
+  assert.equal(await homeOf(page), empty, 'after handing over: Home is the same');
+  assert.doesNotMatch(await page.locator('#app').innerText(), /Claude|moving|stuck|Handed|came up|\d/);
+
+  // Numbers only, and each next to its own words.
+  const kept = await page.evaluate(() => localStorage.getItem('keel.use'));
+  assert.doesNotMatch(kept, /caterer|chairs|banner/i);
+  assert.ok(Object.entries(JSON.parse(kept)).every(([k, v]) => k === 'day' || Number.isInteger(v)));
+  await page.waitForTimeout(450);
+  await toLedger(page);
+  assert.deepEqual((await lines()).slice(1), ['“Get it moving” came up 2 times on this device: 1 handed to Claude, 1 closed without choosing.', 'Handed to Claude once from this device.']);
+  await page.evaluate(() => {
+    const u = JSON.parse(localStorage.getItem('keel.use'));
+    localStorage.setItem('keel.use', JSON.stringify({ ...u, why: 78, mvClaude: 1, whyBig: 2, mvFive: 3, mvTalk: 4, mvFirst: 5, mvCal: 6, whyWaiting: 7, whyDropped: 8, whySkipped: 9, whyDay: 10, whyNotNow: 11, mvNone: 12, handed: 13, tookBack: 14 }));
+  });
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.view === 'ledger' && document.querySelector('#move-line'));
+  assert.deepEqual((await lines()).slice(1), [
+    '“Get it moving” came up 78 times on this device: 1 handed to Claude, 2 made smaller, 3 started with 5 minutes, 4 talked through, 5 something put first, 6 put on the calendar, 7 waiting on someone, 8 dropped, 9 skipped this time, 10 for another day, 11 just not now, 12 closed without choosing.',
+    'Handed to Claude 13 times from this device, 14 taken back.',
+  ]);
+  // Off again: the button is gone, and what Claude holds stays as it is.
+  await page.click('[data-act="pickup-switch"]');
+  assert.equal(await page.locator('[data-act="pickup-switch"]').getAttribute('aria-checked'), 'false');
+  await settle(page);
+  assert.equal(caterer.handed, 'asked');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('get it moving after a second "Not now": a way that gets the step moving takes that "Not now" back, and Claude takes it off the page', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter', { day: day(0), labels: ['work'], step: 'Write the first paragraph', at: { ...AT, impact: 90 } });
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: `${PICKUP}${saidOnce(letter, venue, soap)}` });
+  await settle(page);
+  const again = async (t) => {
+    await askNow(page);
+    assert.equal(await stepText(page), t.step || t.content);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.moving');
+    assert.deepEqual([await resting(page, t.id), await saidNotNow(page, t.id)], [true, 2], 'it rests as soon as the sheet is up');
+    await quiet(page);
+  };
+
+  // Five minutes: it is being started, so it does not rest after all. What was counted for the step stays.
+  await again(letter);
+  assert.equal(await putAside(page), 1);
+  await toWays(page);
+  await page.click('.sheet [data-act="ways-five"]');
+  await page.waitForSelector('.five');
+  assert.deepEqual([await resting(page, letter.id), await saidNotNow(page, letter.id), await putAside(page)], [false, 2, 0]);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="five-stop"]');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  // Something comes first: the same.
+  await page.evaluate((id) => {
+    const m = JSON.parse(localStorage.getItem('keel.card'));
+    m.skips[id].n = 1;
+    localStorage.setItem('keel.card', JSON.stringify(m));
+  }, letter.id);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.moving');
+  await quiet(page);
+  await toWays(page);
+  await page.click('.sheet [data-act="ways-first"]');
+  await page.waitForSelector('#first-text');
+  await quiet(page);
+  await page.fill('#first-text', 'Find the letter');
+  await page.press('#first-text', 'Enter');
+  await page.waitForFunction(() => !document.querySelector('.sheet') && document.querySelector('.one-step').innerText === 'Find the letter');
+  assert.deepEqual([await resting(page, letter.id), await putAside(page)], [false, 0]);
+  await settle(page);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+
+  // Claude, do this: handed over, off the page, and not left resting, so that it is their turn at once when a plan is there.
+  await again(venue);
+  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+  await page.click('.sheet [data-act="move-hand"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
+  await settle(page);
+  assert.deepEqual([venue.handed, await resting(page, venue.id)], ['asked', false]);
+  await elsewhere(page, api, venue, { handed: 'plan', handed_link: SESSION });
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the venue', 'with a plan it is offered without waiting out 3 hours');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await moveCounts(page), { why: 3, mvClaude: 1, mvFive: 1, mvFirst: 1, handed: 1 });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+// ---------- a second tap on the same spot, and what else must not go wrong around these sheets ----------
+
+// The page's clock can be put forward. What a link would open is not opened but written down, unless the app stopped the tap.
+const CLOCK = `{ const real = Date.now.bind(Date); window.ahead = 0; Date.now = () => real() + window.ahead; }`;
+const WENT = `window.went = []; window.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a) return;
+  let stopped = false;
+  e.preventDefault();
+  e.preventDefault = () => { stopped = true; };
+  const act = a.dataset.act;
+  setTimeout(() => { if (!stopped) window.went.push(act); });
+}, true);`;
+const ahead = (page, ms) => page.evaluate((by) => { window.ahead += by; }, ms);
+const went = (page) => page.evaluate(() => new Promise((yes) => { setTimeout(() => yes(window.went), 30); }));
+// The middle of something, once it is in view.
+const middle = async (page, selector) => {
+  await page.waitForSelector(selector);
+  return page.evaluate((what) => {
+    const el = document.querySelector(what);
+    el.scrollIntoView({ block: 'nearest' });
+    const b = el.getBoundingClientRect();
+    return [b.x + b.width / 2, b.y + b.height / 2];
+  }, selector);
+};
+const SMALL_STEP = () => ({ text: JSON.stringify({ step: 'Write one line to the caretaker' }) });
+// "I'm stuck" and on, without waiting: the clock is put forward over the quiet second of each sheet.
+const openWays = async (page, ...acts) => {
+  await ahead(page, 1200);
+  await page.click('[data-act="one-stuck"]');
+  await page.waitForSelector('.sheet.moving');
+  await ahead(page, 1200);
+  for (const act of acts) {
+    await page.click(`.sheet [data-act="${act}"]`);
+    await ahead(page, 1200);
+  }
+};
+const SIZES = [[320, 568], [360, 640], [375, 667], [390, 844], [393, 852], [844, 390]];
+
+test('a second tap on the same spot does nothing once the page has changed under the finger, whatever changed it', async () => {
+  for (const [width, height] of SIZES) {
+    const api = fakeSheet();
+    const hall = api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: { ...AT, impact: 90 } });
+    const claude = fakeClaude();
+    claude.answer = SMALL_STEP;
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', claude, width, height, touch: true, init: `${PICKUP}${CLOCK}${WENT}${withKey()}` });
+    await settle(page);
+    await askNow(page);
+    const looks = () => page.evaluate(() => JSON.stringify([
+      document.body.dataset.view, (document.querySelector('.one-step') || {}).innerText, (document.querySelector('.sheet h2') || {}).innerText, Boolean(document.querySelector('.five')),
+      [...document.querySelectorAll('.one-ways > *, .one-do > *')].map((el) => el.innerText), window.went, Object.keys((JSON.parse(localStorage.getItem('keel.card')) || {}).rest || {}),
+    ]));
+    let hit = 0;
+    // One tap, and once the page has answered a second one as much later as a slow double tap can be.
+    const twice = async (what, [x, y], gap, ready) => {
+      await page.touchscreen.tap(x, y);
+      await page.waitForFunction(ready);
+      await page.waitForTimeout(30);
+      const once = await looks();
+      await ahead(page, gap);
+      if (await page.evaluate(([a, b]) => Boolean((document.elementFromPoint(a, b) || document.body).closest('[data-act]')), [x, y])) hit += 1;
+      await page.touchscreen.tap(x, y);
+      await page.waitForTimeout(60);
+      assert.equal(await looks(), once, `${what}, ${gap} ms later, at ${width}x${height}`);
+    };
+    const onStep = () => Boolean(document.querySelector('[data-act="one-stuck"]')) && !document.querySelector('.sheet');
+    for (const gap of [80, 120, 450, 700]) {
+      // Beside the sheet, over a button of the page behind it where the sheet leaves one free.
+      await ahead(page, 1200);
+      const behind = await page.evaluate(() => ['one-place', 'one-hand'].map((act) => document.querySelector(`[data-act="${act}"]`).getBoundingClientRect()).map((b) => [b.x + b.width / 2, b.y + b.height / 2]));
+      await openWays(page);
+      const free = (await page.evaluate((spots) => spots.filter(([x, y]) => document.elementFromPoint(x, y) && document.elementFromPoint(x, y).closest('.scrim')), behind));
+      for (const [i, spot] of (free.length ? free : [[width / 2, 8]]).entries()) {
+        if (i) await openWays(page);
+        await twice('beside the sheet', spot, gap, onStep);
+      }
+      await openWays(page, 'move-ways', 'ways-five');
+      await twice('Stop', await middle(page, '[data-act="five-stop"]'), gap, onStep);
+      await openWays(page, 'move-ways', 'ways-five');
+      await ahead(page, 301000);
+      await page.waitForSelector('[data-act="five-on"]');
+      await ahead(page, 1200);
+      await twice('Keep going', await middle(page, '[data-act="five-on"]'), gap, onStep);
+      await openWays(page, 'move-ways');
+      await page.evaluate(() => { window.went = []; });
+      await twice('the calendar', await middle(page, '[data-act="ways-cal"]'), gap, onStep);
+      assert.deepEqual(await went(page), ['ways-cal'], 'opened once');
+      await page.evaluate(() => { window.went = []; });
+      // Sending a box: a step comes first.
+      await openWays(page, 'move-ways', 'ways-first');
+      await page.fill('#first-text', `Find the number ${gap}`);
+      await twice('Put it first', await middle(page, '#first-form [type="submit"]'), gap, onStep);
+      await ahead(page, 1200);
+      await page.click('[data-act="undo"]');
+      await page.waitForFunction(() => (document.querySelector('.one-step') || {}).innerText === 'Email the caretaker');
+    }
+    assert.ok(hit >= 12, `most of these have something under the finger at ${width}x${height}: ${hit} of about 20`);
+    // Once each, as they can be had: a smaller step, a step from what they said, and handed over and taken back.
+    await openWays(page);
+    await twice('Make it smaller', await middle(page, '[data-act="move-smaller"]'), 450, () => document.querySelector('.one-step').innerText === 'Write one line to the caretaker');
+    await openWays(page, 'move-ways', 'ways-talk');
+    claude.answer = () => ({ text: JSON.stringify({ step: 'Look up the caretaker' }) });
+    await page.fill('#talk-text', 'I do not know who that is');
+    await twice('Find a first step', await middle(page, '#talk-form [type="submit"]'), 450, () => document.querySelector('.one-step').innerText === 'Look up the caretaker');
+    await settle(page);
+    await elsewhere(page, api, hall, { handed: 'asked', updated_at: '2026-01-05T09:00:00.000Z' });
+    await ahead(page, 1200);
+    await twice('Take it back', await middle(page, '[data-act="one-take"]'), 450, () => Boolean(document.querySelector('[data-act="one-hand"]')));
+    await settle(page);
+    assert.deepEqual([hall.handed, hall.status, hall.due.date, await resting(page, hall.id)], ['', 'open', day(0), false], `${width}x${height}: taken back, and nothing else happened to it`);
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+});
+
+test('a quick tap anywhere else counts at once, and a key is never taken for a second tap', async () => {
+  for (const [width, height] of SIZES) {
+    const api = fakeSheet();
+    api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: { ...AT, impact: 90 } });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', width, height, touch: true, init: `${CLOCK}${WENT}${TALKS} window.__slow = 60000; window.SpeechRecognition.prototype.stop = function () { this.abort(); this.onend(); };` });
+    await settle(page);
+    await askNow(page);
+    const size = `${width}x${height}`;
+    const tap = async (selector) => page.touchscreen.tap(...(await middle(page, selector)));
+    // Beside the sheet, and at once on the words of the step or on Open Mail.
+    await openWays(page);
+    await page.touchscreen.tap(width / 2, 8);
+    await page.waitForFunction(() => !document.querySelector('.sheet'));
+    await tap('[data-act="one-place"]');
+    assert.deepEqual(await went(page), ['one-place'], size);
+    // After Stop, at once.
+    await openWays(page, 'move-ways', 'ways-five');
+    await tap('[data-act="five-stop"]');
+    await page.waitForSelector('[data-act="one-place"]');
+    await tap('[data-act="one-place"]');
+    assert.deepEqual(await went(page), ['one-place', 'one-place'], size);
+    // The same button again is no second tap for something else: the microphone starts and stops.
+    await openWays(page, 'move-ways', 'ways-first');
+    await tap('.say[data-talk="first-text"]');
+    await page.waitForSelector('.say[data-talk="first-text"][data-state="on"]');
+    await tap('.say[data-talk="first-text"]');
+    await page.waitForSelector('.say[data-talk="first-text"]:not([data-state="on"])');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.sheet'));
+    // Keys count at once, also on a button that lies where the tap was. A browser sends a click without a count for them.
+    await openWays(page, 'move-ways', 'ways-five');
+    const stop = await middle(page, '[data-act="five-stop"]');
+    await page.touchscreen.tap(...stop);
+    await page.waitForSelector('[data-act="card-rest"]');
+    await page.evaluate(([clientX, clientY]) => document.querySelector('[data-act="card-rest"]').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0, clientX, clientY })), stop);
+    await page.waitForSelector('#dump');
+    assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours/, size);
+    // And after a second the spot is free again: Stop, a moment, Done.
+    await ahead(page, 1200);
+    await page.click('[data-act="undo"]');
+    await ahead(page, 1200);
+    if (await onHome(page)) await askNow(page);
+    await openWays(page, 'move-ways', 'ways-five');
+    const spot = await middle(page, '[data-act="five-stop"]');
+    await page.touchscreen.tap(...spot);
+    await page.waitForSelector('[data-act="card-done"]');
+    const under = await page.evaluate(([x, y]) => { const el = document.elementFromPoint(x, y).closest('[data-act]'); return el && el.dataset.act; }, spot);
+    await ahead(page, 1100);
+    await page.touchscreen.tap(...spot);
+    if (under === 'card-done') await page.waitForSelector('#dump');
+    if (under === 'one-stuck') await page.waitForSelector('.sheet.moving');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+});
+
+test('a tap in the moment the page comes up opens no link and starts no microphone', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: AT });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: `${CLOCK}${WENT}${TALKS}${withKey()}`, claude: fakeClaude() });
+  await settle(page);
+  // The time stands still, so the page is as new at the tap as it was when it came up.
+  await page.evaluate(() => { const now = Date.now(); Date.now = () => now + window.ahead; });
+  await page.fill('#dump', 'what now?');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('[data-act="one-place"]');
+  await page.click('[data-act="one-place"]');
+  assert.deepEqual(await went(page), [], 'the tap was for the page before');
+  await ahead(page, 401);
+  await page.click('[data-act="one-place"]');
+  assert.deepEqual(await went(page), ['one-place']);
+  // The two boxes: their microphone takes no tap in the first second either.
+  for (const [act, box] of [['ways-first', 'first-text'], ['ways-talk', 'talk-text']]) {
+    await openWays(page, 'move-ways');
+    await page.click(`.sheet [data-act="${act}"]`);
+    const was = await page.evaluate(() => window.__started);
+    await page.click(`.say[data-talk="${box}"]`);
+    await ahead(page, 900);
+    await page.click(`.say[data-talk="${box}"]`);
+    assert.equal(await page.evaluate(() => window.__started), was, `${box}: quiet`);
+    await ahead(page, 200);
+    await page.click(`.say[data-talk="${box}"]`);
+    assert.equal(await page.evaluate(() => window.__started), was + 1, `${box}: and then it listens`);
+    await page.waitForFunction((id) => document.querySelector(`.say[data-talk="${id}"]`).dataset.state !== 'on', box);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.sheet'));
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what comes first is on the side of its task: personal in a personal one, work in a work one', async () => {
+  const api = fakeSheet();
+  const shed = api.add('Paint the shed', { day: day(0), labels: ['personal'], at: { ...AT, impact: 90 } });
+  const move = api.add('Move the shelves', { day: day(0), labels: ['personal'], at: { ...AT, impact: 70 } });
+  api.add('Empty the shelves', { parent: move.id, order: 1 });
+  const banner = api.add('Print the banner', { day: day(0), labels: ['work'], at: { ...AT, impact: 50 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'all', init: CLOCK });
+  await settle(page);
+  for (const [task, shown, words, side, other] of [[shed, 'Paint the shed', 'Borrow a ladder', 'personal', 'work'], [move, 'Empty the shelves', 'Find two boxes', 'personal', 'work'], [banner, 'Print the banner', 'Ask for the file', 'work', 'personal']]) {
+    await askNow(page);
+    assert.equal(await stepText(page), shown);
+    await openWays(page, 'move-ways', 'ways-first');
+    await page.fill('#first-text', words);
+    await page.click('#first-form [type="submit"]');
+    await page.waitForFunction((w) => document.querySelector('.one-step').innerText === w, words);
+    await settle(page);
+    const step = [...api.rows().values()].find((t) => t.content === words);
+    assert.deepEqual([step.parent_id, step.labels.includes(side), step.labels.includes(other)], [task.id, true, false], `${words}: ${side}`);
+    await ahead(page, 1200);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    await ahead(page, 1200);
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Claude was not reached: a line says that and not that there was no first step, and the words are in the box again', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['personal'], at: { ...AT, impact: 30 } });
+  const claude = fakeClaude();
+  // Ten times as fast from 10 seconds up, so that nobody has to wait for them here: 20 seconds are 2, 12 are 1.2.
+  const FAST = 'const slow = window.setTimeout.bind(window); window.setTimeout = (fn, ms, ...more) => slow(fn, ms >= 10000 ? ms / 10 : ms, ...more);';
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', claude, init: `${CLOCK}${FAST}${withKey()}` });
+  await settle(page);
+  await askNow(page);
+  const line = () => page.locator('.toast').innerText().then((t) => t.trim());
+  const say = async (words) => {
+    await openWays(page, 'move-ways', 'ways-talk');
+    const was = await page.inputValue('#talk-text');
+    if (words) await page.fill('#talk-text', words);
+    await page.evaluate(() => { document.querySelector('#toast').innerHTML = ''; });
+    await page.click('#talk-form [type="submit"]');
+    await page.waitForSelector('.toast', { timeout: 6000 });
+    return was;
+  };
+  const words = 'I do not know who has the key <b>& who asked</b>';
+  const LOST = 'Claude could not be reached. Your words are kept.';
+  claude.offline = true;
+  assert.equal(await say(words), '');
+  assert.equal(await line(), LOST, 'offline');
+  assert.equal(await stepText(page), 'Email the caretaker', 'the step is as it was');
+  claude.offline = false;
+  claude.key = 'sk-ant-another-key';
+  assert.equal(await say(), words, 'the words are in the box, letter by letter');
+  assert.equal(await line(), LOST, 'the key is refused');
+  claude.key = 'sk-ant-good-key';
+  claude.delay = 2600;
+  claude.answer = SMALL_STEP;
+  assert.equal(await say(), words);
+  assert.equal(await line(), LOST, 'longer than 20 seconds');
+  // Claude did answer, with nothing: that is said, and only then.
+  claude.delay = 0;
+  claude.answer = () => ({ text: JSON.stringify({ step: '' }) });
+  assert.equal(await say(), words);
+  assert.equal(await line(), 'Claude found no first step for that. The step is as it was.');
+  // For another step the box is empty.
+  await ahead(page, 1200);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  await openWays(page, 'move-ways', 'ways-talk');
+  assert.equal(await page.inputValue('#talk-text'), '');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  // An answer after 16 of the 20 seconds still counts. When a step has come of the words they are gone.
+  await awake(page, hall.id);
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caretaker');
+  claude.delay = 1600;
+  claude.answer = SMALL_STEP;
+  await openWays(page, 'move-ways', 'ways-talk');
+  assert.equal(await page.inputValue('#talk-text'), words);
+  await page.click('#talk-form [type="submit"]');
+  await page.waitForFunction(() => document.querySelector('.one-step').innerText === 'Write one line to the caretaker', null, { timeout: 6000 });
+  await openWays(page, 'move-ways', 'ways-talk');
+  assert.equal(await page.inputValue('#talk-text'), '');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('finished or changed on another device while a sheet is open or the clock runs: a line says so, and typed words are not dropped without one', async () => {
+  const api = fakeSheet();
+  const over = () => ({ checked: true, status: 'done', finished_at: new Date().toISOString() });
+  const [hall, chairs, banner, yard, pass, letter] = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Renew the pass', 'Answer the letter'].map((t, i) => api.add(t, { day: day(0), labels: ['personal'], at: { ...AT, impact: 95 - 8 * i } }));
+  const claude = fakeClaude();
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', claude, init: `${CLOCK}${withKey()}` });
+  await settle(page);
+  const line = () => page.locator('.toast').innerText().then((t) => t.trim());
+  const size = api.rows().size;
+
+  // Words typed, and the task is finished elsewhere: the sheet stays while the cursor is in the box, and the button says why nothing comes of them.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the hall');
+  await openWays(page, 'move-ways', 'ways-first');
+  await page.fill('#first-text', 'Ask for the key');
+  await elsewhere(page, api, hall, over());
+  assert.equal(await sheetHead(page), 'What comes first?');
+  await page.press('#first-text', 'Enter');
+  await page.waitForSelector('#dump');
+  assert.equal(await line(), 'That was finished on another device.');
+  await settle(page);
+  assert.equal(api.rows().size, size, 'nothing was added');
+  assert.deepEqual(await moveCounts(page), { why: 1, mvNone: 1 }, 'and nothing is counted as chosen');
+
+  // The step is worded differently by now: the words were for the one before.
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  await openWays(page, 'move-ways', 'ways-talk');
+  await page.fill('#talk-text', 'Nobody told me how many');
+  await elsewhere(page, api, chairs, { step: 'Count the chairs' });
+  await page.click('#talk-form [type="submit"]');
+  await page.waitForFunction(() => (document.querySelector('.one-step') || {}).innerText === 'Count the chairs' && !document.querySelector('.sheet'));
+  assert.equal(await line(), 'That step has changed meanwhile. Your words were not used.');
+  await settle(page);
+  assert.equal(claude.requests.filter((r) => r.path === '/v1/messages').length, 0, 'nothing went to Claude');
+  // The same without a cursor in the box: the page is drawn again behind the sheet and the words stay in it.
+  await openWays(page, 'move-ways', 'ways-first');
+  await page.fill('#first-text', 'Ask who is coming');
+  await page.focus('#first-form [type="submit"]');
+  await elsewhere(page, api, chairs, { step: 'Count the chairs twice' });
+  assert.equal(await page.inputValue('#first-text'), 'Ask who is coming');
+  await page.click('#first-form [type="submit"]');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.equal(await line(), 'That step has changed meanwhile. Your words were not used.');
+  await settle(page);
+  assert.equal(api.rows().size, size);
+
+  // Get it moving is open, nothing typed: the page goes empty, with the line.
+  await openWays(page);
+  await elsewhere(page, api, chairs, over());
+  assert.equal(await onHome(page), true);
+  assert.equal(await line(), 'That was finished on another device.');
+
+  // The five minutes run: the same.
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Print the banner');
+  await openWays(page, 'move-ways', 'ways-five');
+  await page.waitForSelector('.five');
+  await elsewhere(page, api, banner, over());
+  assert.equal(await onHome(page), true);
+  assert.equal(await line(), 'That was finished on another device.');
+  await page.waitForTimeout(3700);
+
+  // With neither, the page is empty and says nothing, as before.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Sweep the yard');
+  await elsewhere(page, api, yard, over());
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.toast').count(), 0);
+
+  // The five minutes end when the page is left: asked again, the step is there with its buttons, and no clock.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Renew the pass');
+  await openWays(page, 'move-ways', 'ways-five');
+  await page.waitForSelector('.five');
+  await page.evaluate(() => history.back());
+  await page.waitForSelector('#dump');
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await page.locator('.five').count(), 0);
+  assert.equal(await page.locator('[data-act="one-stuck"]').count(), 1);
+
+  // "Claude, do this", when a smaller step was made of it in another window: the tap was for the words on the screen.
+  await page.evaluate(() => localStorage.setItem('keel.pickup', 'true'));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await ahead(page, 1200);
+  await askNow(page);
+  await page.evaluate(([id, on]) => {
+    const m = JSON.parse(localStorage.getItem('keel.card')) || {};
+    localStorage.setItem('keel.card', JSON.stringify({ ...m, day: on, tiny: { ...(m.tiny || {}), [id]: { text: 'Find the old pass', of: 'Renew the pass', times: 1 } } }));
+  }, [pass.id, day(0)]);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForTimeout(200);
+  const now = await stepText(page);
+  await settle(page);
+  assert.equal(pass.handed || '', '', 'not handed over');
+  assert.equal(now, 'Find the old pass', 'the page shows what it is now');
+  await ahead(page, 1200);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(pass.handed, 'asked');
+  assert.equal(letter.status, 'open');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // Without a Claude key nothing else reads the list while they type, so the box itself has to look.
+  const other = fakeSheet();
+  const shed = other.add('Paint the shed', { day: day(0), labels: ['personal'], at: AT });
+  const plain = await open(other, { view: 'home', mode: 'personal', init: CLOCK });
+  await settle(plain.page);
+  await askNow(plain.page);
+  await openWays(plain.page, 'move-ways', 'ways-first');
+  await plain.page.fill('#first-text', 'Borrow a ladder');
+  await elsewhere(plain.page, other, shed, over());
+  await plain.page.press('#first-text', 'Enter');
+  await plain.page.waitForSelector('#dump', { timeout: 5000 });
+  assert.equal((await plain.page.locator('.toast').innerText()).trim(), 'That was finished on another device.');
+  await settle(plain.page);
+  assert.equal(other.rows().size, 1);
+  assert.deepEqual(plain.errors, []);
+  await plain.ctx.close();
+});
+
+test('two devices and Claude at the same time: no message says what is not so, and a plan that has come in is not wiped without the question', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: { ...AT, impact: 90 } });
+  const yard = api.add('Sweep the yard', { day: day(0), labels: ['personal'], at: { ...AT, impact: 75 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['personal'], at: { ...AT, impact: 60 }, handed: 'asked', updated_at: '2026-01-05T09:00:00.000Z' });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: `${CLOCK}${PICKUP}` });
+  const said = [];
+  page.on('dialog', (d) => {
+    said.push(d.message());
+    return d.accept();
+  });
+  await settle(page);
+  const line = () => page.locator('.toast').innerText().then((t) => t.trim());
+  await askNow(page);
+  assert.equal(await stepText(page), 'Email the caretaker');
+  // Another device was first and a session has it already. This one does not know yet.
+  api.change(hall.id, { handed: 'has', handed_link: SESSION });
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  await page.waitForFunction(() => /Claude had this already/.test((document.querySelector('.toast') || {}).innerText || ''), null, { timeout: 6000 });
+  assert.equal(await line(), 'Claude had this already.', 'and nothing to take back by mistake');
+  await settle(page);
+  assert.deepEqual([hall.handed, hall.handed_link], ['has', SESSION], 'the list is as the session wrote it');
+  assert.deepEqual(await moveCounts(page), {}, 'it was not handed over here');
+  // This one is handed over here and saved. A session that takes it a moment later changes nothing about that message.
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Sweep the yard');
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(yard.handed, 'asked');
+  await elsewhere(page, api, yard, { handed: 'has', handed_link: SESSION });
+  assert.match(await line(), /^Handed to Claude\.\s*Take it back$/);
+  assert.deepEqual(await moveCounts(page), { handed: 1 });
+
+  // "Not picked up" on this device, and a plan in the list by now: taking it back leaves the plan, and the page then shows it.
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  assert.deepEqual(await waysOnPage(page), ['Claude has not picked this up', 'Take it back']);
+  api.change(chairs.id, { handed: 'plan', handed_link: SESSION, updated_at: new Date().toISOString() });
+  await page.click('[data-act="one-take"]');
+  await page.waitForSelector('[data-act="one-plan"]');
+  await settle(page);
+  assert.deepEqual([chairs.handed, chairs.handed_link, said.length], ['plan', SESSION, 0], 'the plan is still there');
+  assert.equal(await line(), 'Claude had started on this. It was not taken back.');
+  assert.deepEqual(await moveCounts(page), { handed: 1 }, 'nor counted as taken back');
+  assert.deepEqual(await waysOnPage(page), ['Claude has a plan', 'Open the plan']);
+
+  // Taken back from the lists, where it asks: then both cells are empty.
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await toLedger(page);
+  await page.click('.tab[data-view="now"]');
+  await page.waitForTimeout(450);
+  if (await page.locator('[data-act="all"][aria-expanded="false"]').count()) await showAll(page);
+  await page.click(`[data-row="${chairs.id}"] [data-act="toggle"]`);
+  await page.click(`[data-row="${chairs.id}"] .detail [data-act="take-back"]`);
+  await settle(page);
+  assert.deepEqual([chairs.handed, chairs.handed_link, said.length], ['', '', 1]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Take it back" is never on the page twice: asked for the next step, the message about the one before goes', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall', { day: day(0), labels: ['personal'], at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['personal'], at: { ...AT, impact: 60 }, handed: 'asked', updated_at: '2026-01-05T09:00:00.000Z' });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: `${CLOCK}${PICKUP}` });
+  await settle(page);
+  await askNow(page);
+  await page.click('[data-act="one-hand"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
+  await page.fill('#dump', 'what now?');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.one');
+  assert.equal(await stepText(page), 'Order the chairs');
+  assert.equal(await page.getByText('Take it back').count(), 1);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the keyboard is never left on nothing: on Stop while the five minutes run, on Keep going when they are up, and then on the step', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall', { day: day(0), labels: ['personal'], step: 'Email the caretaker', at: AT });
+  // A phone that is slow to say that the screen may stay on.
+  const locks = `window.locks = []; Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: () => new Promise((yes) => { window.allow = () => { const lock = { released: false, addEventListener() {}, release: async () => { lock.released = true; } }; window.locks.push(lock); yes(lock); }; }) } });`;
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: `${CLOCK}${locks}` });
+  await settle(page);
+  await askNow(page);
+  const on = () => page.evaluate(() => document.activeElement.dataset.act || document.activeElement.tagName);
+  await openWays(page, 'move-ways', 'ways-five');
+  await page.waitForSelector('.five');
+  assert.equal(await on(), 'five-stop');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  assert.equal(await on(), 'one-about', 'the words of the step');
+  // The phone allows it only now, when there is no clock any more: the screen is let go at once.
+  await page.evaluate(() => window.allow());
+  await page.waitForTimeout(50);
+  assert.deepEqual(await page.evaluate(() => window.locks.map((l) => l.released)), [true]);
+  await openWays(page, 'move-ways', 'ways-five');
+  await page.waitForSelector('.five');
+  await ahead(page, 301000);
+  await page.waitForSelector('[data-act="five-on"]');
+  assert.equal(await on(), 'five-on');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  assert.equal(await on(), 'one-about');
+  await openWays(page, 'move-ways', 'ways-five');
+  await page.waitForSelector('.five');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-act="one-stuck"]');
+  assert.equal(await on(), 'one-about', 'after Escape as well');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with letters twice as large the bottom buttons scroll with the page, and nothing on it is cut off or covered', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall for the spring meeting', { day: day(0), labels: ['personal'], step: 'Email the caretaker the day and the headcount', at: AT });
+  // The last says whether the buttons are further down than the screen. With letters as they are nobody has to scroll for them.
+  for (const [width, height, size, below] of [[390, 844, 32, true], [390, 844, 24, true], [360, 640, 32, true], [844, 390, 32, true], [320, 568, 16, false], [390, 844, 16, false]]) {
+    const { ctx, page } = await open(api, { view: 'home', mode: 'personal', width, height, init: PICKUP });
+    await settle(page);
+    await page.evaluate((px) => { document.documentElement.style.fontSize = `${px}px`; }, size);
+    await askNow(page);
+    const found = await page.evaluate(() => {
+      const name = (el) => el.dataset.act;
+      const low = document.querySelector('.one-do').lastElementChild.getBoundingClientRect().bottom > window.innerHeight;
+      const all = [...document.querySelectorAll('.one-step, .one-ways > *, .one-do > *')];
+      const bad = [];
+      const box = (el) => el.getBoundingClientRect();
+      for (const el of all) {
+        el.scrollIntoView({ block: 'nearest' });
+        const b = box(el);
+        if (b.top < -1 || b.left < -1 || b.right > window.innerWidth + 1 || (b.height <= window.innerHeight && b.bottom > window.innerHeight + 1)) bad.push(`${name(el)} cut off`);
+        const at = [[0.5, 0.5], [0.1, 0.2], [0.9, 0.8]].map(([x, y]) => document.elementFromPoint(b.x + b.width * x, Math.min(b.y + b.height * y, window.innerHeight - 2)));
+        if (!at.every((e) => el.contains(e))) bad.push(`${name(el)} covered`);
+        for (const other of all) {
+          const o = box(other);
+          if (other !== el && b.left < o.right - 1 && o.left < b.right - 1 && b.top < o.bottom - 1 && o.top < b.bottom - 1) bad.push(`${name(el)} over ${name(other)}`);
+        }
+      }
+      const main = document.querySelector('.one main');
+      const one = document.querySelector('.one');
+      return { bad, low, inner: main.scrollHeight > main.clientHeight + 1, sideways: one.scrollWidth > one.clientWidth + 1 };
+    });
+    const how = `${width}x${height} with ${size}px`;
+    assert.deepEqual([found.bad, found.inner, found.sideways], [[], false, false], how);
+    assert.equal(found.low, below, `${how}: ${below ? 'the page scrolls, the buttons with it' : 'every button is in view'}`);
+    await ctx.close();
+  }
 });
 
 test('the one thing never turns into another one by itself', async () => {
@@ -4317,7 +6106,7 @@ test('a step changed after Smaller is finished as itself', async () => {
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal' });
   await settle(page);
   await askNow(page);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /Two minutes/.test(document.querySelector('.one-step').innerText));
   await page.click('.one-step');
   await page.click('.one-about [data-act="sheet-step"]');
@@ -4346,7 +6135,7 @@ test('Smaller goes on from what was done, and never takes letters away from some
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', claude, init: withKey() });
   await settle(page);
   await askNow(page);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /Open the letter/.test(document.querySelector('.one-step').innerText));
   await page.waitForTimeout(450);
   await page.click('[data-act="card-done"]');
@@ -4354,13 +6143,13 @@ test('Smaller goes on from what was done, and never takes letters away from some
   await page.waitForTimeout(450);
   await askNow(page);
   assert.equal(await stepText(page), 'Write the first paragraph');
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /Read the first line/.test(document.querySelector('.one-step').innerText));
   assert.match(JSON.stringify(claude.requests.at(-1)), /Done today already: Open the letter/);
 
   claude.delay = 1200;
   await page.waitForTimeout(450);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.click('.one-step');
   await page.click('.one-about [data-act="sheet-step"]');
   await page.waitForTimeout(450);
@@ -4487,7 +6276,7 @@ test('with very large letters or on its side, every button of the one thing can 
     await settle(page);
     await page.evaluate((px) => { document.documentElement.style.fontSize = `${px}px`; }, size);
     await askNow(page);
-    for (const act of ['card-done', 'one-smaller', 'card-rest']) {
+    for (const act of ['card-done', 'card-rest', 'one-stuck']) {
       const seen = await page.locator(`[data-act="${act}"]`).evaluate((b) => {
         b.scrollIntoView({ block: 'nearest' });
         const r = b.getBoundingClientRect();
@@ -4537,7 +6326,7 @@ test('Done is only ever for what is on the screen', async () => {
   const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal' });
   await settle(page);
   await askNow(page);
-  await page.click('[data-act="one-smaller"]');
+  await makeSmaller(page);
   await page.waitForFunction(() => /Two minutes/.test(document.querySelector('.one-step').innerText));
   await page.waitForTimeout(450);
   await clockOn(page, `${day(1)}T07:30:00`); // the night is over, and with it the smaller step
@@ -4587,19 +6376,22 @@ test('a double tap on "All of it is done" does not undo it', async () => {
   await ctx.close();
 });
 
-test('when Smaller is used up no other button takes its place', async () => {
+test('when "Make it smaller" is used up the three buttons stay where they are, and "Get it moving" no longer offers it', async () => {
   const api = fakeSheet();
   api.add('Answer the letter', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
   for (const width of [320, 390]) {
     const { ctx, page } = await open(api, { view: 'home', mode: 'personal', width });
     await settle(page);
     await askNow(page);
-    const places = () => page.evaluate(() => ['card-done', 'card-rest'].map((a) => JSON.stringify(document.querySelector(`[data-act="${a}"]`).getBoundingClientRect())));
+    const places = () => page.evaluate(() => ['card-done', 'card-rest', 'one-stuck'].map((a) => JSON.stringify(document.querySelector(`[data-act="${a}"]`).getBoundingClientRect())));
     const before = await places();
-    await page.click('[data-act="one-smaller"]');
+    await makeSmaller(page);
     await page.waitForFunction(() => /Two minutes/.test(document.querySelector('.one-step').innerText));
-    assert.equal(await page.locator('[data-act="one-smaller"]').count(), 0);
     assert.deepEqual(await places(), before);
+    await page.waitForTimeout(450);
+    await page.click('[data-act="one-stuck"]');
+    await page.waitForSelector('.sheet.moving');
+    assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
     await ctx.close();
   }
 });

@@ -202,6 +202,53 @@ test('a dropped task says so in the sheet, and Undo takes that back', async () =
   assert.deepEqual([gh.find('Old idea').status, gh.find('Old idea').labels], ['open', ['work']]);
 });
 
+test('"Claude, do this" marks the task in the sheet, and never writes over what a Claude session has written', async () => {
+  const gh = fakeGitHub();
+  const SESSION = 'https://claude.ai/code/session_01AbCdEfGhJkLmNpQrStUv';
+  const a = gh.add('Book the caterer', { day: TODAY, labels: ['work'] });
+  const b = gh.add('Order the cake', { day: TODAY, labels: ['personal'] });
+  const head = () => gh.files.get('tasks.csv').text.split('\n')[0];
+  const d = device(gh);
+  await d.join();
+  d.store.update(b.id, { labels: ['work'] });
+  await quiet(d);
+  assert.ok(head().endsWith(',Id,Claude,Claude link'), 'any save from this version has both columns, with nobody having anything');
+  assert.equal(d.store.hand(a.id), true);
+  assert.equal(d.get('Book the caterer').handed, 'asked', 'on the screen at once');
+  assert.equal(d.store.hand(a.id), false, 'a second tap adds nothing');
+  await quiet(d);
+  assert.ok(head().endsWith(',Id,Claude,Claude link'));
+  assert.deepEqual([gh.find('Book the caterer').handed, gh.find('Book the caterer').handed_link, gh.find('Order the cake').handed], ['asked', '', '']);
+  assert.equal(d.store.log[0].text, 'Hand "Book the caterer" to Claude');
+  // A session takes it. The device learns that with its next look, and can open the session.
+  gh.change(a.id, { handed: 'has', handed_link: SESSION });
+  await d.sync();
+  assert.deepEqual([d.get('Book the caterer').handed, d.get('Book the caterer').handed_link], ['has', SESSION]);
+  assert.equal(d.store.hand(a.id), false, 'it is with Claude already');
+  // Another device still shows a task as free, and its tap arrives after a session has written there: that stays.
+  const late = device(gh);
+  await late.join();
+  assert.equal(late.store.hand(b.id), true);
+  gh.change(b.id, { handed: 'plan', handed_link: SESSION }); // before the tap arrives
+  await quiet(late);
+  assert.deepEqual([gh.find('Order the cake').handed, gh.find('Order the cake').handed_link], ['plan', SESSION], 'laid over the newest sheet, "asked" goes only into an empty cell');
+  // "Take it back" empties both cells, whatever stands there.
+  assert.equal(d.store.unhand(a.id), true);
+  await quiet(d);
+  assert.deepEqual([gh.find('Book the caterer').handed, gh.find('Book the caterer').handed_link, gh.find('Book the caterer').status], ['', '', 'open']);
+  assert.equal(d.store.unhand(a.id), false, 'nothing to take back');
+  assert.ok(head().endsWith(',Id,Claude,Claude link'), 'the columns stay when the last cell is empty again');
+  // Done: the mark and the address go with it, and Undo brings back neither, because only a session writes those.
+  await late.sync();
+  const snap = late.store.close(b.id);
+  await quiet(late);
+  assert.deepEqual([gh.find('Order the cake').status, gh.find('Order the cake').handed, gh.find('Order the cake').handed_link], ['done', '', '']);
+  late.store.restore(snap);
+  await quiet(late);
+  assert.deepEqual([gh.find('Order the cake').status, gh.find('Order the cake').handed, gh.find('Order the cake').handed_link], ['open', '', '']);
+  assert.deepEqual([d.store.trouble, late.store.trouble], [null, null]);
+});
+
 test('a repeating task moves to its next date, its steps start again, and Undo puts it back', async () => {
   const gh = fakeGitHub();
   const rent = gh.add('Pay rent', { day: '2026-12-22', time: '08:00', every: 'every 22nd', labels: ['personal'] });

@@ -822,6 +822,21 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       if (t) enqueue({ kind: 'note', id, line, back: true, label: `Undo adding your words to "${t.content}"` });
     },
 
+    /** "Claude, do this": the task is marked for the Claude session that picks such tasks up. False when it is with Claude already. */
+    hand(id) {
+      const t = item(id);
+      if (!t || t.handed) return false;
+      enqueue({ kind: 'hand', id, label: `Hand "${t.content}" to Claude` });
+      return true;
+    },
+    /** "Take it back": the mark and its link are taken off again. What was seen here goes along: a plan that has come in since stays. */
+    unhand(id) {
+      const t = item(id);
+      if (!t || (!t.handed && !t.handed_link)) return false;
+      enqueue({ kind: 'hand', id, back: true, saw: t.handed, label: `Take "${t.content}" back from Claude` });
+      return true;
+    },
+
     close(id, label) {
       const t = item(id);
       // Nothing here to finish. A second tap on a task that is already gone must not finish a

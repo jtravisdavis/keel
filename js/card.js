@@ -5,6 +5,7 @@
 
 import { diffDays, inMode, stepIn, byRank } from './core.js';
 import { AT_RISK } from './space.js';
+import { withClaude } from './move.js';
 
 export const LOOK_AHEAD = 7; // days: how far before its day a task may be offered
 export const QUICK_RUN = 3; // after this many quick ones, one that needs real focus
@@ -46,6 +47,8 @@ export function shownFace(row, rows, memory) {
 function mayShow(row, rows, { mode, today, at, rest, now }) {
   if (row.thought || row.ridesWithParent || !inMode(row, mode)) return false;
   if (rest[row.id] && rest[row.id] > now.toISOString()) return false;
+  // Handed to Claude and not back yet: there is nothing for them to do on it. With a plan it is their turn again.
+  if (withClaude(row, now)) return false;
   // Every step inside it waits for a day of its own: there is nothing to do on the task itself yet.
   if (row.children.length && !stepIn(row, rows)) return false;
   if (row.bucket === 'now') return !(row.time && row.day === today && minutesOf(row.time) > at + EARLY);
