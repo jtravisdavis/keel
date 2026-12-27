@@ -1074,6 +1074,19 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
 .gate-lede { margin-top: 1rem; font-size: 1.2rem; line-height: 1.4; max-width: 24rem; }
 .gate .stack { margin-top: 2.25rem; }
 
+/* ---------- the check page (check.html) ---------- */
+
+/* Words from Claude can be one long unbroken string. They wrap, so nothing scrolls sideways. */
+.checkpage { padding-top: calc(2.5rem + env(safe-area-inset-top)); overflow-wrap: anywhere; }
+.checkpage > p { margin-top: 0.6rem; }
+.checkpage h2 { margin: 2rem 0 0.35rem; font: 600 0.9rem/1.3 var(--text); color: var(--muted); }
+.checkpage .trouble h2 { margin-top: 0; color: var(--ochre); }
+.checkpage .facts .fine { margin-top: 0.2rem; }
+.checkpage .trouble { margin-top: 1.5rem; }
+.checkpage .stack { margin-top: 1.5rem; }
+.checkpage pre { margin: 0; white-space: pre-wrap; font: 400 0.88rem/1.5 var(--display); color: var(--muted); }
+.checkpage .back .link { display: inline-flex; align-items: center; min-height: 2.75rem; }
+
 /* ---------- wide screens: screens move to a rail on the left ---------- */
 
 @media (min-width: 900px) {
