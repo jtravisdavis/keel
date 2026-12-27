@@ -1275,7 +1275,7 @@ function claudeBoxHtml() {
     ? `<div class="syncbox" id="claude-box">
         <h4>Tell Claude</h4>
         <p class="fine">On for this device. It sorts what you put down on Home. To change tasks, tap the diamond next to Add, then type or talk. It runs on Claude Sonnet through your Anthropic API key.</p>
-        <div class="choices quiet"><button data-act="claude-open">Open it</button><button data-act="claude-forget">Remove the key from this device</button></div>
+        <div class="choices quiet"><button data-act="claude-open">Open it</button><a href="check.html">Check it with made-up sentences</a><button data-act="claude-forget">Remove the key from this device</button></div>
       </div>`
     : `<div class="syncbox" id="claude-box">
         <h4>Tell Claude</h4>
