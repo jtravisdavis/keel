@@ -4,7 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSorter, readSorted, sortRequest, placeText, SORT_SCHEMA, PLACE_SCHEMA, SORT_INSTRUCTIONS } from '../js/triage.js';
+import { createSorter, readSorted, sortRequest, placeText, typedDayKept, SORT_SCHEMA, PLACE_SCHEMA, SORT_INSTRUCTIONS, PLACE_INSTRUCTIONS } from '../js/triage.js';
 import { derive, dayString, addDays, audit, selectNow, selectAhead, selectThoughts, LABEL } from '../js/core.js';
 import { AssistantError } from '../js/assistant.js';
 import { applyOp } from '../js/sheet.js';
@@ -474,10 +474,41 @@ test('a correction by hand changes the task at once and becomes one lesson in pl
   sorter.fix(entry.id, id, { urgent: 74 });
   sorter.fix(entry.id, id, { day: TODAY });
   const t = store.item(id);
+  assert.equal(t.fixed, true, 'today, picked on the receipt, is their own day');
   assert.deepEqual([t.labels.join(), t.at.impact, t.at.urgent, t.at.work, t.at.sure, t.due.date], ['personal', 88, 74, 15, 95, TODAY]);
   assert.equal(sorter.learnFrom(entry.id, id), '“call sam” is personal, not work, and matters more than it was put (impact 88, not 37), and is more urgent than it was put (74, not 41), and belongs 5 days sooner than it was put (today).');
   assert.equal(sorter.learnFrom(entry.id, id), null, 'closing again teaches nothing twice');
   assert.equal(sorter.lessons().length, 1);
+});
+
+test('on the receipt, a day the app picks for a thought is not theirs, also once it is a task again', async () => {
+  const { sorter, store, done } = setup([
+    reply(item({ title: 'Sort the garage', day: TODAY, fixed_day: false })),
+    reply(item({ title: 'Call the plumber', day: day(1), fixed_day: true })),
+  ]);
+  const first = sorter.capture('sort the garage today');
+  await done();
+  const id = first.lines[0].id;
+  assert.deepEqual([store.item(id).due.date, store.item(id).fixed], [TODAY, true], 'today was typed, so it is theirs');
+  sorter.fix(first.id, id, { thought: true });
+  assert.deepEqual([store.item(id).due.date, store.item(id).labels.includes('thought'), store.item(id).fixed], [day(21), true, false], 'the app picks when to look again');
+  sorter.fix(first.id, id, { thought: false });
+  assert.deepEqual([store.item(id).due.date, store.item(id).labels.includes('thought'), store.item(id).fixed], [day(21), false, false], 'a task again, on a day that is not theirs');
+  assert.equal(derive(store.items, day(30)).get(id).rolled, 0, 'so it is never carried from that day');
+
+  // A later day they named is kept through the same two taps: nothing was picked for them.
+  const second = sorter.capture('call the plumber tomorrow');
+  await done();
+  const other = second.lines[0].id;
+  sorter.fix(second.id, other, { thought: true });
+  sorter.fix(second.id, other, { thought: false });
+  assert.deepEqual([store.item(other).due.date, store.item(other).fixed], [day(1), true]);
+
+  // "Another day" on the receipt: theirs from today on, never a day already gone.
+  sorter.fix(second.id, other, { day: day(3) });
+  assert.deepEqual([store.item(other).due.date, store.item(other).fixed], [day(3), true]);
+  sorter.fix(second.id, other, { day: day(-2) });
+  assert.deepEqual([store.item(other).due.date, store.item(other).fixed], [day(-2), false]);
 });
 
 test('a correction in words sorts it again with what was wrong in hand', async () => {
@@ -512,11 +543,123 @@ test('without a key the thought is saved the simple way, and is sorted once a ke
   await done();
   assert.equal(store.items[0].content, 'buy lamp');
   assert.equal(store.items[0].due.date, day(1));
+  assert.equal(Boolean(store.items[0].fixed), true, 'a day they typed is their own');
   assert.equal(sorter.waiting.length, 1);
   assistant.hasKey = true;
   sorter.resume();
   await done();
   assert.equal(store.items[0].content, 'Buy a lamp');
+});
+
+test('without a key, today typed is their own day, and a day the app fills in is not', async () => {
+  const { sorter, store, done } = setup([], [], { hasKey: false });
+  sorter.capture('call the bank today');
+  sorter.capture('water the plants');
+  await done();
+  const saved = (name) => store.items.find((t) => t.content === name);
+  assert.deepEqual([saved('call the bank').due.date, Boolean(saved('call the bank').fixed)], [day(0), true]);
+  assert.deepEqual([saved('water the plants').due.date, Boolean(saved('water the plants').fixed)], [day(0), false]);
+});
+
+test('with a key, a day they typed stays theirs whatever Claude answers', async () => {
+  const no = { fixed_day: false };
+  const { sorter, store, done } = setup([
+    reply(item({ title: 'Call the bank', day: day(0), ...no })),
+    reply(item({ title: 'Water the plants', day: day(0), ...no })),
+    reply(item({ title: 'See the dentist', day: day(4), ...no })),
+    reply(item({ title: 'A garden on the roof', day: day(7), act: 20, ...no })),
+    reply(item({ title: 'Renew the card', day: day(7), fixed_day: true })),
+  ]);
+  for (const said of ['call the bank today', 'water the plants', 'see the dentist tomorrow', 'a garden on the roof next week', 'renew the card']) {
+    sorter.capture(said);
+    await done();
+  }
+  const saved = (name) => store.items.find((t) => t.content === name);
+  assert.deepEqual([saved('Call the bank').due.date, saved('Call the bank').fixed], [day(0), true], 'they typed today, and Claude filed it on today');
+  assert.equal(saved('Water the plants').fixed, false, 'today, filled in by the app');
+  assert.deepEqual([saved('See the dentist').due.date, saved('See the dentist').fixed], [day(4), false], 'Claude read another day into it: its answer stands');
+  assert.deepEqual([saved('A garden on the roof').labels.includes('thought'), saved('A garden on the roof').fixed], [true, false], 'a thought has no day of their own');
+  assert.equal(saved('Renew the card').fixed, true, 'and where Claude reads a day they named, that stands too');
+  // The rule by itself: a task, saved with a day they typed, filed on that same day.
+  const raw = { fixed: true, due: { date: day(1) } };
+  assert.equal(typedDayKept(raw, [{ type: 'task', day: day(1) }]), true);
+  assert.equal(typedDayKept({ ...raw, due: { date: `${day(1)}T09:00:00` } }, [{ type: 'task', day: day(1) }]), true);
+  assert.equal(typedDayKept(raw, [{ type: 'task', day: day(2) }]), false);
+  assert.equal(typedDayKept(raw, [{ type: 'thought', day: day(1) }]), false);
+  assert.equal(typedDayKept({ fixed: false, due: { date: day(1) } }, [{ type: 'task', day: day(1) }]), false);
+  assert.equal(typedDayKept({ fixed: true, due: null }, [{ type: 'task', day: day(1) }]), false);
+  assert.equal(typedDayKept(raw, []), false);
+
+  // Two things in one breath: the day at the end could belong to either, so Claude's reading decides for both.
+  const two = setup([reply([item({ title: 'Buy stamps', day: day(0), fixed_day: false }), item({ title: 'Post the parcel', day: day(0), fixed_day: true })])]);
+  two.sorter.capture('buy stamps and post the parcel today');
+  await two.done();
+  assert.deepEqual(two.store.items.map((t) => [t.content, t.fixed]).sort(), [['Buy stamps', false], ['Post the parcel', true]]);
+});
+
+test('finding a place never marks a day that has passed as theirs', async () => {
+  const seed = [
+    { id: 'gone', content: 'Its day went by', labels: ['work'], day: day(-3) },
+    { id: 'now', content: 'On today', labels: ['work'], day: day(0) },
+    { id: 'soon', content: 'Its day is ahead', labels: ['work'], day: day(4) },
+    { id: 'none', content: 'No day at all', labels: ['work'] },
+    { id: 'wait', content: 'Waiting on Kim for the draft', labels: ['work', 'waiting'], day: day(4) },
+    { id: 'idea', content: 'Idea: a shelf by the door', labels: ['personal', 'thought'], day: day(4) },
+  ];
+  const { sorter, store, done } = setup([reply(item({ title: 'New one' }))], seed, {
+    places: (req) => seed.map((t) => ({ ref: refOf(req, t.content), ...POINT, ...START, fixed_day: true })),
+  });
+  sorter.capture('new one');
+  await done();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(store.any('gone').at && store.any('gone').at.on, 'it has its place');
+  assert.deepEqual(['gone', 'now', 'soon', 'none'].map((id) => Boolean(store.any(id).fixed)), [false, true, true, false]);
+  // Nor the day of something they wait on, or of a thought: a day to check or to look again is no promise.
+  for (const id of ['wait', 'idea']) assert.ok(store.any(id).at && store.any(id).at.on, `${id} has its place`);
+  assert.deepEqual(['wait', 'idea'].map((id) => Boolean(store.any(id).fixed)), [false, false]);
+  // The rule by itself, as the sheet applies it.
+  const sheet = new Map([['a', 'work'], ['b', 'work,waiting'], ['c', 'personal,thought']].map(([id, labels]) => [id, { id, status: 'open', content: id, labels: labels.split(','), due: { date: day(4) } }]));
+  applyOp(sheet, { kind: 'place', on: TODAY, points: Object.fromEntries([...sheet.keys()].map((id) => [id, { ...POINT, fixed: true }])) });
+  assert.deepEqual([...sheet.values()].map((t) => [t.id, Boolean(t.at && t.at.on), Boolean(t.fixed)]), [['a', true, true], ['b', true, false], ['c', true, false]]);
+  const rows = derive(store.items, TODAY);
+  assert.equal(rows.get('gone').rolled, 0, 'so it is not carried from one moment to the next');
+  assert.equal(rows.get('gone').reason, 'Any time');
+});
+
+test('sorting and placing are told whose day is whose', () => {
+  const own = /In the task list, "own day" before a date means the person chose that day, or it has a time or a repeat\. Plain "day" means the app picked it/;
+  assert.match(SORT_INSTRUCTIONS, own);
+  assert.match(PLACE_INSTRUCTIONS, own);
+  assert.match(SORT_INSTRUCTIONS, /Set "fixed_day" to true only when their own words name the day to do it, today included \("on Friday", "tomorrow", "not before the 15th"\)\. Set it to false for a day you worked out or chose/);
+  assert.match(PLACE_INSTRUCTIONS, /You choose no day here\. "fixed_day" is true only when the task's own words name the day it is on\. Otherwise false, also for a task marked "own day": that mark stays whatever you answer\. Always false for a task marked "waiting" or "thought"\./);
+  // One description serves sorting and placing, so it speaks of the words and not of who picked.
+  const told = SORT_SCHEMA.properties.items.items.properties.fixed_day.description;
+  assert.equal(told, 'True only when their own words name the day, today included. False for every other day, however it was arrived at.');
+  assert.equal(PLACE_SCHEMA.properties.places.items.properties.fixed_day.description, told);
+  for (const s of [SORT_INSTRUCTIONS, PLACE_INSTRUCTIONS, told]) assert.doesNotMatch(s, /cannot be done before|you picked the day/, 'nothing left that calls a worked-out day theirs');
+  for (const s of [SORT_INSTRUCTIONS, PLACE_INSTRUCTIONS]) assert.ok(!s.includes('\u2014'), 'no em dashes');
+
+  // In a message about a task as it stands, a picked day that has passed is not named.
+  const rows = derive([
+    { id: 'p', content: 'Picked', labels: ['personal'], due: { date: day(-6) } },
+    { id: 'o', content: 'Theirs', labels: ['personal'], due: { date: day(-1) }, fixed: true },
+    { id: 't', content: 'Thought', labels: ['work', 'thought'], due: { date: day(-2) } },
+    { id: 'r', content: 'Resting', labels: ['work', 'thought'], due: { date: day(1) } },
+  ], TODAY);
+  assert.equal(placeText(rows.get('p'), TODAY, { shown: true }), 'personal, any time');
+  assert.equal(placeText(rows.get('o'), TODAY, { shown: true }), 'personal, yesterday');
+  assert.equal(placeText(rows.get('t'), TODAY, { shown: true }), 'work, a thought to look at again');
+  assert.equal(placeText(rows.get('r'), TODAY, { shown: true }), 'work, a thought to look at tomorrow');
+  // Something they wait on: its day is the day to check, in the Ledger's words, theirs or not.
+  const waits = derive([
+    { id: 'w', content: 'Waiting on Kim for the draft', labels: ['work', 'waiting'], due: { date: day(-2) } },
+    { id: 'x', content: 'Waiting on Lee for the key', labels: ['work', 'waiting'], due: { date: day(-1) }, fixed: true },
+    { id: 'y', content: 'Waiting on Sam for the form', labels: ['personal', 'waiting'], due: { date: day(1) } },
+  ], TODAY);
+  assert.equal(placeText(waits.get('w'), TODAY, { shown: true }), 'work, check today');
+  assert.equal(placeText(waits.get('x'), TODAY, { shown: true }), 'work, check today', 'not "yesterday", though the day was theirs');
+  assert.equal(placeText(waits.get('y'), TODAY, { shown: true }), 'personal, check tomorrow');
+  assert.equal(placeText({ area: 'personal', day: day(-1) }, TODAY), 'personal, yesterday', 'the record of how it was first filed keeps the plain day');
 });
 
 test('a thought the person has already dealt with by hand is left alone', async () => {

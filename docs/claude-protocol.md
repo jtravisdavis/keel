@@ -23,7 +23,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 | Deadline | The day it must be finished, when there is one. |
 | Minutes | How long it takes. |
 | Labels | `waiting`, `deep`, `thought`, `claude`, separated by commas. |
-| Fixed day | `yes` when the person chose the day in Due themselves. The app then never offers the task before it. Leave it empty for a day you worked out. |
+| Fixed day | `yes` when the person chose the day in Due themselves, today included. The app then never offers the task before it, and it is the only kind of day the app calls carried over when it passes (a time or a repeat counts too). Leave it empty for a day you worked out, the day to check on a waiting task included: such a day says from when the task comes up, and is never late. Leave it empty too for a day that has already passed, and for a task labelled `thought`. |
 | First step | The small act that begins it, in a few words: `Open last year's report`. Leave it empty when the title already is one. `?` means a step was just done and the app will ask Claude for the next one. |
 | Step minutes | How long that first step takes. |
 | Bundle | A name shared by tasks that belong together, spelled the same on each. `-` means the person took it out of a bundle: never fill it in again. |
@@ -44,7 +44,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 
 1. **Always set Due.** A task with no date has nowhere to come back from. Default to tomorrow.
 2. **Set Side.**
-3. **Waiting on someone?** Add the label `waiting`, name the person at the start (`Check for Sam's reply about the call (messaged Dec 15)`), and set Due to the day to check.
+3. **Waiting on someone?** Add the label `waiting`, name the person at the start (`Check for Sam's reply about the call (messaged Dec 15)`), and set Due to the day to check. When you take `waiting` off a task whose Due has passed, set Due to today and empty Fixed day, as the app's "Stop waiting" does: a day to check is never a day that was missed.
 4. **Needs a block of time?** Add the label `deep` and the minutes. Anything of 45 minutes or more is treated as deep work.
 5. **Done inside a Claude session?** Write the task as `open <Project> and say "<phrase>"` and put the thread link in Notes. Làm Gì turns this into a button.
 6. **A real deadline?** Use Deadline. Due is when to work on it.
@@ -86,4 +86,4 @@ Home sorts what the person puts down and files it by the same marks. Its instruc
 
 ## Tell Claude, inside the app
 
-The app has its own small Claude: the person types or says a change and approves it. It follows the same marks as above. When asked to put a task first or to let it wait, it changes Impact or Urgent, and that then counts as set by the person. A new task with no day goes to today, the same as the Add box. Its instructions and tools are in `js/assistant.js`.
+The app has its own small Claude: the person types or says a change and approves it. It follows the same marks as above. When asked to put a task first or to let it wait, it changes Impact or Urgent, and that then counts as set by the person. A new task with no day goes to today, the same as the Add box. With every day it passes, it says in `own_day` whether the person named that day in the request, today included, and the app writes Fixed day only then. A day it chose itself, such as today for a new task or the day to check while waiting, leaves Fixed day empty, and takes it off a task whose day it moves. So does a day that has already passed, whoever named it. When it takes `waiting` off a task whose day to check has passed, it sets Due to today and empties Fixed day. Its instructions and tools are in `js/assistant.js`.

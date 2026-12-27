@@ -1,7 +1,7 @@
 import {
   LABEL, DEFAULT_SETTINGS, dayString, addDays, diffDays, longDate, shortDate, relativeDay, weekdayName,
-  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, waitingWho, waitingSince, dueFor,
-  FIND, ALONE, unfold, selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
+  formatMinutes, autoMode, nextBoundary, derive, audit, reentry, waitingWho, waitingSince, dueFor, afterWaiting,
+  FIND, ALONE, unfold, dayWords, dayMeaning, selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
 import { createSync, cleanSettings } from './sync.js';
@@ -379,8 +379,12 @@ const actions = {
     const item = store.item(id);
     if (!item) return;
     const before = store.snapshot(id);
+    const row = model.rows.get(id);
     leave(id, () => {
-      store.update(id, { due: dueFor(item, day), fixed: day > model.today }, `Move "${item.content}"`);
+      // A day they pick is theirs, today included: only such a day can be carried. While a task waits on someone,
+      // the day they pick is the day to check, and that is never a promise.
+      const fixed = day >= model.today && !(row && row.bucket === 'waiting');
+      store.update(id, { due: dueFor(item, day), fixed }, `Move "${item.content}"`);
       toast(`Moved to ${label || relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due, fixed: Boolean(before.fixed) }, 'Undo move'));
     });
   },
@@ -390,14 +394,21 @@ const actions = {
     const before = store.snapshot(id);
     const day = addDays(model.today, days);
     const labels = [...new Set([...(item.labels || []), LABEL.waiting])];
-    store.update(id, { labels, due: dueFor(item, day) }, `Waiting: "${item.content}"`);
+    // The app picks the day to check, so it is not a day of their own.
+    store.update(id, { labels, due: dueFor(item, day), fixed: false }, `Waiting: "${item.content}"`);
     toast(`In Waiting. It comes back ${relativeDay(day, model.today)} if nothing arrives.`, () =>
-      store.update(id, { labels: before.labels, due: before.due }, 'Undo waiting'));
+      store.update(id, { labels: before.labels, due: before.due, fixed: Boolean(before.fixed) }, 'Undo waiting'));
   },
   notWaiting(id) {
     const item = store.item(id);
     if (!item) return;
-    store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.waiting) }, 'Not waiting');
+    const before = store.snapshot(id);
+    const labels = (item.labels || []).filter((l) => l !== LABEL.waiting);
+    // A day to check that has passed is no promise: the task comes up today, and that day is not theirs.
+    // A day still to come is left alone, so one they named stays theirs.
+    const freed = afterWaiting(item, model.today);
+    store.update(id, { labels, ...freed }, 'Not waiting');
+    if (freed) toast('Not waiting any more. It comes up today.', () => store.update(id, { labels: before.labels, due: before.due, fixed: Boolean(before.fixed) }, 'Undo not waiting'));
   },
   confirmWaiting(id) {
     const item = store.item(id);
@@ -409,8 +420,8 @@ const actions = {
     if (!item) return;
     const before = store.snapshot(id);
     const day = addDays(model.today, days);
-    store.update(id, { due: dueFor(item, day) }, `Nudged: "${item.content}"`);
-    toast(`Nudge noted. Next check ${relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due }, 'Undo nudge'));
+    store.update(id, { due: dueFor(item, day), fixed: false }, `Nudged: "${item.content}"`);
+    toast(`Nudge noted. Next check ${relativeDay(day, model.today)}.`, () => store.update(id, { due: before.due, fixed: Boolean(before.fixed) }, 'Undo nudge'));
   },
   area(id, area) {
     const item = store.item(id);
@@ -457,8 +468,9 @@ const actions = {
     const item = store.item(id);
     if (!item) return;
     const before = store.snapshot(id);
-    store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today) }, `Make "${item.content}" a task`);
-    toast('Now a task for today.', () => store.update(id, { labels: before.labels, due: before.due }, 'Undo making it a task'));
+    // The button names today, so today is their day.
+    store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today), fixed: true }, `Make "${item.content}" a task`);
+    toast('Now a task for today.', () => store.update(id, { labels: before.labels, due: before.due, fixed: Boolean(before.fixed) }, 'Undo making it a task'));
   },
 };
 
@@ -473,7 +485,7 @@ function sayFiled() {
   const row = item && model.rows.get(item.id);
   if (line && line.type === 'change') {
     if (ui.view !== 'now') toast('That changes something already on your list. It waits on Now.');
-  } else if (row) toast(`${line.type !== 'already' ? 'Sorted' : line.added ? 'Already on your list, your words added' : 'Already on your list'}: ${placeText(row, model.today)}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
+  } else if (row) toast(`${line.type !== 'already' ? 'Sorted' : line.added ? 'Already on your list, your words added' : 'Already on your list'}: ${placeText(row, model.today, { shown: true })}${entry.lines.length > 1 ? `, and ${entry.lines.length - 1} more` : ''}.`, () => sorter.undo(entry.id));
 }
 
 // A small local tally so a burst day shows what got done. Resets each day.
@@ -513,7 +525,7 @@ function areaTag(row, mode) {
 
 function metaBits(row, { showDay = false } = {}) {
   const bits = [];
-  if (showDay && row.day) bits.push(`<span>${esc(relativeDay(row.day, model.today))}${row.time ? ` ${row.time}` : ''}</span>`);
+  if (showDay && row.day) bits.push(`<span>${esc(dayWords(row, model.today, { kind: true }))}${row.time ? ` ${row.time}` : ''}</span>`);
   if (row.minutes) bits.push(`<span>${formatMinutes(row.minutes)}</span>`);
   if (row.deadline) bits.push(`<span class="deadline">Deadline ${esc(relativeDay(row.deadline, model.today))}</span>`);
   if (row.recurring) bits.push('<span>Repeats</span>');
@@ -853,7 +865,7 @@ function viewLedger() {
       <div class="choices"><button data-act="sweep" data-kind="area">Confirm them one by one</button></div></section>` : ''}
 
     ${a.oldest.length ? `<section><h3>Longest untouched</h3>
-      <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body"><button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button><p class="meta"><span>${!r.day ? 'No date' : r.day < model.today ? `Carried from ${esc(relativeDay(r.day, model.today))}` : `Comes up ${esc(relativeDay(r.day, model.today))}`}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
+      <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body"><button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button><p class="meta"><span>${esc(dayMeaning(r, model.today))}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
 
     <section><h3>Find anything</h3>
       <div class="with-say"><input class="field" type="search" id="search" data-hold placeholder="Search every open task" value="${esc(ui.search)}" autocomplete="off">${talkButton('search', 'search')}</div>
@@ -1317,9 +1329,11 @@ const clipped = (s, most = 90) => (s.length > most ? `${s.slice(0, most - 1)}…
 // Where a filed thing went, in a few words: Work · today · 3 steps.
 function filedPlace(row) {
   const bits = [cap(row.area)];
-  if (row.thought) bits.push('A thought', `back ${relativeDay(row.day, model.today)}`);
+  // "back Friday", or "to look at again" once its day has come: a thought is never late.
+  if (row.thought) bits.push('A thought', row.day ? dayWords(row, model.today, { kind: true }) : 'no date');
   else {
-    bits.push(row.day ? `${relativeDay(row.day, model.today)}${row.time ? ` ${row.time}` : ''}` : 'no date');
+    // "check today" for something they wait on, as in the Ledger: its day is the day to check, never a late one.
+    bits.push(row.day ? `${dayWords(row, model.today, { kind: true })}${row.time ? ` ${row.time}` : ''}` : 'no date');
     if (row.children.length) bits.push(plural(row.children.length, 'step'));
     if (row.labels.includes(LABEL.deep)) bits.push(`Deep work${row.minutes ? `, ${formatMinutes(row.minutes)}` : ''}`);
     if (row.waiting && !row.waitingGuessed) bits.push('Waiting on someone');
@@ -1480,7 +1494,8 @@ function cardHtml() {
   const { row, face } = one;
   const bits = [];
   if (row.bundle) bits.push(`${esc(row.bundle.name)}, 1 of ${row.bundle.size}`);
-  if (row.bucket === 'ahead') bits.push(`Set for ${esc(relativeDay(row.day, model.today))}`);
+  // Only a day the app picked is ever offered early (see card.js), and such a day says from when, not by when.
+  if (row.bucket === 'ahead') bits.push(`Comes up ${esc(relativeDay(row.day, model.today))}`);
   else if (row.time && row.day === model.today) bits.push(row.time);
   if (row.deadline) bits.push(`Deadline ${esc(relativeDay(row.deadline, model.today))}`);
   if (face.minutes) bits.push(formatMinutes(face.minutes));
@@ -2070,14 +2085,14 @@ function sweepDo(what) {
   const item = store.item(id);
   const row = model.rows.get(id);
   if (item && row) {
-    const setDay = (days) => store.update(id, { due: dueFor(item, addDays(model.today, days)), fixed: days > 0 }, `Move "${item.content}"`);
+    const setDay = (days) => store.update(id, { due: dueFor(item, addDays(model.today, days)), fixed: days >= 0 }, `Move "${item.content}"`);
     if (what === 'today') setDay(0);
     else if (what === 'tomorrow') setDay(1);
     else if (what === 'week') setDay(7);
     else if (what === 'month') setDay(30);
-    else if (what === 'task') store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today) }, `Make "${item.content}" a task`);
+    else if (what === 'task') store.update(id, { labels: (item.labels || []).filter((l) => l !== LABEL.thought), due: dueFor(item, model.today), fixed: true }, `Make "${item.content}" a task`);
     else if (what === 'waiting') {
-      store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.waiting])], due: dueFor(item, addDays(model.today, 3)) }, `Waiting: "${item.content}"`);
+      store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.waiting])], due: dueFor(item, addDays(model.today, 3)), fixed: false }, `Waiting: "${item.content}"`);
     } else if (what === 'drop') {
       if (!row.recurring) store.update(id, { labels: [...new Set([...(item.labels || []), LABEL.dropped])] }, `Drop "${item.content}"`);
       store.close(id, `Drop "${item.content}"`);

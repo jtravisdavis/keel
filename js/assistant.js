@@ -8,7 +8,7 @@
 
 import {
   LABEL, dayString, parseDay, addDays, diffDays, parseDue, dueFor, weekdayName, shortDate, formatMinutes,
-  durationMinutes, ALONE,
+  durationMinutes, ALONE, ownDay, afterWaiting,
 } from './core.js';
 import { cleanRepeat, firstRepeat } from './repeat.js';
 import { AXES, BY_HAND, clamp, reclock } from './space.js';
@@ -33,7 +33,9 @@ How to work
 
 What the fields mean in this app
 - day: the day the task comes up to be worked on. A deadline is different: the day it must be finished by.
-- waiting: the person has done their part and is waiting on someone else. The day is then the day to check for a reply. When they do not say when to check, set the day to three days from today.
+- own day: in the list, a day the person chose, or one with a time or a repeat. Any other day was picked by the app to say from when the task comes up. When such a day has passed, the task is not late and nothing was missed, so do not call it late, overdue or carried over.
+- own_day, in a tool call: true only when the person named the day you pass, in this request, today included ("on Friday", "tomorrow", "today", "next week"). False when you chose the day yourself, and false when you pass no day. When they name the day the task is already on ("that one is for today"), pass that day with own_day true. A day you chose is never theirs, however sensible it is. A day that has already passed is never theirs either.
+- waiting: the person has done their part and is waiting on someone else. The day is then the day to check for a reply. When they do not say when to check, set the day to three days from today, with own_day false.
 - deep: work that needs a block of time. A task of 45 minutes or more counts as deep on its own.
 - impact and urgent: how much the task matters and how soon it has to happen, each from 0 to 100. The app works out the order from these two. When they want something first, raise both to 90 or more. When they say it matters more or less, or can wait, move the one they mean clearly above or below where it is, measured against the other tasks.
 - side: work or personal. A question mark after the side in the list means the app guessed it.
@@ -41,7 +43,7 @@ What the fields mean in this app
 - bundle: the name of the one undertaking that several tasks are pieces of, such as one event or one report. The app shows a bundle as one thing. When they want tasks together, give each the same name, and use a name from the list exactly as it stands there.
 - repeat: how a task comes back, in words such as "every day", "every weekday", "every monday", "every 2 weeks", "every 15th", "every month on the last friday" or "every may 1". Only set it when they say something repeats.
 - finish_task is for work that is done. drop_task is for work they decided not to do. On a repeating task, both move it to its next date.
-- New tasks: write the title the way they would, short and starting with a verb. Use today when they give no day. Choose the side from what the task is about.
+- New tasks: write the title the way they would, short and starting with a verb. Use today when they give no day, with own_day false. Choose the side from what the task is about.
 
 Write plain, short sentences. Do not use em dashes.
 
@@ -63,6 +65,8 @@ export const TOOLS = [
         task: TASK_REF,
         title: maybe('string', 'New title. Null keeps the title.'),
         day: maybe('string', 'The day the task comes up, as YYYY-MM-DD. "none" removes the date. Null keeps the day.'),
+        // A plain yes or no, because the API takes only so many fields that may be null.
+        own_day: { type: 'boolean', description: 'True when the person named the day you pass in day, today included, also when the task is already on that day. False when you chose that day yourself, such as the day to check while they wait, and false when day is null.' },
         time: maybe('string', 'A start time as HH:MM on the 24 hour clock. "none" removes the time. Null keeps the time the task has, also when the day changes.'),
         repeat: maybe('string', 'How the task repeats, such as "every 2 weeks". "none" stops it repeating. Null keeps it as it is.'),
         side: { anyOf: [{ type: 'string', enum: ['work', 'personal'] }, { type: 'null' }], description: 'Null keeps the side.' },
@@ -77,7 +81,7 @@ export const TOOLS = [
         step: text('New first step. Empty keeps the one it has.'),
         bundle: text('The bundle it belongs to. "none" takes it out of its bundle. Empty keeps it as it is.'),
       },
-      required: ['task', 'title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'impact', 'urgent', 'step', 'bundle'],
+      required: ['task', 'title', 'day', 'own_day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'impact', 'urgent', 'step', 'bundle'],
       additionalProperties: false,
     },
   },
@@ -103,6 +107,7 @@ export const TOOLS = [
       properties: {
         title: text('The task, short and starting with a verb.'),
         day: text('The day it comes up, as YYYY-MM-DD. Use today when the person gives no day. "none" adds it with no date.'),
+        own_day: { type: 'boolean', description: 'True when the person named the day, today included. False when you chose it for them.' },
         time: maybe('string', 'A start time as HH:MM on the 24 hour clock, or null.'),
         repeat: text('How it repeats, such as "every monday". Empty when it does not repeat.'),
         side: { type: 'string', enum: ['work', 'personal'] },
@@ -114,7 +119,7 @@ export const TOOLS = [
         step: text('The first small act that gets it moving, such as "Open the lease and find the end date". Empty when the task is one small act already.'),
         bundle: text('The bundle it belongs to, as named in the list. Empty when it stands on its own.'),
       },
-      required: ['title', 'day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'step', 'bundle'],
+      required: ['title', 'day', 'own_day', 'time', 'repeat', 'side', 'waiting', 'deep', 'minutes', 'deadline', 'note', 'step', 'bundle'],
       additionalProperties: false,
     },
   },
@@ -139,7 +144,7 @@ export function describeTasks(rows, { today, now = new Date(), settings = null, 
   });
   const lines = list.map((row) => {
     const bits = [ids.get(row.id), oneLine(row.content), `${row.area}${row.areaGuessed ? '?' : ''}`];
-    if (row.day) bits.push(`day ${row.day}${row.time ? ` ${row.time}` : ''}`);
+    if (row.day) bits.push(`${ownDay(row) ? 'own day' : 'day'} ${row.day}${row.time ? ` ${row.time}` : ''}`);
     else bits.push(row.parentId && ids.has(row.parentId) ? 'no date of its own' : 'no date');
     if (row.recurring) bits.push(`repeats "${row.dueString}"`);
     if (row.waiting) bits.push(row.waitingGuessed ? 'looks like waiting' : 'waiting');
@@ -231,15 +236,22 @@ function readEdit(step, item, input, today) {
       day = input.day != null ? input.day : cur.day || (repeat ? firstRepeat(repeat, today) : repeat === '' ? null : today);
       time = input.time === 'none' ? null : input.time != null ? input.time : cur.time;
     }
+    // A day is theirs only when Claude says they named it, today included: then the task is not offered before it, and
+    // it is carried if the day passes. A day Claude chose, such as the day to check while they wait, never is. Nor is
+    // a day that has already passed, whoever named it: marking it would make the task carried at once.
+    const named = input.own_day === true && input.day != null && Boolean(day) && day >= today;
     if (day !== cur.day || time !== cur.time || repeat != null) {
       args.due = day ? dueFor(item, day, time, repeat) : null;
-      // A day they choose is kept: the task is not offered before it. What repeats keeps to its days anyway.
-      const fixed = Boolean(day) && day > today;
-      if (day !== cur.day && !recurring && !repeat && fixed !== Boolean(item.fixed)) args.fixed = fixed;
+      // What repeats keeps to its days anyway.
+      if ((day !== cur.day || named) && !recurring && !repeat && named !== Boolean(item.fixed)) args.fixed = named;
       if (repeat) lines.push(`Repeats ${repeat}`);
       else if (repeat === '' && day) lines.push('Stop repeating');
       if (day === cur.day && time === cur.time && day) { /* only the rule changes */ } else if (!day) lines.push(recurring ? 'Remove the date. It stops repeating.' : 'Remove the date');
       else lines.push(`${day === cur.day ? 'Time' : 'Day'}: ${whenText(cur.day, cur.time, today)} → ${whenText(day, time, today)}`);
+    } else if (named && !recurring && !cur.time && !item.fixed) {
+      // They named the day the task is already on, which the app had picked: from now on it is theirs.
+      args.fixed = true;
+      lines.push(`Day: ${whenText(day, time, today)}, as the day you chose`);
     }
   }
 
@@ -254,6 +266,13 @@ function readEdit(step, item, input, today) {
   } else if (input.waiting === false && has(LABEL.waiting)) {
     remove.push(LABEL.waiting);
     lines.push('Stop waiting');
+    // As with the button: a day to check that has passed is no promise. The task comes up today, and the day is not theirs.
+    const freed = args.due === undefined ? afterWaiting(item, today) : null;
+    if (freed) {
+      args.due = freed.due;
+      if (item.fixed) args.fixed = false;
+      lines.push(`Day: ${whenText(cur.day, cur.time, today)} → ${whenText(today, null, today)}`);
+    }
   }
   if (input.deep === true && !has(LABEL.deep)) {
     add.push(LABEL.deep);
@@ -397,7 +416,7 @@ function readAdd(step, input, today) {
     ok: true,
     title,
     lines,
-    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null, fixed: Boolean(day && day > today), step: first, bundle },
+    add: { content: title, description: note, labels, day, time, repeat, minutes: input.minutes || 0, deadline: input.deadline || null, fixed: Boolean(day) && day >= today && input.own_day === true, step: first, bundle },
   };
 }
 
