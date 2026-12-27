@@ -1014,6 +1014,8 @@ let hearing = null; // the speech recogniser while it listens
 let talk = { done: false, base: '' }; // one stretch of talking
 const LIST = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>';
 const MIC = '<svg class="mic" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
+// Points the way the finger goes, not to where something lies.
+const SWIPE = '<svg viewBox="0 0 32 12" width="32" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 6h28M25 1.5 29.5 6 25 10.5"/></svg>';
 
 function timeZone() {
   try {
@@ -1680,7 +1682,7 @@ function viewHome() {
         </form>
         <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
       </main>
-      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button></div>
+      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button><span class="swipe-hint${local.get(ONWARD, 1) < 0 ? ' is-left' : ''}" aria-hidden="true">${SWIPE}</span></div>
     </div>`;
 }
 

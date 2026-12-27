@@ -813,11 +813,28 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
 
 .home-foot {
   flex: none;
+  position: relative;
   display: flex;
   justify-content: center;
   padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
 }
-.kb-up .home-foot { padding-bottom: 0.85rem; }
+.kb-up .home-foot { padding-bottom: 1.6rem; }
+/* A small arrow under the button: this page can be swiped, that way, to the lists. It is only a sign: a tap on
+   it is a tap on the page, and where there is no finger to swipe with it is not there. */
+.swipe-hint {
+  display: none;
+  position: absolute;
+  bottom: calc(0.45rem + env(safe-area-inset-bottom));
+  left: 50%;
+  color: color-mix(in srgb, var(--muted) 78%, var(--bg));
+  line-height: 0;
+  transform: translateX(-50%);
+}
+.swipe-hint.is-left { transform: translateX(-50%) scaleX(-1); }
+.kb-up .swipe-hint { bottom: 0.45rem; }
+@media (pointer: coarse) {
+  .swipe-hint { display: block; }
+}
 #home-go {
   display: grid;
   place-items: center;
@@ -845,7 +862,8 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   text-underline-offset: 0.35em;
 }
 /* While something is written or said there is nothing else on the page, and nothing moves. */
-.home:has(#home-go:not([data-state='talk'])) .home-after > :not(#dump-error) { visibility: hidden; }
+.home:has(#home-go:not([data-state='talk'])) .home-after > :not(#dump-error),
+.home:has(#home-go:not([data-state='talk'])) .swipe-hint { visibility: hidden; }
 
 /* One thing on a page of its own. */
 .one {

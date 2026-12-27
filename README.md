@@ -8,7 +8,7 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. A small arrow at the bottom, just above the keyboard, points the way to swipe for the lists. It is only a sign, not a button, and it is gone while you write or talk. |
 | The one thing | One step in big letters on an empty page, and nothing else. It comes only when you ask: see below. |
 | Now | One card: the next thing to do, with its first step in big letters. “Show everything for today” shows the list in its place: the top 3, each with the reason it ranks there, deep work, and what else is due. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |

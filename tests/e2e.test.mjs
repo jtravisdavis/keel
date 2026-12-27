@@ -3003,6 +3003,69 @@ test('the way the thumb already goes keeps leading to the lists', async () => {
   await ctx.close();
 });
 
+test('a small arrow at the bottom of Home points the way to swipe for the lists, and is only a sign', async () => {
+  for (const [onward, way] of [['1', 1], ['-1', -1]]) {
+    const api = fakeSheet();
+    api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: `${TALKS}; localStorage.setItem('keel.onward', '${onward}')` });
+    await settle(page);
+    const arrow = page.locator('.swipe-hint');
+    assert.equal(await arrow.isVisible(), true);
+    // The point of the arrow is drawn on the right; turned round it is on the left.
+    assert.equal(await arrow.evaluate((el) => Math.sign(new DOMMatrix(getComputedStyle(el).transform).a)), way);
+    assert.equal(await arrow.getAttribute('aria-hidden'), 'true');
+
+    // Under the round button and on the screen, also with a keyboard of 300 px laid over the page.
+    const lies = async (bottom) => {
+      const [a, go] = [await arrow.boundingBox(), await page.locator('#home-go').boundingBox()];
+      assert.ok(a.y >= go.y + go.height + 4, 'clear of the round button');
+      assert.ok(a.y + a.height <= bottom - 4 && a.y + a.height > bottom - 30, `just above ${bottom}`);
+      return a;
+    };
+    await lies(844);
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--kb', '300px');
+      document.documentElement.classList.add('kb-up');
+    });
+    const a = await lies(544);
+
+    // A tap on it is a tap on the empty page: the box is ready, and no list opens.
+    await page.evaluate(() => document.activeElement.blur());
+    await page.touchscreen.tap(a.x + a.width / 2, a.y + a.height / 2);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
+    assert.equal(await page.locator('.home').count(), 1);
+
+    // Nothing else is on the page while something is written or said, and nothing moves when it goes.
+    const before = await page.locator('#home-go').boundingBox();
+    await page.fill('#dump', 'half a thought');
+    assert.equal(await arrow.isVisible(), false, 'not while something is written');
+    assert.deepEqual(await page.locator('#home-go').boundingBox(), before);
+    await page.fill('#dump', '');
+    assert.equal(await arrow.isVisible(), true);
+    await page.evaluate(() => { window.__slow = 5000; });
+    await page.tap('#home-go');
+    assert.equal(await arrow.isVisible(), false, 'not while it listens');
+    await page.tap('#home-go');
+    await page.waitForSelector('#home-go[data-state="talk"]');
+
+    // A swipe the way it points, begun on the arrow itself, leads to the lists.
+    const cdp = await ctx.newCDPSession(page);
+    const touch = (type, x) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: a.y + a.height / 2 }] });
+    await touch('touchStart', 195);
+    for (let i = 1; i <= 6; i += 1) await touch('touchMove', 195 + way * i * 28);
+    await touch('touchEnd');
+    await page.waitForTimeout(420);
+    assert.equal(await page.evaluate(() => location.hash), '#now');
+    assert.equal(await arrow.count(), 0, 'on Home only');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  const { ctx, page } = await open(fakeSheet(), { view: 'home', mode: 'work' });
+  assert.equal(await page.locator('.swipe-hint').isVisible(), false, 'nor where there is no finger to swipe with');
+  await ctx.close();
+});
+
 test('once a thought is saved a line offers to ask, and leads to one thing on an empty page', async () => {
   const api = fakeSheet();
   const first = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], at: AT, step: 'Open the booking page of the hall' });
