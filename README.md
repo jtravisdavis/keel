@@ -124,7 +124,30 @@ Home never shows a task by itself. There are three ways to ask for one:
 - Tap “Show me one step”, the line that appears under a thought once it is saved. While you write or talk it is gone, with everything else under the box. When it was there on 10 days in a row without a tap it stays away; Ledger has a switch for it.
 - Swipe, away from the side where the lists are.
 
-What comes up is the next step alone: no list, no count, not even the name of the task, which is one tap on the words away. **Làm gì?** at the top is the way to a new thought. **Smaller** asks Claude for a smaller way in, for today and on this device only; without Claude it says to do two minutes and stop. When the small bit is done, Smaller goes on from there the next time. **Done** finishes the step, and “All of it is done” in the message closes the task. **Done** and **Not now** lead back to the empty page, never to another task. The step never changes into another one while you look at it. Asked again, the page shows the same step until it is done or put aside. The page is hidden the moment the app is put away and is never what the app opens with. The rules are in `js/one.js`.
+What comes up is the next step alone: no list, no count, not even the name of the task, which is one tap on the words away. **Làm gì?** at the top is the way to a new thought. **Smaller** asks Claude for a smaller way in, for today and on this device only; without Claude it says to do two minutes and stop. When the small bit is done, Smaller goes on from there the next time. **Done** finishes the step, and “All of it is done” in the message closes the task. **Done** and **Not now** lead back to the empty page, never to another task; the second Not now to the same step asks one question on the way, see below. The step never changes into another one while you look at it. Asked again, the page shows the same step until it is done or put aside. The page is hidden the moment the app is put away and is never what the app opens with. The rules are in `js/one.js`.
+
+The second **Not now** to the same step, said on this page, asks once **What’s in the way?** The step is put aside the moment you say Not now, for 3 hours from then, whatever becomes of the question. Going back, putting the phone away for some minutes, a reload or another list changes nothing about that, shows no message and has no Undo. The question does not come again for that step. An answer does something more, on top:
+
+- **It’s too big or unclear** makes the step smaller, as Smaller does, and keeps it on the page, so it does not rest after all. This answer has no Undo. If the step was rewritten on another device while the question was open, it is taken as no answer.
+- **I am waiting on someone for this** sets the task to Waiting with a day to check. The app picks that day, so a day of your own is given up; Undo brings it back.
+- **Drop it** takes the task off the list. For a task that repeats it reads **Skip this time**, and only this time is skipped.
+- **It’s for another day** opens the days. A day you pick there is yours, like any day you tap. Closed without a day, it is “Just not now”.
+- **Just not now**, Escape or a tap beside the question closes it. The message then has the Undo of that Not now.
+
+Undo of Waiting, of a day or of a drop takes that answer back and not the Not now before it: the task is on the list again, and still rests. Undo of a Not now takes it back whole, so saying it again asks again.
+
+The count is for the step as it is worded. A step that was rewritten, with “Change it”, by Tell Claude or on another device, starts at one again. A smaller one made of it for today is still the same step. A Not now on the card on Now counts for the step too, and the card never asks. So after one Not now there, the first one on this page is the second and asks. After two there, this page does not ask for that step until its count starts over. The count starts over when the step or a smaller bit of it is done, or when you move the task, set it to Waiting or drop it, from its row, its day sheet or this question. It is kept on this device and forgotten after three weeks without a Not now. After that, or once it has started over, the second Not now asks once more.
+
+For one second after the question comes up, nothing in it takes a tap, and it shows no sign of that. The same goes for the rows of the day sheet it opens, but not for the calendar field there, which takes a day at once. A double tap is over within half a second, and the question comes up under the finger that said Not now. The two that change nothing, “It’s for another day” and “Just not now”, are the last two, which is where Not now was. On a screen where another answer would still lie on that spot the answers move up, and on one too low for all of them “Just not now” stays in sight while the others scroll. While the question is open, the page behind it takes no key and no tap, and the keyboard is in the question. When it closes onto the step, the keyboard is back on Not now.
+
+The Ledger, under “The one thing”, says how often the question came up and how it was answered, once it has come up at all: too big or unclear, waiting on someone, dropped, skipped this time, for another day, just not now. Until an answer is given it counts as “just not now”. These are numbers only, kept on this device like the other counts there, and no other page shows them. An answer that is undone still counts. “Put aside” there counts every Not now on this page, also one that asked and was answered; “too big” and the Undo of a Not now take it out again.
+
+Known limits of the question, as the last independent check left them:
+
+- On a low screen some answers are out of sight until the question is scrolled: a phone held sideways, 320 by 480 with a task name of three lines, and anything lower. Upright from 360 by 560 up all five show.
+- With letters set to 24 px or larger, “It’s too big or unclear” can lie where Not now was (seen on 375 by 667 at 32 px and on 280 by 500 at 24 px) and nothing moves it, and “Just not now” can be out of sight at first. Only the second of quiet protects there.
+- The rows of the day sheet that “It’s for another day” opens are not moved. “I am waiting on someone for this” lies where “It’s for another day” was, and on 320 by 480 “Pick a day” does. Three taps on the spot of Not now, each more than a second apart, can so set Waiting. Undo is offered.
+- A tap in the first second is dropped without a sign.
 
 ### The card
 
@@ -133,6 +156,7 @@ The card on Now shows the same thing, with the task it belongs to. It is the fir
 - It looks up to 7 days ahead, and further for something about to be lost. It never offers a task before a day you chose yourself, before its time, or ahead of a repeat. In simulations with made-up people, a card that waited for each day lost most of the benefit.
 - **Done** finishes the task. When the step was only the start of something long, it asks whether all of it is done. If not, the step goes into the notes and you say what comes next, or let Claude find it.
 - **Not now** puts that task aside for 3 hours on this device, or until it starts when it has a time sooner than that. Nothing about the task changes.
+- **Not now** here counts for the step as well, but the card never asks **What’s in the way?** That question belongs to the page of the one step, above.
 - After three quick ones in a row it offers one that needs focus, unless something is about to be lost. After two in a row from one bundle, something else has a turn.
 - A tap on the big words changes them. Changing a step Claude wrote teaches it.
 

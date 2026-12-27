@@ -676,6 +676,16 @@ section > p { max-width: 34rem; }
 .sheet h2 { font: 600 1.2rem/1.3 var(--display); letter-spacing: -0.02em; }
 .sheet-title { margin-top: 0.3rem; color: var(--muted); }
 .sheet .stack { margin-top: 1.1rem; }
+/* "What's in the way?": the answers can move up, so that none that changes the task is where "Not now" was. See coverSpot() in app.js. */
+.sheet.why { padding-bottom: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px)); }
+.sheet:focus { outline: none; } /* the keyboard is in the sheet as a whole: Tab goes to its first button */
+/* On a screen too low for all of it, "Just not now" stays in sight at the foot of the sheet while the answers scroll
+   under it. The gap over it and the edge under it are part of it, so nothing that cannot be seen can be tapped there. */
+.sheet.why .stack > .soft { position: sticky; bottom: 0; background: var(--bg); }
+.sheet.why .stack > .soft::before,
+.sheet.why .stack > .soft::after { content: ''; position: absolute; left: -1px; right: -1px; background: var(--bg); }
+.sheet.why .stack > .soft::before { bottom: calc(100% + 1px); height: 0.55rem; }
+.sheet.why .stack > .soft::after { top: calc(100% + 1px); height: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) - 1px); }
 .lengths { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .lengths legend { font-size: 0.9rem; color: var(--muted); margin-bottom: 0.35rem; }
 .lengths label { position: relative; }
@@ -1121,6 +1131,8 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     padding: 1.75rem;
   }
   .sheet.claude-sheet { width: 30rem; }
+  .sheet.why { padding-bottom: 1.75rem; margin-top: calc(0px - var(--lift, 0px)); }
+  .sheet.why .stack > .soft::after { height: calc(1.75rem - 1px); }
   .lead .title { font-size: 2.75rem; }
 }
 

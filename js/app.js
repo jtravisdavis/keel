@@ -8,8 +8,8 @@ import { createSync, cleanSettings } from './sync.js';
 import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
 import { createSorter, placeText } from './triage.js';
-import { afterDone, afterRest, freshMemory, pickCard, shownFace, withTiny, withoutTiny } from './card.js';
-import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, twoMinutes } from './one.js';
+import { afterDone, afterRest, asksWhy, freshMemory, pickCard, shownFace, stepOf, withTiny, withoutTiny, withoutSkips } from './card.js';
+import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, twoMinutes, whyLine } from './one.js';
 
 // ---------- small helpers ----------
 
@@ -256,23 +256,20 @@ const actions = {
     });
   },
   // "Not now" on the card: this one rests, and nothing about the task changes.
-  rest(id) {
+  // ask: it was said to this step before, so the question what is in the way comes up as well. The question is an
+  // extra: the step rests from this moment, whatever becomes of the question. spot: where the button was, see coverSpot().
+  rest(id, { ask = false, spot = null } = {}) {
     const row = model.rows.get(id);
     if (!row) return;
     const before = cardMemory();
     const shown = ui.card;
-    const after = afterRest(before, { row, focus: Boolean(shown && shown.focus) });
+    const step = stepOf(shownFace(row, model.rows, before));
+    const after = afterRest(before, { row, focus: Boolean(shown && shown.focus), step });
     const soon = new Date(after.rest[row.id]) - Date.now() < 179 * 60000;
+    const said = soon ? `It rests until ${row.time}.` : 'It rests for 3 hours.';
     saveMemory(after);
-    ui.card = null;
     const alone = ui.view === 'one';
-    if (alone) { // no offer of another one
-      count({ rested: 1 });
-      ui.last = null;
-      blank();
-    }
-    render();
-    toast(soon ? `It rests until ${row.time}.` : 'It rests for 3 hours.', () => {
+    const back = () => {
       saveMemory(before);
       if (alone) {
         count({ rested: -1 });
@@ -282,7 +279,24 @@ const actions = {
       }
       ui.card = shown;
       render();
-    });
+    };
+    if (alone) count({ rested: 1 });
+    if (ask) {
+      // Until an answer takes its place, no answer is "just not now". That is true as well when the page is thrown away.
+      count({ why: 1, whyNotNow: 1 });
+      ui.sheet = { type: 'why', id, at: Date.now(), step, before, said, back, spot };
+      ui.toast = null; // Undo for the one before would bring that one back under this question
+      renderToast();
+      render();
+      return;
+    }
+    ui.card = null;
+    if (alone) { // no offer of another one
+      ui.last = null;
+      blank();
+    }
+    render();
+    toast(said, back);
   },
   // The first step of something longer is done. What was done goes in the notes, and the next one is needed.
   // tiny: what was on the screen was a smaller one, made for today
@@ -293,7 +307,7 @@ const actions = {
     const all = { say: 'All of it is done', act: () => actions.done(id) };
     if (tiny) {
       // Only the little bit that was made of it is done. The step itself is still there, and nothing on the list changes.
-      saveMemory({ ...(before.tiny[id] ? withoutTiny(before, id) : before), run: 0 });
+      saveMemory(uncounted({ ...(before.tiny[id] ? withoutTiny(before, id) : before), run: 0 }, id));
       const alone = ui.view === 'one';
       if (alone) {
         count({ done: 1 });
@@ -306,7 +320,7 @@ const actions = {
     if (ui.view === 'one') {
       // Asking what comes next would be one more thing to deal with. Claude finds it, and it is there next time.
       const undo = row.recurring ? null : store.stepDone(id, assistant.hasKey ? FIND : '');
-      saveMemory({ ...before, run: 0, begun: row.recurring ? [...before.begun, id] : before.begun });
+      saveMemory(uncounted({ ...before, run: 0, begun: row.recurring ? [...before.begun, id] : before.begun }, id));
       count({ done: 1 });
       blank();
       render();
@@ -326,7 +340,7 @@ const actions = {
     ui.card = { id, focus: false }; // stay with it: getting back in later costs more than going on
     if (row.recurring) {
       // Next time it begins with the same step again, so the step stays and only today's card moves on.
-      saveMemory({ ...before, run: 0, begun: [...before.begun, id] });
+      saveMemory(uncounted({ ...before, run: 0, begun: [...before.begun, id] }, id));
       render();
       toast('Step done.', () => {
         saveMemory(before);
@@ -339,7 +353,7 @@ const actions = {
       render(); // the step was changed on another device meanwhile: show what is there now
       return;
     }
-    saveMemory({ ...before, run: 0 });
+    saveMemory(uncounted({ ...before, run: 0 }, id));
     ui.sheet = { type: 'step', id, next: true, at: Date.now() };
     render();
     toast('Step done. It is in the notes.', () => {
@@ -501,9 +515,12 @@ function doneToday() {
   return t && t.day === dayString(new Date()) ? t.done : 0;
 }
 
-// What the card remembers: what was put aside, and what the last few were. Only on this device, and only for the day.
+// What the card remembers: what was put aside, and what the last few were. Only on this device. For the day, but
+// for a rest that goes on past midnight and the count of "Not now" said to a step, which is kept for three weeks.
 const cardMemory = () => freshMemory(local.get('keel.card', null), dayString(new Date()));
 const saveMemory = (memory) => local.set('keel.card', memory);
+// Something was done about a task: the count of "Not now" said to it, and to what was on the card, starts again.
+const uncounted = (memory, id) => withoutSkips(ui.card ? withoutSkips(memory, ui.card.id) : memory, id);
 
 // How asking goes, on this device: it decides when the line on Home goes away, and the Ledger shows it.
 const use = () => freshUse(local.get('keel.use', null));
@@ -1279,8 +1296,8 @@ function go(view, { push = true } = {}) {
     sorter.seen();
     stopHearing();
   }
+  if (ui.view === 'one') ui.sheet = null; // it is about the one thing, and goes with it. What it asked about rests already
   ui.card = null;
-  if (ui.view === 'one') ui.sheet = null; // it is about the one thing, and goes with it
   dropTiny();
   if (view === 'home') ui.allOpen = false;
   if (ui.view === 'one' && view === 'home') freshHome(); // back from it, the page is as empty as when the app opens
@@ -1289,12 +1306,77 @@ function go(view, { push = true } = {}) {
   if (push) history[history.state && history.state.spare ? 'replaceState' : 'pushState'](null, '', view === 'home' ? location.pathname : `#${view}`);
 }
 
+// The question "What's in the way?", or the day sheet that "It's for another day" opens from it: the task it is about.
+// "Not now" was said before it came up, and took effect then (see actions.rest). Left by the phone's Back button, by
+// putting the phone away or by a reload, there is nothing more to do: the task rests, without another word about it.
+const unasked = (sheet) => (sheet && (sheet.type === 'why' || sheet.why) ? sheet.id : null);
+// A double tap is two taps within about half a second: phones and computers set that limit at 300 to 500 ms unless
+// someone changes it. The question comes up under the finger that has just said "Not now", so all of it takes no tap
+// for twice the longest of those. Reading it takes longer than that.
+const WHY_QUIET = 1000;
+const justOpened = (sheet) => Boolean(sheet) && Date.now() - (sheet.at || 0) < (unasked(sheet) ? WHY_QUIET : 400);
+// An answer takes the place of "just not now", which stood for it from the moment the question came up.
+const answered = (how) => count({ whyNotNow: -1, [how]: 1 });
+
+// The question was closed without an answer: "Just not now", Escape or a tap beside it. The task rests already, so
+// the page is empty and says so, with the Undo of that "Not now", as after any other.
+function closeUnasked() {
+  const { said, back } = ui.sheet;
+  ui.sheet = null;
+  ui.card = null;
+  ui.last = null;
+  blank();
+  render();
+  toast(said, back);
+}
+
+// "Not now" has just been tapped, and the question comes up under the same finger. A second tap on that spot must
+// change nothing. So the two answers that change nothing are the last two, which is where the button was on a phone:
+// "It's for another day" only opens its sheet, and "Just not now" closes this one. Where the screen is such that one
+// of the others would still lie on the spot, the answers move up until none does.
+function coverSpot(sheet) {
+  const { spot, type } = ui.sheet;
+  if (!spot || type !== 'why') return;
+  const rows = [...sheet.querySelectorAll('.stack > :not([data-act="why-day"]):not([data-act="close-sheet"])')].reverse();
+  // How far the lowest of them that a tap on the spot would reach goes into it. Under "Just not now", which stays at
+  // the foot of a low screen, an answer cannot be tapped.
+  const into = () => {
+    for (const el of rows) {
+      const b = el.getBoundingClientRect();
+      const [left, right, top, bottom] = [Math.max(b.left, spot.left), Math.min(b.right, spot.right), Math.max(b.top, spot.top), Math.min(b.bottom, spot.bottom)];
+      if (left < right && top < bottom && [left + 1, (left + right) / 2, right - 1].some((x) => [top + 0.5, bottom - 0.5].some((y) => el.contains(document.elementFromPoint(x, y))))) return Math.ceil(b.bottom - spot.top) + 1;
+    }
+    return 0;
+  };
+  const need = into();
+  if (!need) return;
+  sheet.style.setProperty('--lift', `${need}px`); // room under the answers, or the sheet itself higher on a wide screen
+  sheet.scrollTop += into(); // a sheet as high as it may get does not grow: there the answers are scrolled up
+  if (!into() && sheet.getBoundingClientRect().top >= 0) return;
+  sheet.style.removeProperty('--lift'); // no room for that on this screen: the sheet stays as it was
+  sheet.scrollTop = 0;
+}
+
+// While the question is open nothing behind it can be done: the page takes no key and no tap, and the keyboard is in
+// the question. When it closes and the step is still there, the keyboard is back on "Not now", where it was.
+let asking = false;
+function settleQuestion() {
+  const sheet = unasked(ui.sheet) ? $('#overlay .sheet') : null;
+  $('#app').inert = Boolean(sheet);
+  if (sheet) {
+    coverSpot(sheet);
+    if (!sheet.contains(document.activeElement)) sheet.focus({ preventScroll: true });
+  } else if (asking && !$('#overlay').innerHTML && $('.one-do [data-act="card-rest"]')) $('.one-do [data-act="card-rest"]').focus({ preventScroll: true });
+  asking = Boolean(sheet);
+}
+
 // How asking for the one thing goes, and the switch for the line that offers it. Only here, never on Home.
 function askingHtml() {
   const u = use();
   const on = mayOffer(u);
   return `<section><h3>The one thing</h3>
       <p>${u.asked ? `Asked for ${plural(u.asked, 'time')} on this device: ${u.done} finished, ${u.rested} put aside, ${u.smaller} made smaller.` : 'Type or say “What now?” on Home, or swipe there, and one step comes up on a page of its own.'}${u.offered ? ` The line under a saved thought was there ${plural(u.offered, 'time')} and used ${plural(u.taken, 'time')}.` : ''}</p>
+      ${u.why ? `<p>${esc(whyLine(u))}</p>` : ''}
       <div class="choices"><button data-act="line-switch">${on ? 'Take the line “Show me one step” off Home' : 'Put the line “Show me one step” back on Home'}</button></div>
     </section>`;
 }
@@ -1306,6 +1388,13 @@ function blank() {
   go('home', { push: false });
   history.replaceState({ spare: true }, '', location.pathname);
   ui.flipAt = Date.now(); // the second half of a double tap would land on the round button
+}
+
+// A task was sent away: to another day, to Waiting, or off the list. The count of "Not now" said to it starts again.
+// From the page of the one thing that is also the end of it for now, as after Done and Not now.
+function offOne(id) {
+  saveMemory(withoutSkips(cardMemory(), id)); // from a list too: something was done about it
+  if (ui.view === 'one') blank();
 }
 
 // The person asks what to do. how: 'line', 'words' or 'swipe'
@@ -1940,7 +2029,7 @@ function sheetHtml() {
   let body = '';
   if (s.type === 'later') {
     body = `
-      <h2>Not now</h2>
+      <h2 id="sheet-h">Not now</h2>
       <p class="sheet-title">${inline(row.content)}</p>
       <div class="stack">
         <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
@@ -1949,6 +2038,20 @@ function sheetHtml() {
         <label class="pick">Pick a day<input type="date" id="pick-day" min="${model.today}" data-id="${esc(row.id)}"></label>
         <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
         <button class="soft" data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+      </div>`;
+  } else if (s.type === 'why') {
+    // On the page of the one thing, when "Not now" is said to the same step again. The step rests already: closing
+    // this is "Not now" and nothing more. The last two change nothing, and are where "Not now" was (see coverSpot).
+    const face = shownFace(row, model.rows, cardMemory());
+    body = `
+      <h2 id="sheet-h">What’s in the way?</h2>
+      <p class="sheet-title">${inline(row.content)}</p>
+      <div class="stack">
+        ${(face.times || 0) < SMALLER_MOST ? '<button data-act="why-big">It’s too big or unclear</button>' : ''}
+        <button data-act="waiting" data-id="${esc(row.id)}">I am waiting on someone for this</button>
+        <button data-act="drop" data-id="${esc(row.id)}">${row.recurring ? 'Skip this time' : 'Drop it. I will not do this.'}</button>
+        <button data-act="why-day">It’s for another day</button>
+        <button class="soft" data-act="close-sheet">Just not now</button>
       </div>`;
   } else if (s.type === 'part') {
     body = `
@@ -2003,7 +2106,8 @@ function sheetHtml() {
         <button data-act="close-sheet">Close</button>
       </div>`;
   }
-  return `<div class="scrim" data-act="close-sheet"></div><div class="sheet" role="dialog" aria-modal="true">${body}</div>`;
+  // The question, and the day sheet it leads to, take the keyboard: see settleQuestion().
+  return `<div class="scrim" data-act="close-sheet"></div><div class="sheet${s.type === 'why' ? ' why' : ''}" role="dialog" aria-modal="true"${unasked(s) ? ' aria-labelledby="sheet-h" tabindex="-1"' : ''}>${body}</div>`;
 }
 
 function calendarLink(row, s) {
@@ -2290,7 +2394,10 @@ function renderToast() {
 // A background refresh must not wipe a form the user is filling in.
 function filling() {
   const active = document.activeElement;
-  return Boolean(active && active.closest && ((ui.sheet && active.closest('.sheet')) || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form')));
+  if (!active || !active.closest) return false;
+  // The question has the keyboard so that the page behind it does not. Nothing is being filled in there, but for a day.
+  const inSheet = ui.sheet && active.closest('.sheet') && !(unasked(ui.sheet) && active.tagName !== 'INPUT');
+  return Boolean(inSheet || active.closest('#settings-form, #signin-form, #todoist-form, #rekey-form'));
 }
 
 function render({ background = false } = {}) {
@@ -2307,18 +2414,25 @@ function render({ background = false } = {}) {
     document.body.dataset.mode = 'all';
     document.body.dataset.view = 'gate';
     app.innerHTML = signedOut();
+    app.inert = false;
     $('#overlay').innerHTML = '';
     return;
   }
   compute();
   // Finished on another device, or it turned out to be on the list already: the page is empty then, not on to the next.
   if (ui.view === 'one' && ui.card && ![ui.card.id, ui.card.face || ui.card.id].every((id) => model.rows.has(id))) blank();
+  if (!unasked(ui.sheet)) app.inert = false; // before the page is drawn, so that its box can take the keyboard
   document.body.dataset.mode = model.mode;
   document.body.dataset.view = ui.view;
   $('meta[name="theme-color"]').content = ['home', 'one'].includes(ui.view) ? '#FFFFFF' : '#E6ECF2';
   const focused = document.activeElement;
   const keep = focused && (focused.id === 'capture' || focused.id === 'search') ? { id: focused.id, value: focused.value, start: focused.selectionStart } : null;
   const talkOn = focused && focused.dataset ? focused.dataset.talk : '';
+  // Under the one thing the keyboard stays on the button it was on, also while a smaller step is being found.
+  const oneOn = focused && focused.closest && focused.closest('.one-do') ? focused.dataset.act : '';
+  // And in the question over it, on the answer it was on.
+  const answerOn = unasked(ui.sheet) && focused && focused.closest && focused.closest('#overlay .stack') && focused.dataset.act
+    ? `#overlay .stack [data-act="${focused.dataset.act}"]${focused.dataset.days ? `[data-days="${focused.dataset.days}"]` : ''}` : '';
   if ($('#capture')) ui.addDraft = $('#capture').value;
   const meant = $('#fix-words [name="text"]') ? $('#fix-words [name="text"]').value : '';
   const scrollY = window.scrollY;
@@ -2351,6 +2465,9 @@ function render({ background = false } = {}) {
     }
   }
   $('#overlay').innerHTML = over;
+  if (answerOn && $(answerOn)) $(answerOn).focus({ preventScroll: true });
+  settleQuestion();
+  if (oneOn && !over && $(`.one-do [data-act="${oneOn}"]`)) $(`.one-do [data-act="${oneOn}"]`).focus({ preventScroll: true });
   if (meant && $('#fix-words')) $('#fix-words [name="text"]').value = meant;
   markTalk();
   // Someone on a keyboard is still on the button that stops the listening.
@@ -2593,12 +2710,18 @@ document.addEventListener('click', (e) => {
       actions.done(id);
       break;
     case 'move':
+      if (justOpened(ui.sheet)) break;
+      if (unasked(ui.sheet) === id) answered('whyDay');
       closeSheet();
+      offOne(id);
       render();
       actions.move(id, addDays(model.today, Number(el.dataset.days)));
       break;
     case 'waiting':
+      if (justOpened(ui.sheet)) break;
+      if (unasked(ui.sheet) === id) answered('whyWaiting');
       closeSheet();
+      offOne(id);
       actions.waiting(id);
       break;
     case 'not-waiting':
@@ -2614,7 +2737,11 @@ document.addEventListener('click', (e) => {
       actions.deep(id, el.dataset.on === '1');
       break;
     case 'drop':
+      if (justOpened(ui.sheet)) break;
+      // A repeating task is not dropped: this time is skipped, and the Ledger says so.
+      if (unasked(ui.sheet) === id) answered(model.rows.get(id) && model.rows.get(id).recurring ? 'whySkipped' : 'whyDropped');
       closeSheet();
+      offOne(id);
       render();
       actions.drop(id);
       break;
@@ -2635,7 +2762,11 @@ document.addEventListener('click', (e) => {
       render();
       break;
     case 'close-sheet': {
-      if (ui.sheet && justNow(ui.sheet.at)) break; // the second half of a double tap
+      if (justOpened(ui.sheet)) break; // the second half of a double tap
+      if (unasked(ui.sheet)) {
+        closeUnasked(); // no answer is an answer: just not now
+        break;
+      }
       // Closed without a word after a step was done: Claude finds the next one.
       const next = ui.sheet && ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       closeSheet();
@@ -2677,8 +2808,37 @@ document.addEventListener('click', (e) => {
       } else actions.done(face.id, face.of && face.id === row.id ? { say: `Done: ${clipped(row.content, 60)}` } : {}); // the big words were only its first step
       break;
     }
-    case 'card-rest':
-      if (ui.card && !justNow(ui.cardAt) && !ui.leaving.size) actions.rest(ui.card.id);
+    case 'card-rest': {
+      if (!ui.card || justNow(ui.cardAt) || ui.leaving.size) break;
+      const row = model.rows.get(ui.card.id);
+      // This step was turned down before: on the page it was asked for on, the question what is in the way comes with it.
+      const ask = Boolean(row) && ui.view === 'one' && asksWhy(cardMemory(), row.id, stepOf(shownFace(row, model.rows, cardMemory())));
+      const at = el.getBoundingClientRect();
+      actions.rest(ui.card.id, { ask, spot: ask ? { left: at.left, right: at.right, top: at.top, bottom: at.bottom } : null });
+      break;
+    }
+    case 'why-big': {
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      const row = model.rows.get(ui.sheet.id);
+      // The step was rewritten on another device while the question was open: the answer was about the one before.
+      if (!row || !ui.card || ui.card.id !== row.id || stepOf(shownFace(row, model.rows, cardMemory())) !== ui.sheet.step) {
+        closeUnasked();
+        break;
+      }
+      // It stays on the page and gets smaller, so it does not rest after all. What was counted for the step stays:
+      // the next "Not now" to it does not ask again.
+      saveMemory({ ...ui.sheet.before, skips: cardMemory().skips });
+      count({ rested: -1 });
+      answered('whyBig');
+      closeSheet();
+      render();
+      smaller();
+      break;
+    }
+    case 'why-day':
+      if (!ui.sheet || justOpened(ui.sheet)) break;
+      ui.sheet = { ...ui.sheet, type: 'later', at: Date.now(), why: true }; // closed without a day, it is "Not now" still
+      render();
       break;
     case 'part-all':
       if (ui.sheet && justNow(ui.sheet.at)) break;
@@ -3043,7 +3203,9 @@ document.addEventListener('change', (e) => {
     if (again) again.focus();
   } else if (e.target.id === 'pick-day' && e.target.value) {
     const id = e.target.dataset.id;
+    if (unasked(ui.sheet) === id) answered('whyDay');
     ui.sheet = null;
+    offOne(id);
     render();
     actions.move(id, e.target.value);
   } else if (e.target.dataset.step && ui.claude) {
@@ -3068,6 +3230,8 @@ document.addEventListener('keydown', (e) => {
       render();
     } else if (ui.fix) {
       closeFix();
+    } else if (unasked(ui.sheet)) {
+      closeUnasked();
     } else if (ui.sheet) {
       const next = ui.sheet.type === 'step' && ui.sheet.next ? ui.sheet.id : null;
       ui.sheet = null;
@@ -3104,7 +3268,8 @@ document.addEventListener('keydown', (e) => {
     $('#dump').focus();
     return;
   }
-  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix) return;
+  // Not while the question is open: the keys for a new thought and for Tell Claude belong to the page behind it.
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !store.signedIn || ui.burst || ui.sweep || ui.claude || ui.ask || ui.fix || unasked(ui.sheet)) return;
   if (e.key === 'n' || e.key === '/') {
     e.preventDefault();
     ($('#dump') || $('#capture')).focus();
