@@ -30,13 +30,24 @@ export function askedBack(words) {
 
 export const IGNORED_MOST = 10; // after so many days on which it was there and never tapped, the line stays away
 
-/** What this device knows of asking: the days in a row on which the line was ignored, the last of them, and counts for the Ledger. */
+/**
+ * What this device knows of asking: the days in a row on which the line was ignored, the last of them, and counts for the Ledger.
+ * why: how often "What's in the way?" came up. whyBig, whyWaiting, whyDropped, whySkipped, whyDay, whyNotNow: how it
+ *   was answered. whySkipped: "Skip this time", which a repeating task has in the place of "Drop it".
+ * Numbers only: never a task or its words.
+ */
 export function freshUse(saved) {
   const u = saved && typeof saved === 'object' ? saved : {};
   const n = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
-  return { ignored: n(u.ignored), day: typeof u.day === 'string' ? u.day : '', offered: n(u.offered), taken: n(u.taken), asked: n(u.asked), done: n(u.done), smaller: n(u.smaller), rested: n(u.rested) };
+  return { ignored: n(u.ignored), day: typeof u.day === 'string' ? u.day : '', offered: n(u.offered), taken: n(u.taken), asked: n(u.asked), done: n(u.done), smaller: n(u.smaller), rested: n(u.rested), why: n(u.why), ...Object.fromEntries(WHY_ANSWERS.map(([k]) => [k, n(u[k])])) };
 }
 export const mayOffer = (use) => use.ignored < IGNORED_MOST;
+/** The answers to "What's in the way?", in the order the question gives them, with the words the Ledger uses. */
+export const WHY_ANSWERS = [['whyBig', 'too big or unclear'], ['whyWaiting', 'waiting on someone'], ['whyDropped', 'dropped'], ['whySkipped', 'skipped this time'], ['whyDay', 'for another day'], ['whyNotNow', 'just not now']];
+/** For the Ledger, and only once the question has come up: how often, and what was answered. */
+export const whyLine = (use) => (use.why
+  ? `“What’s in the way?” came up ${use.why === 1 ? 'once' : `${use.why} times`} on this device: ${WHY_ANSWERS.map(([k, words]) => `${use[k]} ${words}`).join(', ')}.`
+  : '');
 export const afterOffer = (use, today) => ({ ...use, ignored: use.day === today ? use.ignored : use.ignored + 1, day: today, offered: use.offered + 1 });
 /** how: 'line', 'words' or 'swipe'. A swipe says nothing about the line; its own words bring it back. */
 export const afterAsk = (use, how) => ({

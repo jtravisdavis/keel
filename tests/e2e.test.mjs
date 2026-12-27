@@ -3186,6 +3186,1023 @@ const elsewhere = async (page, api, t, change) => {
   await settle(page);
 };
 
+// Another day: what was put aside is back and the day's run of cards starts again. What "Not now" was said to is still counted.
+// counts: how often "Not now" has been said by then to the step a task shows, { task id: times }
+const restOver = (page, counts = {}) => page.evaluate((said) => {
+  const m = JSON.parse(localStorage.getItem('keel.card'));
+  const skips = { ...m.skips };
+  for (const [id, n] of Object.entries(said)) skips[id] = { ...skips[id], n, day: m.day };
+  localStorage.setItem('keel.card', JSON.stringify({ ...m, rest: {}, last: [], skips }));
+}, counts);
+// Only this one is back, as when its 3 hours are over.
+const awake = (page, id) => page.evaluate((task) => {
+  const m = JSON.parse(localStorage.getItem('keel.card'));
+  const rest = { ...m.rest };
+  delete rest[task];
+  localStorage.setItem('keel.card', JSON.stringify({ ...m, rest, last: [] }));
+}, id);
+const saidNotNow = (page, id) => page.evaluate((task) => ((JSON.parse(localStorage.getItem('keel.card')).skips || {})[task] || { n: 0 }).n, id);
+// The step those were said to.
+const countedFor = (page, id) => page.evaluate((task) => ((JSON.parse(localStorage.getItem('keel.card')).skips || {})[task] || {}).step, id);
+const resting = (page, id) => page.evaluate((task) => Boolean(JSON.parse(localStorage.getItem('keel.card')).rest[task]), id);
+const restsUntil = (page, id) => page.evaluate((task) => Date.parse(JSON.parse(localStorage.getItem('keel.card')).rest[task]), id);
+const whyTexts = (page) => page.locator('.sheet button').allInnerTexts();
+// How often the question came up, and how it was answered, in the Ledger's order:
+// too big, waiting, dropped, skipped this time, another day, just not now.
+const whyCounts = (page) => page.evaluate(() => {
+  const u = JSON.parse(localStorage.getItem('keel.use')) || {};
+  return ['why', 'whyBig', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow'].map((k) => u[k] || 0);
+});
+// What the Ledger calls "put aside".
+const putAside = (page) => page.evaluate(() => (JSON.parse(localStorage.getItem('keel.use')) || {}).rested || 0);
+// "Not now" was said once before to the step each of these shows, so the next one asks.
+const saidOnce = (...tasks) => `localStorage.getItem('keel.card') || localStorage.setItem('keel.card', JSON.stringify({ day: '${day(0)}', skips: ${JSON.stringify(Object.fromEntries(tasks.map((t) => [t.id, { n: 1, day: day(0), step: t.step || t.content }])))} }))`;
+// For a second after it comes up, the question takes no tap.
+const quiet = (page) => page.waitForTimeout(1100);
+const sheetHead = (page) => page.locator('.sheet h2').innerText();
+const inert = (page) => page.evaluate(() => document.querySelector('#app').inert);
+
+test('the second "Not now" to the same step asks what is in the way, and no answer is just "Not now"', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], step: 'Open the booking page of the hall', stepMinutes: 3, minutes: 30, at: { ...AT, impact: 90 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work' });
+  await settle(page);
+  const before = api.writes().length;
+
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'the first time it only rests');
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.deepEqual([await saidNotNow(page, venue.id), await countedFor(page, venue.id)], [1, 'Open the booking page of the hall'], 'counted for the step it showed');
+
+  await restOver(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  assert.equal(await sheetHead(page), 'What’s in the way?');
+  assert.equal(await page.locator('.toast').count(), 0, 'the Undo of the "Not now" before is gone: it would put that one back under the question');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
+  assert.deepEqual(await whyTexts(page), ['It’s too big or unclear', 'I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', 'the step is still behind it');
+  // "Not now" has taken effect by now. The question is an extra on top of it.
+  assert.equal(await resting(page, venue.id), true);
+  assert.equal(await saidNotNow(page, venue.id), 2);
+  assert.equal(await putAside(page), 2);
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'until an answer takes its place, it stands as "just not now"');
+
+  await quiet(page);
+  await page.click('.sheet [data-act="close-sheet"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.equal(await putAside(page), 2, 'closing it adds nothing: it rested already');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1]);
+
+  // The third time it does not ask, and no later time does: it asks once.
+  await restOver(page);
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'not every time');
+  for (const times of [3, 4, 5, 6, 12]) {
+    await restOver(page, { [venue.id]: times });
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('.sheet').count(), 0, `said ${times} times before`);
+  }
+
+  // The count is at one again, as after a step done and one more "Not now": the next one asks.
+  // Escape or a tap beside the question is "Just not now" too.
+  await restOver(page, { [venue.id]: 1 });
+  const aside = await putAside(page);
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours/);
+  assert.equal(await saidNotNow(page, venue.id), 2);
+  assert.equal(await putAside(page), aside + 1);
+
+  // Undo puts back the step, and takes that "Not now" back: it does not rest, it is not counted as put aside, and
+  // said again it is the second one again, and asks.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForSelector('.one');
+  assert.equal(await stepText(page), 'Open the booking page of the hall');
+  assert.equal(await saidNotNow(page, venue.id), 1);
+  assert.equal(await resting(page, venue.id), false);
+  assert.equal(await putAside(page), aside);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet');
+  await quiet(page);
+  await page.click('.scrim', { position: { x: 5, y: 5 } });
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(venue.checked, false);
+
+  // That one stands, so the count is past the question once more.
+  assert.equal(await saidNotNow(page, venue.id), 2);
+  await restOver(page);
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await settle(page);
+  assert.equal(api.writes().length, before);
+  assert.deepEqual(await whyCounts(page), [3, 0, 0, 0, 0, 0, 3], 'asked three times, and each time left without an answer');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: "Not now" has taken effect before any answer: left by Back, put away, reloaded, another list opened or closed, the step rests and is not asked about again', async () => {
+  const api = fakeSheet();
+  const titles = ['Book the venue', 'Order the chairs', 'Buy soap', 'Water the plants', 'Sweep the yard'];
+  const [venue, chairs, soap, plants, yard] = titles.map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - 15 * i } }));
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(venue, chairs, soap, plants, yard) });
+  await settle(page);
+  const before = api.writes().length;
+  let aside = 0;
+  let came = 0;
+  // Says "Not now" for the second time. As soon as the question shows, the step rests: for 3 hours from the tap,
+  // counted as put aside, and as "just not now" until an answer takes that place.
+  const ask = async (t) => {
+    await askNow(page);
+    assert.equal(await stepText(page), t.content);
+    const from = await page.evaluate(() => Date.now());
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.why');
+    const to = await page.evaluate(() => Date.now());
+    aside += 1;
+    came += 1;
+    const until = await restsUntil(page, t.id);
+    assert.ok(until >= from + 3 * 3600000 && until <= to + 3 * 3600000, `${t.content}: it rests 3 hours from the tap`);
+    assert.equal(await saidNotNow(page, t.id), 2);
+    assert.equal(await putAside(page), aside, `${t.content}: put aside, whatever becomes of the question`);
+    assert.deepEqual(await whyCounts(page), [came, 0, 0, 0, 0, 0, came]);
+    return until;
+  };
+  // Its 3 hours over, the next "Not now" to the same step only rests it: the question does not come again.
+  const notAgain = async (t) => {
+    assert.equal(await resting(page, t.id), true, `${t.content} rests`);
+    assert.equal(await saidNotNow(page, t.id), 2);
+    assert.equal(await putAside(page), aside, `${t.content}: leaving the question added nothing`);
+    await awake(page, t.id);
+    await askNow(page);
+    assert.equal(await stepText(page), t.content);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    aside += 1;
+    assert.equal(await page.locator('.sheet').count(), 0, `${t.content}: not asked about again`);
+    assert.equal(await saidNotNow(page, t.id), 3);
+  };
+
+  // The phone's Back button.
+  await ask(venue);
+  await page.goBack();
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await page.locator('.toast').count(), 0, 'without a word about it');
+  assert.equal(await inert(page), false);
+  await notAgain(venue);
+
+  // The phone put away for some minutes with the question open.
+  const until = await ask(chairs);
+  await page.waitForTimeout(1500);
+  await flip(page, 'hidden');
+  await flip(page, 'visible', 5);
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await restsUntil(page, chairs.id), until, 'the time away changed nothing about it');
+  await notAgain(chairs);
+
+  // The page thrown away while the phone was in a pocket, and loaded anew.
+  await ask(soap);
+  await flip(page, 'hidden');
+  await page.reload();
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.deepEqual(await whyCounts(page), [came, 0, 0, 0, 0, 0, came]);
+  await notAgain(soap);
+
+  // Another list opened by its address.
+  await ask(plants);
+  await page.evaluate(() => {
+    location.hash = '#ledger';
+  });
+  await page.waitForFunction(() => document.body.dataset.view === 'ledger');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await inert(page), false);
+  await toHome(page);
+  await notAgain(plants);
+
+  // "It's for another day", and then no day: closed, it is "Just not now", with the Undo of that "Not now".
+  await ask(yard);
+  await quiet(page);
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  assert.deepEqual(await whyCounts(page), [came, 0, 0, 0, 0, 0, came], 'not "for another day" before a day is given');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await resting(page, yard.id), true);
+  assert.equal(await saidNotNow(page, yard.id), 2);
+  assert.equal(yard.due.date, day(0), 'no day was given');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await page.waitForSelector('.one');
+  aside -= 1;
+  assert.equal(await stepText(page), 'Sweep the yard');
+  assert.equal(await resting(page, yard.id), false);
+  assert.equal(await saidNotNow(page, yard.id), 1);
+  assert.equal(await putAside(page), aside, 'Undo takes it out of what was put aside');
+
+  assert.deepEqual(await whyCounts(page), [5, 0, 0, 0, 0, 0, 5], 'each of the five is "just not now"');
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: for one second after it comes up nothing in it takes a tap, and the same goes for the day sheet it opens', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(venue) });
+  await settle(page);
+  await askNow(page);
+  // The page's clock is held, so that the test says exactly how long ago something came up.
+  await page.evaluate(() => {
+    const t = Date.now();
+    window.clockAt = (ms) => {
+      Date.now = () => t + ms;
+    };
+    window.clockAt(0);
+  });
+  const clockAt = (ms) => page.evaluate((to) => window.clockAt(to), ms);
+  const tapAll = async (buttons) => {
+    for (const b of buttons) await page.click(`.sheet ${b}`);
+    await page.click('.scrim', { position: { x: 5, y: 5 } });
+  };
+  const untouched = async (head, ms) => {
+    assert.equal(await sheetHead(page), head, `${ms} ms`);
+    assert.equal(await stepText(page), 'Book the venue', `${ms} ms: nothing was made smaller`);
+    assert.deepEqual([venue.checked, venue.labels.includes('waiting'), venue.due.date], [false, false, day(0)], `${ms} ms`);
+    assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], `${ms} ms`);
+  };
+
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  // A double tap is over within half a second. 400 ms is what the app's other sheets wait.
+  for (const ms of [0, 400, 999]) {
+    await clockAt(ms);
+    await tapAll(['[data-act="why-big"]', '[data-act="waiting"]', '[data-act="drop"]', '[data-act="why-day"]', '[data-act="close-sheet"]']);
+    await untouched('What’s in the way?', ms);
+  }
+  await clockAt(1000);
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  // The day sheet came up under the same finger, a second after the question.
+  for (const ms of [1000, 1400, 1999]) {
+    await clockAt(ms);
+    await tapAll(['[data-days="1"]', '[data-days="3"]', '[data-days="7"]', '[data-act="waiting"]', '[data-act="drop"]']);
+    await untouched('Not now', ms);
+  }
+  await clockAt(2000);
+  await page.click('.sheet [data-days="1"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(venue.due.date, day(1));
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 1, 0]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: nothing that changes the task lies where "Not now" was, on a small, a low or a wide screen, and tapping there again changes nothing', async () => {
+  for (const [width, height] of [[390, 844], [320, 568], [300, 440], [240, 480], [800, 360], [1280, 400]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: AT });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', width, height, init: saidOnce(hall) });
+    await settle(page);
+    const before = api.writes().length;
+    await askNow(page);
+    const spot = await page.locator('[data-act="card-rest"]').boundingBox();
+    const [x, y] = [spot.x + spot.width / 2, spot.y + spot.height / 2];
+    await page.mouse.dblclick(x, y);
+    await page.waitForSelector('.sheet.why');
+    assert.equal(await sheetHead(page), 'What’s in the way?', `${size}: the second half of the double tap did nothing`);
+    // What a finger on that spot reaches now.
+    const under = await page.evaluate((b) => {
+      const acts = new Set();
+      for (let i = 0; i <= 8; i += 1) {
+        for (let j = 0; j <= 4; j += 1) {
+          const el = document.elementFromPoint(b.x + 1 + ((b.width - 2) * i) / 8, b.y + 1 + ((b.height - 2) * j) / 4);
+          const hit = el && el.closest('[data-act]');
+          acts.add(hit ? hit.dataset.act : '');
+        }
+      }
+      return [...acts];
+    }, spot);
+    assert.deepEqual(under.filter((a) => !['', 'close-sheet', 'why-day'].includes(a)), [], `${size}: only what changes nothing`);
+    // On a phone that is so by the order of the answers alone: nothing had to move. On the two small screens it had to.
+    const lifted = await page.evaluate(() => document.querySelector('.sheet.why').style.getPropertyValue('--lift') !== '');
+    if (height >= 560 || width >= 800) assert.equal(lifted, false, `${size}: the last two answers are where "Not now" was, or nothing is`);
+    else assert.equal(lifted, true, `${size}: the answers moved up`);
+    const skip = await page.locator('.sheet [data-act="close-sheet"]').boundingBox();
+    assert.ok(skip.y >= 0 && skip.y + skip.height <= height, `${size}: "Just not now" is in sight without scrolling`);
+    const head = await page.locator('.sheet h2').boundingBox();
+    assert.ok(head.y + head.height > 0, `${size}: the question can be read`);
+    // Once the question takes taps, a tap on the spot still changes nothing about the task.
+    await quiet(page);
+    await page.mouse.click(x, y);
+    await settle(page);
+    assert.equal(api.writes().length, before, `${size}: nothing on the list changed`);
+    assert.deepEqual([hall.checked, hall.labels.includes('waiting'), hall.due.date], [false, false, day(0)], size);
+    assert.deepEqual((await whyCounts(page)).slice(1, 5), [0, 0, 0, 0], `${size}: not too big, not waiting, not dropped, not skipped`);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('what is in the way: while it is open, keys and the page behind it do nothing, and the keyboard is in the question and then back where it was', async () => {
+  const api = fakeSheet();
+  const rent = api.add('Pay the rent', { day: day(0), labels: ['work'], every: 'every month', at: { ...AT, impact: 90 } });
+  const letter = api.add('Answer the letter', { day: day(0), labels: ['work'], step: 'Write the first paragraph', at: { ...AT, impact: 50 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(rent, letter) });
+  const logged = [];
+  page.on('console', (m) => {
+    if (m.type() === 'error') logged.push(m.text());
+  });
+  await settle(page);
+  const before = api.writes().length;
+  const focusOn = () => page.evaluate(() => {
+    const el = document.activeElement;
+    return el.dataset.act || (el.classList.contains('sheet') ? 'the question' : el.id || el.tagName);
+  });
+
+  await askNow(page);
+  assert.equal(await stepText(page), 'Pay the rent');
+  await page.focus('[data-act="card-rest"]');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.sheet.why');
+  assert.equal(await focusOn(), 'the question');
+  assert.equal(await inert(page), true);
+  assert.equal(await page.evaluate(() => {
+    const s = document.querySelector('.sheet');
+    return `${s.getAttribute('role')}, ${s.getAttribute('aria-modal')}, ${document.getElementById(s.getAttribute('aria-labelledby')).innerText}`;
+  }), 'dialog, true, What’s in the way?');
+
+  // Done, behind it, cannot be reached with the keyboard.
+  await page.evaluate(() => document.querySelector('[data-act="card-done"]').focus());
+  assert.equal(await focusOn(), 'the question');
+  await page.keyboard.press('Enter');
+  // The page's own keys: a new thought, Tell Claude, and a letter, which elsewhere goes to the empty page.
+  for (const key of ['n', '/', 'c', 'x']) {
+    await page.keyboard.press(key);
+    assert.equal(await page.locator('.sheet.why').count(), 1, `the key ${key}`);
+    assert.equal(await page.locator('#claude-key-form, #claude-text, .claude-sheet').count(), 0, `the key ${key}`);
+    assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', `the key ${key}`);
+    assert.equal(await focusOn(), 'the question', `the key ${key}`);
+  }
+  // Tab goes through the answers and never to the page behind.
+  const stops = [];
+  for (let i = 0; i < 8; i += 1) {
+    await page.keyboard.press('Tab');
+    stops.push(await page.evaluate(() => (document.activeElement.closest('#app') ? 'the page behind' : document.activeElement.innerText || '')));
+  }
+  assert.equal(stops.includes('the page behind'), false);
+  assert.deepEqual(stops.slice(0, 5), ['It’s too big or unclear', 'I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
+  await settle(page);
+  assert.deepEqual([rent.checked, rent.due.date], [false, day(0)], 'nothing was done to it');
+  assert.equal(api.writes().length, before);
+  assert.equal(await page.locator('.toast').count(), 0);
+  assert.equal(await page.locator('.sheet.why').count(), 1);
+
+  // Escape closes it as "Just not now", and the empty page has the keyboard as it always does.
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await inert(page), false);
+  assert.equal(await focusOn(), 'dump');
+
+  // An answer that stays on the page gives the keyboard back to "Not now", where it was.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Write the first paragraph');
+  await page.focus('[data-act="card-rest"]');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.sheet.why');
+  await quiet(page);
+  await page.keyboard.press('Tab');
+  assert.equal(await focusOn(), 'why-big');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => /^Two minutes, then stop: Write the first paragraph$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await inert(page), false);
+  assert.equal(await focusOn(), 'card-rest');
+  assert.deepEqual(logged.filter((l) => !/Failed to load resource/.test(l)), [], 'nothing in the console');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: the count is for the step: rewritten with "Change it" or on another device it starts anew, and a smaller one made of it does not', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter' });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
+  await settle(page);
+  // "Not now", said to a step for the first time and then for the second.
+  const firstThenSecond = async (step) => {
+    await askNow(page);
+    assert.equal(await stepText(page), step);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('.sheet').count(), 0, `${step}: a new step, so the first "Not now" to it only rests it`);
+    assert.deepEqual([await saidNotNow(page, letter.id), await countedFor(page, letter.id)], [1, step]);
+    await restOver(page);
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.why');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#dump');
+    await restOver(page);
+  };
+
+  // "Change it", on the page of the one step.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Find the letter');
+  await page.click('.one-step');
+  await page.click('.one-about [data-act="sheet-step"]');
+  await page.waitForTimeout(450);
+  await page.fill('#step-text', 'Ask Dana where the letter is');
+  await page.press('#step-text', 'Enter');
+  await settle(page);
+  await page.waitForTimeout(450);
+  assert.equal(await stepText(page), 'Ask Dana where the letter is');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await firstThenSecond('Ask Dana where the letter is');
+
+  // Rewritten on another device.
+  await elsewhere(page, api, letter, { step: 'Look in the blue folder' });
+  await firstThenSecond('Look in the blue folder');
+
+  // A smaller one made of it for today is still that step: "Not now" was said to it twice, so this one does not ask.
+  await askNow(page);
+  await page.click('[data-act="one-smaller"]');
+  await page.waitForFunction(() => /^Two minutes, then stop: Look in the blue folder$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.deepEqual([await saidNotNow(page, letter.id), await countedFor(page, letter.id)], [3, 'Look in the blue folder']);
+  // And at one, the next "Not now" to the smaller one is the second to that step, and asks.
+  await restOver(page, { [letter.id]: 1 });
+  await askNow(page);
+  assert.match(await stepText(page), /^Two minutes, then stop: /);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a step that Tell Claude rewrote starts its count anew', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter' });
+  const claude = fakeClaude();
+  claude.answer = (body) => ({
+    text: 'Changing how it begins.',
+    calls: [{ name: 'edit_task', input: { task: claude.ref(body, 'Answer the letter from the council'), ...KEEP, step: 'Call the council office' } }],
+  });
+  const { ctx, page, errors } = await open(api, { claude, mode: 'personal', init: `${withKey()}${saidOnce(letter)}` });
+  await page.click('.cap-claude');
+  await page.waitForSelector('#claude-text');
+  await page.fill('#claude-text', 'the letter should begin with a call to the council office');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-steps');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.equal(letter.step, 'Call the council office');
+
+  await toHome(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Call the council office');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'the first "Not now" to the new step');
+  assert.deepEqual([await saidNotNow(page, letter.id), await countedFor(page, letter.id)], [1, 'Call the council office']);
+  await restOver(page);
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: while it is open the step is rewritten or finished on another device: "too big" then makes nothing smaller, and nothing breaks', async () => {
+  const api = fakeSheet();
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], step: 'Count the guests', stepMinutes: 2, minutes: 40, at: { ...AT, impact: 90 } });
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(chairs, venue) });
+  await settle(page);
+
+  // Rewritten elsewhere. "Too big" was about the step before, so it is no answer: the question closes as "Just not now".
+  await askNow(page);
+  assert.equal(await stepText(page), 'Count the guests');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  await quiet(page);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await elsewhere(page, api, chairs, { step: 'Ask Dana how many are coming' });
+  assert.equal(await page.locator('.sheet.why').count(), 1, 'the question stays');
+  assert.equal(await stepText(page), 'Ask Dana how many are coming', 'the page behind it is drawn anew');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'waiting', 'and the keyboard is on the answer it was on');
+  await page.click('.sheet [data-act="why-big"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await resting(page, chairs.id), true);
+  assert.equal(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card')).tiny || {}).length), 0, 'nothing was made smaller');
+  assert.equal(chairs.step, 'Ask Dana how many are coming');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1]);
+  // "Not now" was said to the step it was then. The new one has its own count.
+  await awake(page, chairs.id);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Ask Dana how many are coming');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.deepEqual([await saidNotNow(page, chairs.id), await countedFor(page, chairs.id)], [1, 'Ask Dana how many are coming']);
+
+  // Finished elsewhere while the question is open: the page is empty, and the question went with it.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the venue');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  await elsewhere(page, api, venue, { checked: true, status: 'done', finished_at: new Date().toISOString() });
+  assert.equal(await onHome(page), true);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await inert(page), false);
+  assert.deepEqual(await whyCounts(page), [2, 0, 0, 0, 0, 0, 2]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a new day, Waiting or a drop given from a list starts the count again too', async () => {
+  const api = fakeSheet();
+  const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], at: AT });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['personal'], at: AT });
+  const mop = api.add('Mop the hall', { day: day(0), labels: ['personal'], at: AT });
+  const bin = api.add('Empty the bin', { day: day(0), labels: ['personal'], at: AT });
+  const { ctx, page, errors } = await open(api, { init: saidOnce(rent, soap) });
+  await restOver(page, { [soap.id]: 4 });
+  await page.click(`[data-row="${rent.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="move"][data-days="1"]');
+  await settle(page);
+  assert.equal(rent.due.date, day(1));
+  assert.equal(await saidNotNow(page, rent.id), 0);
+  assert.equal(await saidNotNow(page, soap.id), 4, 'only the one that was moved');
+  await page.click(`[data-row="${soap.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="waiting"]');
+  await settle(page);
+  assert.ok(soap.labels.includes('waiting'));
+  assert.equal(await saidNotNow(page, soap.id), 0);
+  await page.click(`[data-row="${mop.id}"] [data-act="sheet-later"]`);
+  await page.fill('#pick-day', day(5));
+  await settle(page);
+  assert.equal(mop.due.date, day(5));
+  await page.click(`[data-row="${bin.id}"] [data-act="sheet-later"]`);
+  await page.click('.sheet [data-act="drop"]');
+  await settle(page);
+  assert.equal(bin.checked, true);
+  assert.deepEqual(await whyCounts(page), [0, 0, 0, 0, 0, 0, 0], 'nothing here was an answer to the question');
+  assert.equal(await inert(page), false, 'a sheet opened from a list leaves the page as it is');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a step done, or a smaller one made of it done, starts the count of "Not now" again', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Find the letter', stepMinutes: 2, minutes: 40 });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
+  await settle(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Find the letter');
+  await page.click('[data-act="card-done"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.match(await page.locator('.toast').innerText(), /^Step done\./);
+  assert.equal(await saidNotNow(page, letter.id), 0, 'something was done about it');
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(await saidNotNow(page, letter.id), 1, 'Undo puts the count back with the step');
+
+  // Made smaller, and that little bit done: the step is still there, and something was done about it.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Find the letter');
+  await page.click('[data-act="one-smaller"]');
+  await page.waitForFunction(() => /^Two minutes, then stop: Find the letter$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  assert.equal(await saidNotNow(page, letter.id), 1, 'making it smaller is not doing it');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-done"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Good\. The rest stays on your list\./);
+  assert.equal(await saidNotNow(page, letter.id), 0);
+  assert.equal(letter.step, 'Find the letter');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: a step done on Now starts the count again as well, also the step of something that repeats', async () => {
+  const api = fakeSheet();
+  const report = api.add('Write the report', { day: day(0), labels: ['work'], minutes: 120, step: 'Open the old one', stepMinutes: 5, at: { ...AT, impact: 90 } });
+  const month = api.add('Close the month', { day: day(0), every: 'every month', labels: ['work'], minutes: 60, step: 'Open the bank', stepMinutes: 5, at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'now', all: false, mode: 'work', init: saidOnce(report, month) });
+  assert.match(await card(page), /Open the old one/);
+  await beat(page);
+  await page.click('[data-act="card-done"]');
+  assert.match(await page.locator('.sheet').innerText(), /Is all of “Write the report” done\?/);
+  await beat(page);
+  await page.click('[data-act="part-more"]');
+  await settle(page);
+  assert.equal(report.step, '');
+  assert.equal(await saidNotNow(page, report.id), 0, 'something was done about it');
+  await page.keyboard.press('Escape');
+  await page.click('#toast button');
+  await settle(page);
+  assert.equal(report.step, 'Open the old one');
+  assert.equal(await saidNotNow(page, report.id), 1, 'Undo puts the count back with the step');
+
+  // Put aside, so that the one that repeats is the card.
+  await beat(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForFunction(() => /Open the bank/.test(document.querySelector('.card').innerText));
+  assert.equal(await page.locator('.sheet').count(), 0);
+  await beat(page);
+  await page.click('[data-act="card-done"]');
+  assert.match(await page.locator('.sheet').innerText(), /Is all of “Close the month” done\?/);
+  await beat(page);
+  await page.click('[data-act="part-more"]');
+  await page.waitForFunction(() => /^Step done\./.test((document.querySelector('.toast') || {}).innerText || ''));
+  assert.equal(await saidNotNow(page, month.id), 0);
+  assert.equal(month.step, 'Open the bank', 'next month it begins with the same step');
+  await page.click('#toast button');
+  await page.waitForTimeout(100);
+  assert.equal(await saidNotNow(page, month.id), 1);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: waiting, another day and dropping each do that on top of "Not now", lead back to the empty page and have their own Undo', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const soap = api.add('Buy soap', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(venue, chairs, soap) });
+  await settle(page);
+  const ask = async () => {
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.why');
+    await quiet(page);
+  };
+  const counted = () => page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('keel.card')).skips).length);
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue');
+  await page.click('.sheet [data-act="waiting"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true, 'no other one is offered in its place');
+  assert.equal((await page.locator('.home').innerText()).trim(), '');
+  assert.match(await page.locator('.toast').innerText(), /^In Waiting\. It comes back \S+ if nothing arrives\.\s*Undo$/);
+  assert.ok(venue.labels.includes('waiting'));
+  assert.equal(venue.due.date, day(3));
+  assert.equal(await counted(), 2, 'its count of "Not now" starts again');
+  assert.equal(await putAside(page), 1, 'it was put aside by "Not now", and then answered');
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Order the chairs');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  // The second half of a double tap lands where "Next week" now is.
+  await page.evaluate(() => document.querySelector('.sheet [data-days="7"]').click());
+  assert.equal(chairs.due.date, day(0));
+  await quiet(page);
+  await page.click('.sheet [data-days="7"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^Moved to .+\.\s*Undo$/);
+  assert.equal(chairs.due.date, day(7));
+  assert.equal(chairs.fixed, true, 'a day they chose');
+
+  await ask();
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Buy soap');
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(await onHome(page), true);
+  assert.match(await page.locator('.toast').innerText(), /^Dropped\. It stays in your history\.\s*Undo$/);
+  assert.equal(soap.checked, true);
+  assert.ok(soap.labels.includes('dropped'));
+  assert.equal(await counted(), 0);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.equal(soap.checked, false);
+  assert.equal(soap.labels.includes('dropped'), false);
+
+  // Undo took the answer back, and not the "Not now" before it: the soap is on the list again, and rests.
+  assert.equal(await resting(page, soap.id), true);
+  await askNow(page);
+  assert.equal(await page.locator('.one-none').innerText(), 'Nothing needs you right now.');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  // Its 3 hours over, it has no count: "Not now" only rests it.
+  await awake(page, soap.id);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Buy soap');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.deepEqual(await whyCounts(page), [3, 0, 1, 1, 0, 1, 0]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: "It’s too big" makes the step smaller and stays, so it does not rest after all, and the next "Not now" does not ask again', async () => {
+  const api = fakeSheet();
+  const letter = api.add('Answer the letter from the council', { day: day(0), labels: ['personal'], at: AT, step: 'Write the first paragraph' });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'personal', init: saidOnce(letter) });
+  await settle(page);
+  const before = api.writes().length;
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  assert.deepEqual([await resting(page, letter.id), await putAside(page)], [true, 1]);
+  await quiet(page);
+  await page.click('.sheet [data-act="why-big"]');
+  await page.waitForFunction(() => /^Two minutes, then stop: Write the first paragraph$/.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'one');
+  assert.equal(await page.locator('.toast').count(), 0, 'this answer has no Undo');
+  assert.deepEqual([await resting(page, letter.id), await putAside(page)], [false, 0], 'it is being worked on, so it was not put aside');
+  assert.equal(await saidNotNow(page, letter.id), 2, 'what was counted for the step stays');
+  assert.deepEqual(await whyCounts(page), [1, 1, 0, 0, 0, 0, 0]);
+
+  // Smaller cannot go further now, so the sheet no longer offers it.
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.locator('.sheet').count(), 0, 'asked a moment ago');
+  assert.deepEqual([await resting(page, letter.id), await putAside(page)], [true, 1]);
+  await restOver(page, { [letter.id]: 1 }); // as after a step done and one more "Not now"
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  assert.deepEqual(await whyTexts(page), ['I am waiting on someone for this', 'Drop it. I will not do this.', 'It’s for another day', 'Just not now']);
+  await settle(page);
+  assert.equal(api.writes().length, before, 'nothing on the list changed');
+  assert.deepEqual(await whyCounts(page), [2, 1, 0, 0, 0, 0, 1]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+const oneThing = (page) => page.locator('section', { has: page.locator('h3', { hasText: /^The one thing$/ }) });
+const toLedger = async (page) => {
+  await page.click('.home-list');
+  await page.waitForSelector('.tabs');
+  await page.click('.tab[data-view="ledger"]');
+  await page.waitForFunction(() => document.body.dataset.view === 'ledger');
+};
+const toHome = async (page) => {
+  await page.click('.tab[data-view="home"]');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+};
+
+test('what is in the way: the Ledger says how often it came up and what was answered, in numbers only, and Home says nothing', async () => {
+  const api = fakeSheet();
+  const titles = ['Book the venue', 'Order the chairs', 'Buy soap', 'Answer the letter', 'Pay the rent', 'Water the plants'];
+  const tasks = titles.map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - 10 * i }, ...(t === 'Pay the rent' ? { every: 'every month' } : {}) }));
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(...tasks) });
+  await settle(page);
+
+  // Before it has ever come up, the Ledger has no line for it.
+  await toLedger(page);
+  assert.doesNotMatch(await oneThing(page).innerText(), /in the way/);
+  assert.equal(await oneThing(page).locator('p').count(), 1);
+  await toHome(page);
+
+  const ask = async (title) => {
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.why');
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), title);
+    await quiet(page);
+  };
+  // Too big or unclear: it stays on the page, so "Not now" then puts it aside without asking again.
+  await ask('Book the venue');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1], 'counted when it comes up, and as "just not now" until an answer takes that place');
+  await page.click('.sheet [data-act="why-big"]');
+  await page.waitForFunction(() => /^Two minutes, then stop: /.test(document.querySelector('.one-step').innerText), null, { timeout: 5000 });
+  assert.deepEqual(await whyCounts(page), [1, 1, 0, 0, 0, 0, 0]);
+  await page.waitForTimeout(450);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await whyCounts(page), [1, 1, 0, 0, 0, 0, 0], 'a "Not now" that does not ask is not counted here');
+
+  await ask('Order the chairs');
+  await page.click('.sheet [data-act="waiting"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(await whyCounts(page), [2, 1, 1, 0, 0, 0, 0]);
+
+  await ask('Buy soap');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  assert.deepEqual(await whyCounts(page), [3, 1, 1, 0, 0, 0, 1], 'not before a day is given');
+  await quiet(page);
+  await page.click('.sheet [data-days="1"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(await whyCounts(page), [3, 1, 1, 0, 0, 1, 0]);
+
+  await ask('Answer the letter');
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(await whyCounts(page), [4, 1, 1, 1, 0, 1, 0]);
+
+  // What repeats is not dropped: this time is skipped, and the question and the Ledger say so.
+  await ask('Pay the rent');
+  assert.deepEqual(await whyTexts(page), ['It’s too big or unclear', 'I am waiting on someone for this', 'Skip this time', 'It’s for another day', 'Just not now']);
+  await page.click('.sheet [data-act="drop"]');
+  await page.waitForSelector('#dump');
+  assert.match(await page.locator('.toast').innerText(), /^Skipped this time\.\s*Undo$/);
+  await settle(page);
+  assert.deepEqual(await whyCounts(page), [5, 1, 1, 1, 1, 1, 0]);
+
+  await ask('Water the plants');
+  await page.click('.scrim', { position: { x: 5, y: 5 } });
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await whyCounts(page), [6, 1, 1, 1, 1, 1, 1]);
+
+  // Home stays as empty as it opens: no count, no badge, no word about any of this.
+  assert.equal(await onHome(page), true);
+  assert.equal((await page.locator('.home').innerText()).trim(), '');
+  assert.doesNotMatch(await page.locator('body').innerText(), /in the way|came up/);
+
+  // Numbers only: nothing of a task is kept with them.
+  const kept = await page.evaluate(() => localStorage.getItem('keel.use'));
+  assert.doesNotMatch(kept, /venue|chairs|soap|letter|rent|plants/i);
+  assert.ok(Object.entries(JSON.parse(kept)).every(([k, v]) => k === 'day' || Number.isInteger(v)));
+
+  await page.waitForTimeout(450);
+  await toLedger(page);
+  const lines = await oneThing(page).locator('p').allInnerTexts();
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1], '“What’s in the way?” came up 6 times on this device: 1 too big or unclear, 1 waiting on someone, 1 dropped, 1 skipped this time, 1 for another day, 1 just not now.');
+  assert.doesNotMatch(lines[1], /venue|chairs|soap|letter|rent|plants/i);
+
+  // Each number stands next to its own words: with a different number for each, no two can change places unseen.
+  await page.evaluate(() => {
+    const u = JSON.parse(localStorage.getItem('keel.use'));
+    localStorage.setItem('keel.use', JSON.stringify({ ...u, why: 21, whyBig: 2, whyWaiting: 1, whyDropped: 4, whySkipped: 5, whyDay: 3, whyNotNow: 6 }));
+  });
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.view === 'ledger' && document.querySelector('h3'));
+  assert.equal((await oneThing(page).locator('p').allInnerTexts())[1], '“What’s in the way?” came up 21 times on this device: 2 too big or unclear, 1 waiting on someone, 4 dropped, 5 skipped this time, 3 for another day, 6 just not now.');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way meets whose day it is: Waiting gives up a day of their own, and another day they pick becomes theirs', async () => {
+  const api = fakeSheet();
+  const own = api.add('Send the form to the school', { day: day(0), labels: ['work'], fixed: true, at: { ...AT, impact: 90 } });
+  const picked = api.add('Sort the shelf', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const later = api.add('Label the boxes', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: saidOnce(own, picked, later) });
+  await settle(page);
+  const state = (t) => [t.labels.includes('waiting'), t.due.date, Boolean(t.fixed)];
+  const ask = async (title) => {
+    await askNow(page);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('.sheet.why');
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), title);
+    await quiet(page);
+  };
+  // After an Undo it is on the list again, and still rests as "Not now" said. Its 3 hours over, it has no count.
+  const backWithNoCount = async (t) => {
+    await awake(page, t.id);
+    await askNow(page);
+    assert.equal(await stepText(page), t.content);
+    await page.click('[data-act="card-rest"]');
+    await page.waitForSelector('#dump');
+    assert.equal(await page.locator('.sheet').count(), 0);
+    await page.waitForTimeout(450);
+  };
+  assert.deepEqual(state(own), [false, day(0), true]);
+
+  // Waiting: the app picks the day to check, so the day is no longer one of their own. Undo gives it back.
+  await ask('Send the form to the school');
+  await page.click('.sheet [data-act="waiting"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(state(own), [true, day(3), false], 'the day to check is not a promise');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual(state(own), [false, day(0), true], 'Undo puts their own day back');
+  await backWithNoCount(own);
+
+  // Another day, tapped: they picked it, so it is theirs. Undo makes it the app's day again.
+  assert.deepEqual(state(picked), [false, day(0), false]);
+  await ask('Sort the shelf');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await quiet(page);
+  await page.click('.sheet [data-days="1"]');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(state(picked), [false, day(1), true], 'a day they picked');
+  await page.waitForTimeout(450);
+  await page.click('[data-act="undo"]');
+  await settle(page);
+  assert.deepEqual(state(picked), [false, day(0), false], 'Undo: the day the app picked, and not theirs');
+  await backWithNoCount(picked);
+
+  // Another day, from the calendar: the same, and it counts as "for another day".
+  await ask('Label the boxes');
+  await page.click('.sheet [data-act="why-day"]');
+  await page.waitForFunction(() => document.querySelector('.sheet h2').innerText === 'Not now');
+  await quiet(page);
+  await page.fill('#pick-day', day(9));
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual(state(later), [false, day(9), true]);
+  assert.equal(await onHome(page), true);
+  assert.deepEqual(await whyCounts(page), [3, 0, 1, 0, 0, 2, 0], 'an answer that was undone was still given');
+
+  // On the lists nothing reads as late: the day to check was undone, and the calendar day is still to come.
+  await page.waitForTimeout(450);
+  await toLedger(page);
+  assert.doesNotMatch(await page.locator('body').innerText(), /Carried/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('what is in the way: the card on Now never asks, and a "Not now" there counts for the step all the same', async () => {
+  const api = fakeSheet();
+  const venue = api.add('Book the venue', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
+  const { ctx, page, errors } = await open(api, { view: 'now', all: false, mode: 'work', init: saidOnce(venue) });
+  // Said once before: this is the "Not now" that the page of the one step asks about.
+  assert.match(await card(page), /Book the venue/);
+  await beat(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.toast');
+  assert.equal(await page.locator('.sheet').count(), 0, 'the lists are as they were');
+  assert.match(await page.locator('.toast').innerText(), /^It rests for 3 hours\.\s*Undo$/);
+  assert.equal(await saidNotNow(page, venue.id), 2, 'it is counted all the same, so the page of the one step will not ask about it later');
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'now');
+  assert.equal(await putAside(page), 0, 'what the Ledger counts is the page of the one step');
+
+  // Said for the first time on Now: the page of the one step takes the next one for the second, and asks.
+  await page.waitForFunction(() => /Order the chairs/.test(document.querySelector('.card').innerText));
+  await beat(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForFunction((task) => Boolean(JSON.parse(localStorage.getItem('keel.card')).rest[task]), chairs.id);
+  assert.equal(await page.locator('.sheet').count(), 0);
+  assert.deepEqual([await saidNotNow(page, chairs.id), await countedFor(page, chairs.id)], [1, 'Order the chairs']);
+  assert.deepEqual(await whyCounts(page), [0, 0, 0, 0, 0, 0, 0], 'the question never came up on Now');
+  await toHome(page);
+  await awake(page, chairs.id);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.why');
+  assert.deepEqual(await whyCounts(page), [1, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('the one thing never turns into another one by itself', async () => {
   const api = fakeSheet();
   const first = api.add('First thing', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
