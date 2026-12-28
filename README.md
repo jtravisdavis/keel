@@ -8,8 +8,8 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. A small arrow at each edge of the screen, just above the keyboard, shows that both swipes are there and points the way the finger goes. They are only signs, not buttons, and they are gone while you write or talk. |
-| The one thing | One step in big letters on an empty page, and nothing else. It comes only when you ask: see below. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it is the page on the far left, and the others lie to its right in the order of the tab row: One step, Now, Waiting, Deep, Ahead, Ledger. A finger that moves left brings the next page, as in a photo album, and one that moves right the page before. So Home is one swipe from the one step, and a finger that moves right on Home springs back, because nothing lies there. One small arrow at the right edge of the screen, just above the keyboard, shows that the next page lies there. It is only a sign, not a button, and it is gone while you write or talk. The way to swipe is fixed: what an earlier version learned from the first swipes is not used any more. |
+| The one thing | One step in big letters on an empty page. Its tab is called **One step**, the second in the row, right of Home. It comes only when you ask: see below. |
 | Now | One card: the next thing to do, with its first step in big letters. “Show everything for today” shows the list in its place: the top 3, each with the reason it ranks there, deep work, and what else is due. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. The name comes from the title, or from passing the task to someone. |
 | Deep | Work that needs a block of time. Block it and add it to your calendar. |
@@ -119,11 +119,14 @@ The order is called Tideline. What a task is worth and what waiting would cost p
 
 ### The one thing
 
-Home never shows a task by itself. There are three ways to ask for one:
+Home never shows a task by itself. There are four ways to ask for one:
 
 - Type or say “What now?”, or ask the page its own question back: “Làm gì?”. At the end of a thought, “that’s all, what now?” saves the thought first. “That’s all” alone is answered with “It’s all kept.”
 - Tap “Show me one step”, the line that appears under a thought once it is saved. While you write or talk it is gone, with everything else under the box. When it was there on 10 days in a row without a tap it stays away; Ledger has a switch for it.
-- Swipe on Home, the other way than for the lists.
+- Swipe to it: it is the page right of Home, so on Home the finger moves left, and on Now it moves right.
+- Tap **One step** in the tab row under the lists. That counts as the swipe does.
+
+The tab row has seven tabs, in the order of the pages: Home, One step, Now, Waiting, Deep, Ahead, Ledger. It is under every list and under the page of the one step, where **One step** is marked and the row shows no counts. Home has no row, and neither have the five minutes with a clock. On a screen of 320 px “One step” stands on two lines so that all seven fit with letters as large as before, and with very large letters the words in the row stop growing at the size that still fits the width. On the lists and on the page of the one step a swipe that begins within 20 px of the edge of the screen is left to the phone, which uses it for its own way back.
 
 What comes up is the next step alone: no list, no count, not even the name of the task, which is one tap on the words away. **Làm gì?** at the top is the way to a new thought. Under the step there can be one button that opens the place where the step is done, and **Claude, do this**; both are described below. The row under that is **Done**, **Not now** and **I’m stuck**. **Done** finishes the step, and “All of it is done” in the message closes the task. **Not now** puts the step aside for 3 hours. **I’m stuck** brings up **Get it moving**, see below, and changes nothing by itself. **Done** and **Not now** lead back to the empty page, never to another task; the second Not now to the same step brings up Get it moving on the way. The step never changes into another one while you look at it. Asked again, the page shows the same step until it is done or put aside. The page is hidden the moment the app is put away and is never what the app opens with. The rules are in `js/one.js`.
 

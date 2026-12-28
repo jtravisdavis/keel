@@ -1449,9 +1449,11 @@ function claudeBoxHtml() {
 
 // ---------- Home: put it down, and it gets sorted ----------
 
-const VIEWS = ['home', 'now', 'waiting', 'deep', 'ahead', 'ledger'];
+// The pages, in the one order they have everywhere: in the tab row, and under a finger that swipes.
+const PAGES = [['home', 'Home'], ['one', 'One step'], ['now', 'Now'], ['waiting', 'Waiting'], ['deep', 'Deep'], ['ahead', 'Ahead'], ['ledger', 'Ledger']];
+const VIEWS = PAGES.map(([view]) => view);
 // The screen is kept in the address, so Back goes back and a reload stays where it was.
-const viewInAddress = () => ([...VIEWS, 'one'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home');
+const viewInAddress = () => (VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home');
 function go(view, { push = true } = {}) {
   if (view === ui.view) return;
   // Leaving Home: what it said about the last thought has been read.
@@ -1717,7 +1719,7 @@ function askingHtml() {
   const u = use();
   const on = mayOffer(u);
   return `<section><h3>The one thing</h3>
-      <p>${u.asked ? `Asked for ${plural(u.asked, 'time')} on this device: ${u.done} finished, ${u.rested} put aside, ${u.smaller} made smaller.` : 'Type or say “What now?” on Home, or swipe there, and one step comes up on a page of its own.'}${u.offered ? ` The line under a saved thought was there ${plural(u.offered, 'time')} and used ${plural(u.taken, 'time')}.` : ''}</p>
+      <p>${u.asked ? `Asked for ${plural(u.asked, 'time')} on this device: ${u.done} finished, ${u.rested} put aside, ${u.smaller} made smaller.` : 'Type or say “What now?” on Home, swipe left there, or tap One step under a list, and one step comes up on a page of its own.'}${u.offered ? ` The line under a saved thought was there ${plural(u.offered, 'time')} and used ${plural(u.taken, 'time')}.` : ''}</p>
       ${u.why ? `<p id="move-line">${esc(moveLine(u))}</p>` : ''}
       ${u.handed ? `<p id="hand-line">${esc(handLine(u))}</p>` : ''}
       <div class="choices"><button data-act="line-switch">${on ? 'Take the line “Show me one step” off Home' : 'Put the line “Show me one step” back on Home'}</button></div>
@@ -1750,7 +1752,21 @@ function offOne(id) {
   if (ui.view === 'one') blank();
 }
 
-// The person asks what to do. how: 'line', 'words' or 'swipe'
+// To another page, by a swipe or by its tab. The page of the one step comes by asking for it, and from it Home is
+// as empty as when the app opens.
+function turnTo(view) {
+  if (view === ui.view) return;
+  if (view === 'one') {
+    askOne('swipe');
+    return;
+  }
+  if (ui.view === 'one' && view === 'home') blank();
+  else go(view);
+  render();
+  window.scrollTo(0, 0);
+}
+
+// The person asks what to do. how: 'line', 'words' or 'swipe' (the tab counts as the swipe does)
 function askOne(how) {
   local.set('keel.use', afterAsk(use(), how));
   showOne();
@@ -1970,7 +1986,7 @@ function viewOne() {
   if (!one) {
     return `<div class="one">${toWrite}
       <main id="main"><p class="one-none">Nothing needs you right now.</p></main>
-    </div>`;
+    </div>${tabRow({}, ' one-tabs')}`;
   }
   const { row, face } = one;
   ui.last = ui.card;
@@ -1995,7 +2011,7 @@ function viewOne() {
         <button data-act="card-rest">Not now</button>
         <button data-act="one-stuck" ${busy ? 'aria-disabled="true"' : ''}>${busy ? 'One moment' : 'I’m stuck'}</button>
       </div>
-    </div>`;
+    </div>${tabRow({}, ' one-tabs')}`;
 }
 
 // Under the step: the place where it is done, when its words make that plain, and Claude. One of each at most.
@@ -2155,7 +2171,7 @@ function viewHome() {
         </form>
         <section class="home-after" id="home-after" aria-live="polite">${homeAfter()}</section>
       </main>
-      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button><span class="swipe-hint is-left" aria-hidden="true">${SWIPE}</span><span class="swipe-hint" aria-hidden="true">${SWIPE}</span></div>
+      <div class="home-foot"><button type="button" id="home-go" data-act="home-go"></button><span class="swipe-hint" aria-hidden="true">${SWIPE}</span></div>
     </div>`;
 }
 
@@ -2878,12 +2894,19 @@ function statusPill() {
   return `<button class="pill${tone}" data-act="view" data-view="ledger">${p.tone === 'ok' ? '<span class="tick" aria-hidden="true"></span>' : ''}${esc(p.text)}</button>`;
 }
 
+// The row of pages, in their order. counts: how many wait behind a tab. The page of the one step shows none.
+function tabRow(counts = {}, more = '') {
+  const tab = ([view, label]) =>
+    `<button class="tab${ui.view === view ? ' is-on' : ''}" data-act="view" data-view="${view}" ${ui.view === view ? 'aria-current="page"' : ''}>${label}${counts[view] ? `<span class="count">${counts[view]}</span>` : ''}</button>`;
+  return `<nav class="tabs${more}" aria-label="Screens">
+        ${PAGES.map(tab).join('')}
+      </nav>`;
+}
+
 function frame(content) {
   const { mode, rows, today } = model;
   const waitingDue = selectWaiting(rows, mode, today).filter((w) => w.nudgeDue).length;
   const deepNeeds = selectDeep(rows, mode, today).needsBlock.length;
-  const tab = (view, label, count) =>
-    `<button class="tab${ui.view === view ? ' is-on' : ''}" data-act="view" data-view="${view}" ${ui.view === view ? 'aria-current="page"' : ''}>${label}${count ? `<span class="count">${count}</span>` : ''}</button>`;
   const area = ui.captureArea || (mode === 'all' ? autoMode(new Date(), settings) : mode);
   return `
     <div class="shell">
@@ -2893,9 +2916,7 @@ function frame(content) {
         </div>
         ${statusPill()}
       </header>
-      <nav class="tabs" aria-label="Screens">
-        ${tab('home', 'Home')}${tab('now', 'Now')}${tab('waiting', 'Waiting', waitingDue)}${tab('deep', 'Deep', deepNeeds)}${tab('ahead', 'Ahead')}${tab('ledger', 'Ledger')}
-      </nav>
+      ${tabRow({ waiting: waitingDue, deep: deepNeeds })}
       <main id="main" class="view view-${ui.view}">${content}</main>
       <form class="capture" id="capture-form" autocomplete="off">
         <button type="button" class="cap-area" data-act="cap-area" aria-label="Add as ${area}. Tap to switch.">${area === 'work' ? 'Work' : 'Personal'}</button>
@@ -3038,19 +3059,13 @@ function render({ background = false } = {}) {
 
 // ---------- events ----------
 
-// Home lies in the middle. A swipe one way leads to the lists, one after the other; the other way lies the one thing,
-// so that nobody has to pass the lists to get to it. Which way is which was settled by the first swipes made when
-// both led to the lists (keel.onward). Without those a finger that moves right brings the lists.
-const ONWARD = 'keel.onward';
+// Home is the page on the far left, and the others lie to its right in the order of the tab row: the one step first,
+// then the lists. A finger that moves left brings the next page, as in a photo album, and one that moves right the
+// one before. That is fixed: which way was once learned from the first swipes (keel.onward) is not read any more.
 let swipe = null;
 const shown = () => $('.home') || $('.one') || $('#main');
 
-function swipeTo(dx) {
-  const onward = Math.sign(dx) === local.get(ONWARD, 1);
-  if (ui.view === 'one') return onward ? 'home' : undefined;
-  if (ui.view === 'home') return onward ? VIEWS[1] : 'one';
-  return VIEWS[VIEWS.indexOf(ui.view) + (onward ? 1 : -1)];
-}
+const swipeTo = (dx) => VIEWS[VIEWS.indexOf(ui.view) + (dx < 0 ? 1 : -1)];
 
 function dropSwipe() {
   const el = shown();
@@ -3111,11 +3126,7 @@ document.addEventListener('touchend', (e) => {
   swipe = null;
   const before = shown();
   before.style.transform = '';
-  if (to === 'one') askOne('swipe');
-  else if (ui.view === 'one') blank();
-  else go(to);
-  render();
-  window.scrollTo(0, 0);
+  turnTo(to);
   ui.flipAt = Date.now();
   shown().style.setProperty('--from', `${-Math.sign(dx) * 3}rem`);
   shown().classList.add('comes-in');
@@ -3185,9 +3196,7 @@ document.addEventListener('click', (e) => {
   };
   switch (act) {
     case 'view':
-      go(el.dataset.view);
-      render();
-      window.scrollTo(0, 0);
+      turnTo(el.dataset.view);
       break;
     case 'home-go':
       homeGo();
