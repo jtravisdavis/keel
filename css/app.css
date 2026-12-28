@@ -191,18 +191,26 @@ body { touch-action: pan-y pinch-zoom; }
   background: var(--surface);
   border-top: 1px solid var(--line);
 }
-/* Seven of them fit a screen of 320 px with the letters as large as they were: the room at the sides of the row went
-   to the tabs, each keeps a little air beside its word, and "One step" stands on two lines where one is too wide.
-   With very large letters the words stop growing at the size that still fits the width, so no tab is out of reach. */
+/* Seven of them fit a screen of 320 px with the letters as large as they were, and each is at least 44 px wide and
+   high, which is what a finger needs. For that the row gives up the room at its sides on a narrow screen, each tab
+   keeps a little air beside its word, and "One step" stands on two lines where one is too wide. "Waiting", the longest
+   word, stands between two short ones and needs no air of its own. With very large letters the words, and the count
+   beside them, stop growing at the size that still fits the width, so no tab is out of reach. */
 .tab {
   position: relative;
-  flex: 1;
-  padding: 0 0.22em;
+  flex: 1 0 44px;
+  padding: 0 0.15em;
   text-align: center;
   font-size: min(0.9rem, 4.5vw);
   color: var(--muted);
 }
+.tab[data-view='waiting'] { padding: 0; }
 .tab.is-on { color: var(--ink); font-weight: 700; }
+/* There the open page is marked a little less heavily: fully bold, "Waiting" leaves the row no room to spare. */
+@media (max-width: 359px) {
+  .tabs { padding-left: 0; padding-right: 0; }
+  .tab.is-on { font-weight: 600; }
+}
 .tab.is-on::before {
   content: '';
   position: absolute;
@@ -223,6 +231,13 @@ body { touch-action: pan-y pinch-zoom; }
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.15rem;
+}
+.tab .count {
+  min-width: min(1.15rem, 5.75vw);
+  margin-left: min(0.3rem, 1.5vw);
+  padding: 0 min(0.3rem, 1.5vw);
+  font-size: min(0.72rem, 3.6vw);
+  line-height: min(1.15rem, 5.75vw);
 }
 
 .capture {
@@ -1220,7 +1235,7 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     background: none;
     border: 0;
   }
-  .tabs:not(.one-tabs) .tab { text-align: left; padding: 0.4rem 0; font-size: 1.05rem; }
+  .tabs:not(.one-tabs) .tab { flex: 0 0 auto; text-align: left; padding: 0.4rem 0; font-size: 1.05rem; }
   .tabs:not(.one-tabs) .tab.is-on::before { top: 0.55rem; bottom: 0.55rem; left: -0.9rem; right: auto; width: 3px; height: auto; border-radius: 2px; }
   .day { padding-top: 2.25rem; }
   .capture {

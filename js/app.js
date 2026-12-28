@@ -709,7 +709,7 @@ function detail(row, { finish = true } = {}) {
       ${row.step && !kids.length ? `<p class="start-with">Start with: ${esc(row.step)} <button class="link" data-act="sheet-step" data-id="${esc(row.id)}" aria-label="Change the first step">Change</button></p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span>${handedTag(k)}${k.handed || k.handedLink ? `<button class="link" data-act="take-back" data-near data-id="${esc(k.id)}" aria-label="Take ${esc(k.content)} back from Claude">Take it back</button>` : ''}</li>`).join('')}</ul>` : ''}
       <div class="choices">
-        ${finish ? `<button class="primary" data-act="done" data-near data-own data-id="${esc(row.id)}">Done</button>` : ''}
+        ${finish ? `<button class="primary" data-act="done" data-near data-own data-id="${esc(row.id)}" aria-label="Finish ${esc(row.content)}">Done</button>` : ''}
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
         <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
         <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
@@ -1753,11 +1753,13 @@ function offOne(id) {
 }
 
 // To another page, by a swipe or by its tab. The page of the one step comes by asking for it, and from it Home is
-// as empty as when the app opens.
-function turnTo(view) {
+// as empty as when the app opens. swiped: a finger brought it. From Home that asks for the one step, as its tab does
+// from anywhere. From Now it is only the page on the way back to Home, so it is shown and nothing is counted.
+function turnTo(view, { swiped = false } = {}) {
   if (view === ui.view) return;
   if (view === 'one') {
-    askOne('swipe');
+    if (swiped && ui.view !== 'home') showOne();
+    else askOne('swipe');
     return;
   }
   if (ui.view === 'one' && view === 'home') blank();
@@ -3065,7 +3067,8 @@ function render({ background = false } = {}) {
 let swipe = null;
 const shown = () => $('.home') || $('.one') || $('#main');
 
-const swipeTo = (dx) => VIEWS[VIEWS.indexOf(ui.view) + (dx < 0 ? 1 : -1)];
+// While the five minutes run there is no page to either side: the clock is only left by its own buttons.
+const swipeTo = (dx) => (ui.view === 'one' && ui.five ? undefined : VIEWS[VIEWS.indexOf(ui.view) + (dx < 0 ? 1 : -1)]);
 
 function dropSwipe() {
   const el = shown();
@@ -3126,7 +3129,7 @@ document.addEventListener('touchend', (e) => {
   swipe = null;
   const before = shown();
   before.style.transform = '';
-  turnTo(to);
+  turnTo(to, { swiped: true });
   ui.flipAt = Date.now();
   shown().style.setProperty('--from', `${-Math.sign(dx) * 3}rem`);
   shown().classList.add('comes-in');
@@ -3195,9 +3198,14 @@ document.addEventListener('click', (e) => {
     ui.sheet = null;
   };
   switch (act) {
-    case 'view':
+    case 'view': {
+      // By keyboard on a tab of the row: the row is drawn again, and the keyboard stays on that tab in the new one.
+      const onTab = !e.detail && el.classList.contains('tab') && document.activeElement === el;
       turnTo(el.dataset.view);
+      const tab = onTab && $(`.tabs .tab[data-view="${ui.view}"]`);
+      if (tab) tab.focus({ preventScroll: true });
       break;
+    }
     case 'home-go':
       homeGo();
       break;
