@@ -28,7 +28,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 | Step minutes | How long that first step takes. |
 | Bundle | A name shared by tasks that belong together, spelled the same on each. `-` means the person took it out of a bundle: never fill it in again. |
 | Why | One sentence: why it sits where it sits. It shows under the task. |
-| Notes | What was decided, where the draft is, the next physical step. |
+| Notes | What was decided, where the draft is, the next physical step. The app adds a line of its own when the person passes a task on: `Passed to <name> on YYYY-MM-DD`, or `Waiting on someone since YYYY-MM-DD` when it waits on somebody who is not named (either can end with ` at HH:MM`). The last such line says who a `waiting` task waits on. Keep these lines as they are, each on a line of its own, and add new words above or below them. |
 | Comments | Comments copied from Todoist. |
 | Urgent, Impact, Focus, Action, Work, Weight | Where it sits on six scales from 0 to 100. See "The map" below. |
 | Sure | How sure that place is, 0 to 100. 95 and up means the person set it: never change that one. |
@@ -45,7 +45,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 
 1. **Always set Due.** A task with no date has nowhere to come back from. Default to tomorrow.
 2. **Set Side.**
-3. **Waiting on someone?** Add the label `waiting`, name the person at the start (`Check for Sam's reply about the call (messaged Dec 15)`), and set Due to the day to check. When you take `waiting` off a task whose Due has passed, set Due to today and empty Fixed day, as the app's "Stop waiting" does: a day to check is never a day that was missed.
+3. **Waiting on someone?** Add the label `waiting`, name the person at the start (`Check for Sam's reply about the call (messaged Dec 15)`) unless the Notes name them (`Passed to <name> on …`), and set Due to the day to check. When you take `waiting` off a task whose Due has passed, set Due to today and empty Fixed day, as the app's "Stop waiting" does: a day to check is never a day that was missed.
 4. **Needs a block of time?** Add the label `deep` and the minutes. Anything of 45 minutes or more is treated as deep work.
 5. **Done inside a Claude session?** Write the task as `open <Project> and say "<phrase>"` and put the thread link in Notes. Làm Gì turns this into a button.
 6. **A real deadline?** Use Deadline. Due is when to work on it.

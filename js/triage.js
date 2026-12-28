@@ -11,7 +11,7 @@
 // Every answer and every correction becomes a lesson, kept with the person's tasks
 // (see learn() in data.js) and read before the next thought is sorted.
 
-import { ALONE, FIND, LABEL, addDays, diffDays, dayString, parseDay, dueFor, parseCapture, relativeDay, weekdayName, dayWords } from './core.js';
+import { ALONE, FIND, LABEL, addDays, diffDays, dayString, parseDay, dueFor, parseCapture, relativeDay, weekdayName, dayWords, ownNotes } from './core.js';
 import { AXES, BY_HAND, CLOCKS, DEEP_FROM, THOUGHT_BELOW, WORK_FROM, clamp, reclock, tideOf } from './space.js';
 import { describeTasks } from './assistant.js';
 import { cleanRepeat } from './repeat.js';
@@ -500,7 +500,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   const wordsIn = (text) => String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
   /** The line that keeps what they said with the task it repeats, or '' when that task says all of it already. */
   function moreOf(twin, words) {
-    const has = new Set(wordsIn(`${twin.content} ${twin.description || ''}`));
+    const has = new Set(wordsIn(`${twin.content} ${ownNotes(twin.description)}`));
     return wordsIn(words).some((w) => !SMALL.has(w) && !has.has(w)) ? `Also: ${oneLine(words)}` : '';
   }
 

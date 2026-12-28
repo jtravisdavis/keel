@@ -404,6 +404,13 @@ test('the same words said twice are not written down twice', async () => {
   assert.equal(store.items.find((t) => t.content === 'Idea: paint the shed').description, 'Also: paint the shed blue', 'Undo of the second leaves the first');
 });
 
+test('words that stand in a task only as the name of who it was passed to are still new', async () => {
+  const { sorter, store, done } = setup([(req) => reply(item({ title: 'Order the chairs', already: refOf(req, 'Order the chairs') }))], [{ content: 'Order the chairs', description: 'Passed to Ms Blue on 2026-12-24', labels: ['work', LABEL.waiting], day: day(3) }]);
+  sorter.capture('order the chairs, blue');
+  await done();
+  assert.equal(store.items[0].description, 'Passed to Ms Blue on 2026-12-24\n\nAlso: order the chairs, blue');
+});
+
 test('of several things said at once, the one that is there already keeps its own part', async () => {
   const { sorter, store, done } = setup([(req) => reply([item({ title: 'Paint the shed blue', note: 'Before the party', already: refOf(req, 'Paint the shed') }), item({ title: 'Buy bread' })])], [{ content: 'Paint the shed', labels: ['personal'], day: day(9) }]);
   sorter.capture('shed should be blue before the party and buy bread');

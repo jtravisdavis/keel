@@ -2,6 +2,8 @@
 // Claude, five minutes with a clock, and a calendar page. Plain rules only: nothing here asks Claude or guesses.
 // No DOM and no network here, so every rule can be tested on its own.
 
+import { ownNotes } from './core.js';
+
 // ---------- the place where the step happens ----------
 
 // Which words in a step open which place. The README says the same in plain words: change both together. Where a rule
@@ -85,6 +87,14 @@ function isDate(digits) {
   return parts.length === 1 && /^(?:(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01])|(?:[0-2]\d|3[01])(?:0[1-9]|1[0-2])(?:19|20)\d\d)$/.test(digits); // 20261228
 }
 
+// A number with its country code in front, as it is dialled from anywhere. The 0 a number begins with at home is not
+// dialled from abroad. In brackets behind the code, +41 (0)44, that is what the brackets say. Behind these codes no
+// number goes on with a 0, so there it goes without brackets too: +44 020, +84 (090). Behind any other code a 0 stays as
+// it is written, because it can belong to the number. Behind 39 it always does, in brackets as well.
+const HOME_ZERO = /^(\D*(?:\+|00)\D*(?:44|49|33|31|61|62|63|60|64|66|81|82|84)\D*)(?:0\D*)+/;
+const BRACKET_ZERO = /^(?!\D*(?:00)?39\D)(\D*(?:00)?\d{1,4}\D*)\(\s?0\s?\)/;
+export const withoutHomeZero = (written) => written.replace(BRACKET_ZERO, '$1').replace(HOME_ZERO, '$1');
+
 /**
  * The first phone number in these words, as it goes behind "tel:" or "sms:", or ''. It is 9 to 12 digits, or up to 15
  * with + or 00 in front, with spaces, dots, dashes or brackets between them. Never one: a date, an amount, the number
@@ -101,8 +111,7 @@ export function phoneIn(words, { said = false } = {}) {
     if (/(?:[\p{L}\p{N}.,/#$€£=_-]|\d:)$/u.test(front) || /^[\p{L}\p{N}:/%€$_]/u.test(behind)) continue;
     if (OTHER_NUMBER.test(front)) continue;
     const plus = text.startsWith('+');
-    // The 0 in brackets behind a country code is only said inside the country.
-    const written = text.replace(/^(\+?\d{1,4}[ .\u00A0-]*)\(0\)/, '$1');
+    const written = withoutHomeZero(text);
     const digits = written.replace(/\D/g, '');
     const abroad = plus || digits.startsWith('00');
     if (digits.length > (abroad ? 15 : 12)) continue;
@@ -132,11 +141,12 @@ export function placeFor({ step = '', title = '', notes = '' }) {
   const open = (href) => ({ kind: 'link', say: 'Open the link', href });
   const link = linkIn(step);
   if (link) return open(link);
-  const other = linkIn(title) || linkIn(notes);
+  const own = ownNotes(notes); // not the line that says who the task was passed to
+  const other = linkIn(title) || linkIn(own);
   const calls = CALL.test(step);
   if (calls || JOIN.test(step)) {
     // An invitation holds a link and the number of the meeting: without a number of its own the step goes to the link.
-    const phone = (calls || !MEETING.test(step) ? phoneIn(step, { said: true }) : '') || (calls && !other ? phoneIn(title) || phoneIn(notes) : '');
+    const phone = (calls || !MEETING.test(step) ? phoneIn(step, { said: true }) : '') || (calls && !other ? phoneIn(title) || phoneIn(own) : '');
     if (phone) return { kind: 'call', say: 'Call', href: `tel:${phone}` };
   }
   // The subject is the task as they wrote it. No address and no text are made up.
@@ -147,8 +157,10 @@ export function placeFor({ step = '', title = '', notes = '' }) {
 
 // Half a sign, as a cut-off emoji leaves behind, cannot be written in an address.
 const whole = (words) => Array.from(String(words || '')).filter((c) => c.length > 1 || c < '\uD800' || c > '\uDFFF').join('');
-// A link written as [words](address) is only its words.
-const plain = (words) => whole(words).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\s+/g, ' ').trim();
+// A link written as [words](address) is only its words. The address can have brackets of its own, one pair in another at
+// most. Where they do not match, it ends at the first one that closes.
+const LINK = /\[([^\]]+)\]\((?:(?:[^()]|\((?:[^()]|\([^()]*\))*\))+|[^)]+)\)/g;
+export const plain = (words) => whole(words).replace(LINK, '$1').replace(/\s+/g, ' ').trim();
 
 // ---------- a time for it on the calendar ----------
 
@@ -201,6 +213,32 @@ export function notTaken(row, now = new Date()) {
 
 /** With Claude right now, so it is not offered as the one thing to do. A plan is their turn again, and so is a hand-over nothing took. */
 export const withClaude = (row, now = new Date()) => row.handed === 'has' || (row.handed === 'asked' && !notTaken(row, now));
+
+// The pickup finds a task by its id, and takes only one written like this. Every id the app makes is. One that was typed
+// into the sheet by hand can be something else, and a task with such an id would only wait there.
+const TAKES = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
+
+// Claude has the work of this row: the row itself was handed over and no plan or anything else has come back, or the
+// task it is a step of, or a step inside it. Offered once more, to Claude or to somebody, two would do the same thing.
+const isClaudes = (row) => row.handed === 'asked' || row.handed === 'has';
+function claudeHas(row, rows) {
+  const seen = new Set(); // a list that was edited by hand can lead round in a circle
+  const inside = (r) => {
+    if (!r || seen.has(r.id)) return false;
+    seen.add(r.id);
+    return isClaudes(r) || r.children.some((id) => inside(rows.get(id)));
+  };
+  if (inside(row)) return true;
+  for (let up = rows.get(row.parentId); up && !seen.has(up.id); up = rows.get(up.parentId)) {
+    if (isClaudes(up)) return true;
+    seen.add(up.id);
+  }
+  return false;
+}
+/** Whether "Claude, do this" is offered for a row: nothing about Claude stands on it yet, and the pickup would take it. */
+export const canHand = (row, rows) => !row.handed && TAKES.test(row.id) && !claudeHas(row, rows);
+/** Whether "Pass it to someone" is offered for it. */
+export const canPass = (row, rows) => !claudeHas(row, rows);
 
 /** The few words that say where a handed task stands, or ''. */
 export function handedWords(row, now = new Date()) {

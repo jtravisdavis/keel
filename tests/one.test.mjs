@@ -42,7 +42,7 @@ test('the line goes away when it is ignored for long, and its own words bring it
   assert.equal(mayOffer(use), false);
   assert.equal(mayOffer(afterAsk(use, 'swipe')), false, 'a swipe says nothing about the line');
   assert.equal(mayOffer(afterAsk(use, 'words')), true);
-  assert.deepEqual(freshUse({ ignored: -3, asked: 'x', done: 4 }), { ignored: 0, day: '', offered: 0, taken: 0, asked: 0, done: 4, smaller: 0, rested: 0, why: 0, mvClaude: 0, whyBig: 0, mvFive: 0, mvTalk: 0, mvFirst: 0, mvCal: 0, whyWaiting: 0, whyDropped: 0, whySkipped: 0, whyDay: 0, whyNotNow: 0, mvNone: 0, handed: 0, tookBack: 0 });
+  assert.deepEqual(freshUse({ ignored: -3, asked: 'x', done: 4 }), { ignored: 0, day: '', offered: 0, taken: 0, asked: 0, done: 4, smaller: 0, rested: 0, why: 0, mvClaude: 0, mvPass: 0, whyBig: 0, mvFive: 0, mvTalk: 0, mvFirst: 0, mvCal: 0, whyWaiting: 0, whyDropped: 0, whySkipped: 0, whyDay: 0, whyNotNow: 0, mvNone: 0, handed: 0, tookBack: 0 });
 });
 
 // What was counted for the question "What's in the way?" before goes on under "Get it moving", which took its place.
@@ -93,7 +93,7 @@ test('a smaller step stands in for the real one today, and only there', () => {
 // Raise it here together with sw.js at each release.
 test('the service worker has the name of this release', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /^const VERSION = 'lam-gi-v18';$/m);
+  assert.match(sw, /^const VERSION = 'lam-gi-v19';$/m);
 });
 
 test('every file of the app is kept on the phone for when it is offline', () => {

@@ -7,7 +7,7 @@ import { derive } from '../js/core.js';
 import { pickCard, freshMemory } from '../js/card.js';
 import { COLUMNS, applyOp, fromCsv, toCsv } from '../js/sheet.js';
 import { MOVE_ANSWERS, freshUse, handLine, moveLine, readSmaller } from '../js/one.js';
-import { FIVE, HANDED, NOT_TAKEN_AFTER, SAID_MOST, addressIn, before, calendarEvent, clockWords, handedWords, leftOf, linkIn, notTaken, phoneIn, placeFor, planLink, readHanded, talkRequest, withClaude } from '../js/move.js';
+import { FIVE, HANDED, NOT_TAKEN_AFTER, SAID_MOST, addressIn, before, calendarEvent, clockWords, handedWords, leftOf, linkIn, notTaken, phoneIn, placeFor, planLink, readHanded, canHand, canPass, talkRequest, withClaude } from '../js/move.js';
 
 const TODAY = '2026-12-24';
 const AT = `${TODAY}T10:00:00.000Z`;
@@ -179,6 +179,10 @@ test('Call is for a step that says to call, with a number that is plainly a phon
     ['Call the bank', 'tel:0903123456', 'Roof 125 500 000, front desk 0903 123 456'],
     // Real numbers, the ways people write them.
     ['Call the tailor +84 (0)903 123 456', 'tel:+84903123456'],
+    ['Call the tailor +84 (090) 555 0123', 'tel:+84905550123'], // the 0 of a number at home, as in people.test.mjs
+    ['Call the tailor +84 090 555 0123', 'tel:+84905550123'],
+    ['Call the tailor +39 06 5550 1234', 'tel:+390655501234'],
+    ['Call the tailor (0)20 5550 1234', 'tel:02055501234'],
     ['Call the tailor at 84 903 123 456', 'tel:84903123456'],
     ['Call the tailor 903 123 456', 'tel:903123456'],
     ['Call 1 800 555 123', 'tel:1800555123'],
@@ -412,6 +416,64 @@ test('with Claude it is not offered as the one thing, and with a plan it is thei
   );
 });
 
+test('a step inside a task that was handed over by itself takes its task off the page, and only while Claude has it', () => {
+  const now = new Date(`${TODAY}T15:00:00.000Z`);
+  const step = (o) => item('step', { parent: 'top', order: 1, changed: `${TODAY}T14:00:00.000Z`, ...o });
+  const pick = (...items) => {
+    const found = pickCard(derive(items.map((i) => (i.parent_id ? { ...i, due: null } : i)), TODAY), { mode: 'all', today: TODAY, now, memory: freshMemory(null, TODAY, now) });
+    return found && found.row.id;
+  };
+  const other = item('other', { at: { impact: 5 } });
+  const top = item('top', { at: { impact: 95 } });
+  const next = step({ order: 2 });
+  assert.equal(pick(top, step(), other), 'top');
+  assert.equal(pick(top, step({ handed: 'asked' }), other), 'other');
+  assert.equal(pick(top, step({ handed: 'has', link: LINK }), other), 'other');
+  assert.equal(pick(top, step({ handed: 'plan', link: LINK }), other), 'top', 'with a plan it is their turn');
+  assert.equal(pick(top, step(), { ...next, id: 'later', handed: 'asked' }, other), 'top', 'a step further on does not hold it up');
+  assert.equal(pick(top, { ...step({ handed: 'asked' }), checked: true, status: 'done' }, { ...next, id: 'later' }, other), 'top', 'finished: the next step is theirs');
+});
+
+test('a task can be handed over when nothing about Claude stands on it and the pickup would find it', () => {
+  const row = (id, handed = '') => ({ id, handed, parentId: null, children: [] });
+  const none = new Map();
+  // The ids the app makes, and what else the pickup takes.
+  for (const id of ['3f0c1b52-6d0e-4a55-9b8e-0a1b2c3d4e5f', 'row-12', 'T1', 'a.b:c_d', 'x'.repeat(80)]) assert.equal(canHand(row(id), none), true, id);
+  for (const id of ['', ' t1', 'my task', '-t1', 'a,b', 'ä1', 'x'.repeat(81), '<b>', 't1\n']) assert.equal(canHand(row(id), none), false, JSON.stringify(id));
+  for (const handed of ['asked', 'has', 'plan', 'done', 'Paused']) assert.equal(canHand(row('t1', handed), none), false, handed);
+  // While it is Claude's it is not passed to somebody as well.
+  assert.deepEqual(['', 'asked', 'has', 'plan', 'done', 'Paused'].map((h) => canPass(row('t1', h), none)), [true, false, false, true, true, true]);
+});
+
+test('the same work is not offered twice: not a task while Claude has a step in it, not a step while Claude has its task', () => {
+  const item = (id, parent = null, more = {}) => ({ id, content: id, status: 'open', checked: false, labels: ['work'], due: parent ? null : { date: '2026-12-27' }, parent_id: parent, child_order: 0, added_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-27T08:00:00Z', ...more });
+  // party > list > names, and party > hall. fair is another task.
+  const offered = (marks, more = {}) => {
+    const rows = derive([item('party'), item('list', 'party'), item('names', 'list'), item('hall', 'party', { child_order: 1 }), item('fair')].map((t) => ({ ...t, handed: marks[t.id] || '', ...(more[t.id] || {}) })), '2026-12-27');
+    const ids = (rule) => [...rows.values()].filter((r) => rule(r, rows)).map((r) => r.id).join(' ');
+    return [ids(canHand), ids(canPass)];
+  };
+  assert.deepEqual(offered({}), ['party list names hall fair', 'party list names hall fair']);
+  for (const mark of ['asked', 'has']) {
+    assert.deepEqual(offered({ party: mark }), ['fair', 'fair'], mark);
+    assert.deepEqual(offered({ list: mark }), ['hall fair', 'hall fair'], `${mark}: another step of the same task is other work`);
+    assert.deepEqual(offered({ names: mark }), ['hall fair', 'hall fair'], `${mark}: however deep it is inside`);
+    assert.deepEqual(offered({ hall: mark }), ['list names fair', 'list names fair'], `${mark}: also when it is not the step that comes next`);
+    // With a day of its own it is still a step of that task.
+    assert.deepEqual(offered({ hall: mark }, { hall: { due: { date: '2026-12-30' } } })[0], 'list names fair', mark);
+    // Finished, the step is off the list, and nobody is at work on it.
+    assert.deepEqual(offered({ hall: mark }, { hall: { checked: true, status: 'done' } }), ['party list names fair', 'party list names fair'], mark);
+  }
+  // Nobody has taken it for a day: it is still marked, and taking it back comes first.
+  assert.equal(offered({ hall: 'asked' }, { hall: { updated_at: '2026-12-20T08:00:00Z' } })[0], 'list names fair');
+  // With a plan it is their turn, and so it is when a step waits on a person.
+  for (const mark of ['plan', 'done']) assert.deepEqual(offered({ list: mark }), ['party names hall fair', 'party list names hall fair'], mark);
+  assert.deepEqual(offered({}, { list: { labels: ['work', 'waiting'] } }), ['party list names hall fair', 'party list names hall fair']);
+  // Two tasks that a hand has made steps of each other.
+  const round = derive([item('a', 'b'), item('b', 'a')], '2026-12-27');
+  assert.deepEqual([canHand(round.get('a'), round), canPass(round.get('b'), round)], [true, true]);
+});
+
 test('only an address on claude.ai is ever shown as the link to the plan', () => {
   const link = (handedLink) => planLink({ handedLink });
   assert.equal(link('https://claude.ai:444/code/session_01AbCdEfGh'), '', 'not another port either');
@@ -452,8 +514,8 @@ test('"Get it moving" is counted in numbers only, and the Ledger has words for i
   assert.equal(moveLine(freshUse({ why: 1, whyNotNow: 1 })), '“Get it moving” came up once on this device: 1 just not now.');
   assert.equal(moveLine(freshUse({ why: 2 })), '“Get it moving” came up 2 times on this device.');
   // A different number for each, so that no two can change places unseen.
-  const all = { why: 78, mvClaude: 1, whyBig: 2, mvFive: 3, mvTalk: 4, mvFirst: 5, mvCal: 6, whyWaiting: 7, whyDropped: 8, whySkipped: 9, whyDay: 10, whyNotNow: 11, mvNone: 12 };
-  assert.equal(moveLine(freshUse(all)), '“Get it moving” came up 78 times on this device: 1 handed to Claude, 2 made smaller, 3 started with 5 minutes, 4 talked through, 5 something put first, 6 put on the calendar, 7 waiting on someone, 8 dropped, 9 skipped this time, 10 for another day, 11 just not now, 12 closed without choosing.');
+  const all = { why: 91, mvClaude: 1, mvPass: 13, whyBig: 2, mvFive: 3, mvTalk: 4, mvFirst: 5, mvCal: 6, whyWaiting: 7, whyDropped: 8, whySkipped: 9, whyDay: 10, whyNotNow: 11, mvNone: 12 };
+  assert.equal(moveLine(freshUse(all)), '“Get it moving” came up 91 times on this device: 1 handed to Claude, 13 passed to someone, 2 made smaller, 3 started with 5 minutes, 4 talked through, 5 something put first, 6 put on the calendar, 7 waiting on someone, 8 dropped, 9 skipped this time, 10 for another day, 11 just not now, 12 closed without choosing.');
   assert.equal(Object.values(all).slice(1).reduce((a, b) => a + b, 0), all.why, 'one of them for each time it came up');
   assert.equal(handLine(freshUse(null)), '');
   assert.equal(handLine(freshUse({ handed: 1 })), 'Handed to Claude once from this device.');

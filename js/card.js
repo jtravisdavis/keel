@@ -49,8 +49,10 @@ function mayShow(row, rows, { mode, today, at, rest, now }) {
   if (rest[row.id] && rest[row.id] > now.toISOString()) return false;
   // Handed to Claude and not back yet: there is nothing for them to do on it. With a plan it is their turn again.
   if (withClaude(row, now)) return false;
+  const inside = stepIn(row, rows);
+  if (inside && withClaude(inside, now)) return false; // the step it is on was handed over by itself
   // Every step inside it waits for a day of its own: there is nothing to do on the task itself yet.
-  if (row.children.length && !stepIn(row, rows)) return false;
+  if (row.children.length && !inside) return false;
   if (row.bucket === 'now') return !(row.time && row.day === today && minutesOf(row.time) > at + EARLY);
   if (row.bucket !== 'ahead') return false;
   // A day the person chose, a time or a repeat means that day and not before.
