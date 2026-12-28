@@ -322,6 +322,9 @@ body { touch-action: pan-y pinch-zoom; }
   text-decoration-color: var(--line);
   text-underline-offset: 0.2em;
 }
+/* On or off, said by the button itself. */
+.choices > .switch { min-width: 4.25rem; text-align: center; }
+.choices > .switch[aria-checked='true'] { border-color: var(--accent); background: var(--wash); color: var(--accent); font-weight: 600; }
 .link {
   padding: 0.25rem 0;
   color: var(--accent);
@@ -407,6 +410,7 @@ section > p { max-width: 34rem; }
   color: var(--muted);
 }
 .meta:empty { display: none; }
+.with-claude { display: inline-flex; align-items: center; gap: 0.4rem; }
 .deadline { color: var(--ochre); font-weight: 600; }
 .saving { font-style: italic; }
 .tag { font-weight: 600; }
@@ -676,16 +680,23 @@ section > p { max-width: 34rem; }
 .sheet h2 { font: 600 1.2rem/1.3 var(--display); letter-spacing: -0.02em; }
 .sheet-title { margin-top: 0.3rem; color: var(--muted); }
 .sheet .stack { margin-top: 1.1rem; }
-/* "What's in the way?": the answers can move up, so that none that changes the task is where "Not now" was. See coverSpot() in app.js. */
-.sheet.why { padding-bottom: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px)); }
+/* "Get it moving" and the sheets behind it: the rows can move up, so that none that changes something is where the
+   button was that brought the sheet up. See coverSpot() in app.js. */
+.sheet.moving { padding-bottom: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px)); }
 .sheet:focus { outline: none; } /* the keyboard is in the sheet as a whole: Tab goes to its first button */
 /* On a screen too low for all of it, "Just not now" stays in sight at the foot of the sheet while the answers scroll
-   under it. The gap over it and the edge under it are part of it, so nothing that cannot be seen can be tapped there. */
-.sheet.why .stack > .soft { position: sticky; bottom: 0; background: var(--bg); }
-.sheet.why .stack > .soft::before,
-.sheet.why .stack > .soft::after { content: ''; position: absolute; left: -1px; right: -1px; background: var(--bg); }
-.sheet.why .stack > .soft::before { bottom: calc(100% + 1px); height: 0.55rem; }
-.sheet.why .stack > .soft::after { top: calc(100% + 1px); height: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) - 1px); }
+   under it. The gap over it and the edge under it are part of it, so nothing that cannot be seen can be tapped there.
+   That is for the one that only closes. After "I'm stuck" it puts the step aside: then it is a row like the others,
+   and moves up with them, so that the room under the rows is empty. */
+.sheet.moving .stack > .soft:not([data-change]) { position: sticky; bottom: 0; background: var(--bg); }
+.sheet.moving .stack > .soft:not([data-change])::before,
+.sheet.moving .stack > .soft:not([data-change])::after { content: ''; position: absolute; left: -1px; right: -1px; background: var(--bg); }
+.sheet.moving .stack > .soft:not([data-change])::before { bottom: calc(100% + 1px); height: 0.55rem; }
+.sheet.moving .stack > .soft:not([data-change])::after { top: calc(100% + 1px); height: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px) - 1px); }
+/* A row with a second line that says what it uses, and Claude's mark in front of a row. */
+.stack > button small { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.86rem; }
+.stack > button > .claude-mark { display: inline-block; margin-right: 0.6rem; vertical-align: 0.08em; }
+.sheet textarea.field { resize: none; }
 .lengths { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .lengths legend { font-size: 0.9rem; color: var(--muted); margin-bottom: 0.35rem; }
 .lengths label { position: relative; }
@@ -874,6 +885,7 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   max-width: 44rem;
   margin: 0 auto;
   overflow-y: auto; /* with very large letters or a phone on its side, the buttons are a scroll away */
+  container: one / size;
   font-family: var(--display);
 }
 .one button { font-family: inherit; }
@@ -908,8 +920,32 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
 .one-do { flex: none; display: flex; flex-wrap: wrap; gap: 0.6rem; padding: 0.75rem 1.6rem calc(2rem + env(safe-area-inset-bottom)); }
 .one-do > button { min-height: 3rem; padding: 0.5rem 1.2rem; border-radius: var(--radius); font-size: 0.95rem; }
 .one-do > button:not(.primary) { border: 1px solid var(--line); background: var(--surface); }
-/* Used up. Its place stays, so that no other button slides under a finger. */
-.one-do > .is-spent { visibility: hidden; }
+/* Under the step: the place where it is done, and Claude. One of each at most. */
+.one-ways { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 1.5rem; }
+.one-ways > .door {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 3rem;
+  padding: 0.5rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 0.95rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.one-ways > .has { display: inline-flex; align-items: center; gap: 0.55rem; min-height: 2.75rem; color: var(--muted); font-size: 1rem; }
+.one-ways > .link { display: inline-flex; align-items: center; min-height: 2.75rem; font-size: 1rem; }
+/* Little room for the size of the letters (rem is that size here, not a fixed one): the step and the buttons under it
+   are not squeezed into a window of their own. All of the page scrolls, the bottom buttons with it. */
+@container one (max-height: 36rem) {
+  .one main { flex-shrink: 0; overflow: visible; }
+}
+/* Five minutes with a clock: the step, the time left, and one way out. */
+.five main { padding-top: calc(4.1rem + env(safe-area-inset-top)); }
+.five p.one-step { margin: 0; }
 .is-away .one, .is-away #overlay { visibility: hidden; }
 body[data-view='one'] #toast { bottom: calc(9.5rem + env(safe-area-inset-bottom)); }
 @media (max-height: 480px) {
@@ -1162,8 +1198,8 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     padding: 1.75rem;
   }
   .sheet.claude-sheet { width: 30rem; }
-  .sheet.why { padding-bottom: 1.75rem; margin-top: calc(0px - var(--lift, 0px)); }
-  .sheet.why .stack > .soft::after { height: calc(1.75rem - 1px); }
+  .sheet.moving { padding-bottom: calc(1.75rem + var(--room, 0px)); margin-top: calc(0px - var(--lift, 0px)); }
+  .sheet.moving .stack > .soft:not([data-change])::after { height: calc(1.75rem + var(--room, 0px) - 1px); }
   .lead .title { font-size: 2.75rem; }
 }
 

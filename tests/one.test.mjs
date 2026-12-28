@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { IGNORED_MOST, SMALLER_MOST, WHY_ANSWERS, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, readSmaller, smallerRequest, twoMinutes, whyLine } from '../js/one.js';
+import { IGNORED_MOST, MOVE_ANSWERS, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, mayOffer, moveLine, readSmaller, smallerRequest, twoMinutes } from '../js/one.js';
 import { freshMemory, shownFace, withTiny, withoutTiny } from '../js/card.js';
 
 test('only words that ask and nothing else are taken as asking', () => {
@@ -42,20 +42,17 @@ test('the line goes away when it is ignored for long, and its own words bring it
   assert.equal(mayOffer(use), false);
   assert.equal(mayOffer(afterAsk(use, 'swipe')), false, 'a swipe says nothing about the line');
   assert.equal(mayOffer(afterAsk(use, 'words')), true);
-  assert.deepEqual(freshUse({ ignored: -3, asked: 'x', done: 4 }), { ignored: 0, day: '', offered: 0, taken: 0, asked: 0, done: 4, smaller: 0, rested: 0, why: 0, whyBig: 0, whyWaiting: 0, whyDropped: 0, whySkipped: 0, whyDay: 0, whyNotNow: 0 });
+  assert.deepEqual(freshUse({ ignored: -3, asked: 'x', done: 4 }), { ignored: 0, day: '', offered: 0, taken: 0, asked: 0, done: 4, smaller: 0, rested: 0, why: 0, mvClaude: 0, whyBig: 0, mvFive: 0, mvTalk: 0, mvFirst: 0, mvCal: 0, whyWaiting: 0, whyDropped: 0, whySkipped: 0, whyDay: 0, whyNotNow: 0, mvNone: 0, handed: 0, tookBack: 0 });
 });
 
-test('"What’s in the way?" is counted in numbers only, and the Ledger has words for it once it has come up', () => {
-  assert.equal(whyLine(freshUse(null)), '', 'nothing before it has come up');
-  assert.equal(whyLine(freshUse({ whyNotNow: 2 })), '', 'nor when only an answer was counted');
-  assert.equal(whyLine(freshUse({ why: 1, whyNotNow: 1 })), '“What’s in the way?” came up once on this device: 0 too big or unclear, 0 waiting on someone, 0 dropped, 0 skipped this time, 0 for another day, 1 just not now.');
-  // A different number for each, so that no two can change places unseen.
-  assert.equal(whyLine(freshUse({ why: 21, whyBig: 2, whyWaiting: 1, whyDay: 3, whyDropped: 4, whySkipped: 5, whyNotNow: 6 })), '“What’s in the way?” came up 21 times on this device: 2 too big or unclear, 1 waiting on someone, 4 dropped, 5 skipped this time, 3 for another day, 6 just not now.');
-  const kept = freshUse({ why: 3, whyBig: 'Book the venue', whyWaiting: -1, whyDay: 1.5, whyDropped: 2, whyOther: 4, task: 'Book the venue' });
-  assert.deepEqual([kept.why, kept.whyBig, kept.whyWaiting, kept.whyDay, kept.whyDropped, kept.whySkipped, kept.whyNotNow], [3, 0, 0, 0, 2, 0, 0], 'only whole numbers are kept');
-  assert.deepEqual(Object.keys(kept).filter((k) => /^why/.test(k)), ['why', ...WHY_ANSWERS.map(([k]) => k)], 'and nothing else');
-  assert.equal('task' in kept, false);
-  assert.ok(Object.entries(kept).every(([k, v]) => (k === 'day' ? v === '' : Number.isInteger(v))), 'no words of a task can be kept here');
+// What was counted for the question "What's in the way?" before goes on under "Get it moving", which took its place.
+// The words for all of it are tested in move.test.mjs.
+test('what a device counted for "What’s in the way?" is kept, and reads on in the words of "Get it moving"', () => {
+  const before = { why: 21, whyBig: 2, whyWaiting: 1, whyDay: 3, whyDropped: 4, whySkipped: 5, whyNotNow: 6 };
+  const kept = freshUse(before);
+  assert.deepEqual(Object.fromEntries(Object.keys(before).map((k) => [k, kept[k]])), before);
+  assert.equal(moveLine(kept), '“Get it moving” came up 21 times on this device: 2 made smaller, 1 waiting on someone, 4 dropped, 5 skipped this time, 3 for another day, 6 just not now.');
+  assert.deepEqual(MOVE_ANSWERS.map(([k]) => k).filter((k) => /^why/.test(k)), ['whyBig', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow']);
 });
 
 test('a smaller step is used only when it is one', () => {
@@ -96,5 +93,13 @@ test('a smaller step stands in for the real one today, and only there', () => {
 // Raise it here together with sw.js at each release.
 test('the service worker has the name of this release', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /^const VERSION = 'lam-gi-v17';$/m);
+  assert.match(sw, /^const VERSION = 'lam-gi-v18';$/m);
+});
+
+test('every file of the app is kept on the phone for when it is offline', () => {
+  const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const kept = [...sw.slice(sw.indexOf('const SHELL'), sw.indexOf('];')).matchAll(/'(js\/[^']+)'/g)].map((m) => m[1]);
+  const there = readdirSync(new URL('../js/', import.meta.url)).filter((f) => f.endsWith('.js')).map((f) => `js/${f}`);
+  assert.deepEqual(there.filter((f) => !kept.includes(f)), []);
+  assert.equal(new Set(kept).size, kept.length, 'and each once');
 });

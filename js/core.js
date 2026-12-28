@@ -264,6 +264,8 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
       stepMinutes: t.step_minutes || 0,
       finding: t.step === FIND,
       fixed: Boolean(t.fixed),
+      handed: t.handed || '', // handed to Claude: 'asked', 'has', 'plan' or 'done', see move.js
+      handedLink: t.handed_link || '',
       bundleName: t.bundle && t.bundle !== ALONE ? t.bundle : '',
       bundle: null,
       children: [],

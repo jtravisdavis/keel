@@ -57,6 +57,7 @@ export function fakeGitHub({ isPrivate = true, login = 'someone', repo = 'lam-gi
       deadline: o.deadline ? { date: o.deadline } : null, duration: o.minutes ? { amount: o.minutes, unit: 'minute' } : null,
       why: o.why || '', step: o.step || '', step_minutes: o.stepMinutes || 0, bundle: o.bundle || '', fixed: Boolean(o.fixed), description: o.description || '', comments: '', parent_id: o.parent || null, child_order: o.order || 0,
       added_at: o.added_at || '2026-12-15T03:00:00.000Z', updated_at: o.updated_at || '2026-12-15T03:00:00.000Z', finished_at: null,
+      handed: o.handed || '', handed_link: o.link || '', // handed to Claude, as a Claude session leaves it in the sheet
     };
     gh.edit((rows) => rows.set(t.id, t));
     return t;

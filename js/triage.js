@@ -16,6 +16,7 @@ import { AXES, BY_HAND, CLOCKS, DEEP_FROM, THOUGHT_BELOW, WORK_FROM, clamp, recl
 import { describeTasks } from './assistant.js';
 import { cleanRepeat } from './repeat.js';
 import { SMALLER_SCHEMA, readSmaller, smallerRequest } from './one.js';
+import { talkRequest } from './move.js';
 
 const KEY = 'keel.sort.v1';
 const KEEP_DAYS = 14;
@@ -674,6 +675,16 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     return readSmaller(await assistant.answer({ system, text: words, schema: SMALLER_SCHEMA, effort: 'low', signal }), [face.text, ...did]);
   }
 
+  /**
+   * "Talk it through": a first step that fits what they said is in the way, or '' when Claude had nothing of use.
+   * The same request as for a smaller step, with their words in it. Throws like any request.
+   */
+  async function talk(face, { task, notes, said, signal } = {}) {
+    const did = face.did || [];
+    const { system, text: words } = talkRequest({ task, step: face.text, said, notes, did });
+    return readSmaller(await assistant.answer({ system, text: words, schema: SMALLER_SCHEMA, effort: 'low', signal }), [face.text, ...did]);
+  }
+
   /** Sort what is waiting, one thought at a time, so each one is judged with the last already in place. */
   async function run() {
     going = true;
@@ -950,6 +961,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
     run,
     findStep,
     smaller,
+    talk,
     /** Tasks still without a place, and why, for the Ledger. */
     get unplaced() {
       const log = placeLog();
