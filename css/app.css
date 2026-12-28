@@ -299,7 +299,7 @@ body { touch-action: pan-y pinch-zoom; }
   gap: 0.5rem;
   margin-top: 0.75rem;
 }
-.choices > button,
+.choices > button:not(.primary),
 .choices > a,
 .lead-actions > button:not(.primary),
 .block-btn {
@@ -380,6 +380,22 @@ section > p { max-width: 34rem; }
 .check::before { content: ''; position: absolute; inset: -0.6rem; }
 .check:hover, .check:active { border-color: var(--accent); background: var(--wash); }
 .check.small { width: 1.15rem; height: 1.15rem; }
+/* Beside the words of a task. It opens the options, as the words do: it points at them, and down once they are open. */
+.opens { flex: none; position: relative; width: 1.5rem; height: 1.5rem; margin-top: 0.08rem; color: var(--muted); }
+.opens::before { content: ''; position: absolute; inset: -0.65rem; }
+.opens::after {
+  content: '';
+  position: absolute;
+  top: calc(50% - 0.28rem);
+  left: calc(50% - 0.4rem);
+  width: 0.56rem;
+  height: 0.56rem;
+  border: solid currentColor;
+  border-width: 2px 2px 0 0;
+  transform: rotate(45deg);
+}
+.is-open > .task-line > .opens::after { transform: translate(0.1rem, -0.12rem) rotate(135deg); }
+.opens:hover, .opens:active { color: var(--accent); }
 
 .title {
   display: block;
@@ -445,7 +461,7 @@ section > p { max-width: 34rem; }
 }
 .lead .task-line { padding: 0.25rem 0 1.5rem; }
 .lead .rank { display: none; }
-.lead .check { width: 2rem; height: 2rem; margin-top: 0.35rem; border-width: 2px; }
+.lead > .task-line > .opens { width: 2rem; height: 2rem; margin-top: calc(clamp(1.4rem, 5.3vw, 2.05rem) * 0.6 - 0.85rem); }
 .lead .title {
   font: 600 clamp(1.4rem, 5.3vw, 2.05rem) / 1.2 var(--display);
   letter-spacing: -0.03em;

@@ -150,6 +150,13 @@ const showAll = async (page) => {
   await page.click('[data-act="all"][aria-expanded="false"]');
   await page.waitForTimeout(420); // a tap right after the switch is taken for the second half of a double tap
 };
+// Finishing a task in a list: open its options, then Done. The first row on Now has its Done in the row.
+const doneButton = async (page, id) => {
+  const done = `.task [data-act="done"][data-id="${id}"]`;
+  if (!(await page.locator(done).count())) await page.click(`[data-row="${id}"] .opens`);
+  return done;
+};
+const finish = async (page, id) => page.click(await doneButton(page, id));
 // Put away and opened again. `minutes` is how long it was away.
 const flip = (page, to, minutes = 0) => page.evaluate(([state, m]) => {
   const real = Date.now;
@@ -262,7 +269,7 @@ test('offline: changes wait on the device, survive a reload, then send exactly o
   api.offline = true;
   await page.fill('#capture', 'Thought while offline');
   await page.press('#capture', 'Enter');
-  await page.click(`[data-row="${first.id}"] [data-act="done"]`);
+  await finish(page, first.id);
   await settle(page);
   assert.match(await pill(page), /Offline\. 2 changes saved here/);
   assert.equal(await page.locator('.title', { hasText: 'Thought while offline' }).count(), 1, 'shown at once');
@@ -327,7 +334,7 @@ test('a repeating task is never finished twice when the answer is lost', async (
   const { ctx, page } = await open(api);
   await settle(page);
   api.loseNextReply = true;
-  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await finish(page, rent.id);
   await settle(page);
   const once = rent.due.date;
   assert.equal(once, nextMonth(day(0)), 'the change arrived, only its answer was lost');
@@ -346,7 +353,7 @@ test('a double tap on Done finishes a repeating task once, and Undo still works'
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
   api.add('Other', { day: day(0), labels: ['personal'] });
   const { ctx, page } = await open(api);
-  await page.dblclick(`[data-row="${rent.id}"] [data-act="done"]`);
+  await page.dblclick(await doneButton(page, rent.id));
   await settle(page);
   assert.equal(api.writes().length, 1, 'one tap counted');
   assert.equal(rent.due.date, nextMonth(day(0)), 'it moved one month, not two');
@@ -921,8 +928,8 @@ test('a public repository is refused with a reason, and disconnecting takes the 
 
 test('two windows on one device share what is waiting, and disconnecting one disconnects both', async () => {
   const api = fakeSheet();
-  api.add('Pay rent', { day: day(0), every: 'every full moon', labels: ['personal'] });
-  api.add('Reply to Dana', { day: day(0), labels: ['work'] });
+  const rent = api.add('Pay rent', { day: day(0), every: 'every full moon', labels: ['personal'] });
+  const dana = api.add('Reply to Dana', { day: day(0), labels: ['work'] });
   const { ctx, page, errors } = await open(api);
   const second = await ctx.newPage();
   second.on('pageerror', (e) => errors.push(e.message));
@@ -930,7 +937,7 @@ test('two windows on one device share what is waiting, and disconnecting one dis
   await second.getByText('Reply to Dana').first().waitFor();
   await showAll(second);
   api.offline = true;
-  await page.click('[data-act="done"][aria-label*="Reply to Dana"]');
+  await finish(page, dana.id);
   await settle(page);
   await second.getByText('Reply to Dana').first().waitFor({ state: 'detached' });
   assert.equal(await waiting(second), 1);
@@ -941,7 +948,7 @@ test('two windows on one device share what is waiting, and disconnecting one dis
   assert.equal(api.find('Reply to Dana').status, 'done', 'the window that stayed sent it');
   assert.equal(await waiting(second), 0);
   // A repeat the app cannot read does not promise a next date.
-  await second.click('[data-act="done"][aria-label*="Pay rent"]');
+  await finish(second, rent.id);
   await second.getByText('Give it its next date').waitFor();
   await second.waitForTimeout(1200);
 
@@ -1008,7 +1015,7 @@ test('a device that used Todoist is asked for the GitHub token once, and every o
   // The rent is finished here. The next look at Todoist, where it is still open, must not bring it back.
   await page.click('[data-mode="all"]');
   await showAll(page);
-  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await finish(page, rent.id);
   await settle(page);
   td.add('Added by a helper', { day: day(0), labels: ['work'], added_at: new Date().toISOString() });
   await page.click('.tab[data-view="ledger"]');
@@ -1911,14 +1918,14 @@ test('putting the app away right after a tap sends the change at once, in a way 
 
   // Tap done and put the phone away in the same breath: no time for the slide or the short pause.
   const hid = await page.evaluate(
-    ([id, away]) => {
+    ([done, away]) => {
       const before = window.sent.length;
       const tapped = performance.now();
-      document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+      document.querySelector(done).click();
       new Function(`(${away})()`)();
       return { before, tapped };
     },
-    [first.id, putAway.toString()],
+    [await doneButton(page, first.id), putAway.toString()],
   );
   await settle(page);
   let sent = (await page.evaluate(() => window.sent)).slice(hid.before).filter((r) => r.writes);
@@ -1934,13 +1941,13 @@ test('putting the app away right after a tap sends the change at once, in a way 
   assert.match(await pill(page), /All 2 in place/);
 
   // Some phones close an app with a pagehide and nothing else.
-  const closed = await page.evaluate((id) => {
+  const closed = await page.evaluate((done) => {
     const before = window.sent.length;
     const tapped = performance.now();
-    document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+    document.querySelector(done).click();
     window.dispatchEvent(new Event('pagehide'));
     return { before, tapped };
-  }, second.id);
+  }, await doneButton(page, second.id));
   await settle(page);
   sent = (await page.evaluate(() => window.sent)).slice(closed.before).filter((r) => r.writes);
   assert.equal(sent.length, 1);
@@ -1956,7 +1963,7 @@ test('in plain sight a change is sent the ordinary way', async () => {
   const t = api.add('Finish in plain sight', { day: day(0), labels: ['work'] });
   api.add('Stay', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api, { init: watchSends });
-  await page.click(`[data-row="${t.id}"] [data-act="done"]`);
+  await finish(page, t.id);
   await settle(page);
   const sent = await page.evaluate(() => window.sent);
   assert.ok(sent.some((r) => r.writes), 'the change was sent');
@@ -8022,8 +8029,7 @@ test('a sheet broken by hand, with a task that is a step of itself, does not fre
   const { ctx, page, errors } = await open(api, { view: 'ledger' });
   for (const t of [c, a]) {
     await page.fill('#search', t.content);
-    await page.click(`[data-row="${t.id}"] .title`);
-    await page.locator(`[data-row="${t.id}"] [data-act="done"]`).first().click();
+    await finish(page, t.id);
     await settle(page);
     assert.equal(api.rows().get(t.id).checked, true);
   }
@@ -8109,6 +8115,7 @@ test('a bundle is one line in the list, opens with a tap, and a task can be take
   await page.click('.bundle');
   assert.equal(await page.locator('.mates > li').count(), 2);
   await page.locator('.mates .title', { hasText: 'Order lunch' }).click();
+  await page.waitForTimeout(1050); // the page is scrolled to that button, and a tap on the spot of the one before is a second one for a second
   await page.click('[data-act="unbundle"]');
   await settle(page);
   assert.equal(api.rows().get(lunch.id).bundle, '-');
@@ -8251,6 +8258,371 @@ test('on the receipt, a thought made from a task typed for today and made a task
   await page.click('#fix-form label:has([name="thought"][value="no"])');
   await settle(page);
   assert.deepEqual([api.find('Sort the garage').due.date, api.find('Sort the garage').labels.includes('thought'), api.find('Sort the garage').fixed], [day(21), false, false], 'a task again, three weeks out, and that day is not theirs');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+// ---------- the mark beside a task ----------
+
+// The row of a task that is in sight last on the page: in the Ledger one task can stand in more than one list.
+const rowOf = (page, id) => page.locator(`.task[data-row="${id}"]`).last();
+const isOpen = (page, id) => rowOf(page, id).locator('> .task-line .title').getAttribute('aria-expanded').then((v) => v === 'true');
+const choicesOf = (page, id) => rowOf(page, id).locator('> .detail > .choices').first().locator('button').allInnerTexts();
+const asLists = (all) => JSON.stringify(all.map((t) => [t.checked, t.due && t.due.date, t.labels, t.updated_at]));
+
+test('a tap on the mark beside a task opens its options, as the words do, and finishes nothing, in every list', async () => {
+  const api = fakeSheet();
+  const add = (text, impact, more = {}) => api.add(text, { day: day(0), labels: ['work'], at: { ...AT, impact }, ...more });
+  const [lead, chairs] = [add('Book the hall', 95), add('Order the chairs', 85)];
+  const signs = add('Paint the signs', 80, { bundle: 'Open day' });
+  const flags = add('Hang the flags', 20, { bundle: 'Open day' });
+  add('Print the banner', 60);
+  const yard = add('Sweep the yard', 40);
+  const report = add('Write the yearly report', 50, { labels: ['work', 'deep'], minutes: 120 });
+  const loose = api.add('Loose note about the shed', { labels: ['work'] });
+  const all = [lead, chairs, signs, flags, yard, report, loose];
+  const { ctx, page, errors } = await open(api, { mode: 'work', touch: true });
+  await settle(page);
+  const was = asLists(all);
+  const seen = [];
+  const tryIt = async (where, t, { inRow = false } = {}) => {
+    const mark = rowOf(page, t.id).locator('> .task-line > .opens');
+    await page.waitForTimeout(1050); // each one is scrolled to the same place, where the tap before it was
+    const turned = () => mark.evaluate((el) => getComputedStyle(el, '::after').transform);
+    const closed = await turned();
+    assert.equal(await isOpen(page, t.id), false, where);
+    // As large as a finger, and nothing else lies on it.
+    const half = inRow ? 25.6 : 21.6; // half of what the circle before it took: 51.2 px in the first row, 43.2 in the others
+    const reach = await mark.evaluate((el, by) => {
+      el.scrollIntoView({ block: 'center' });
+      const b = el.getBoundingClientRect();
+      const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+      return [[0, 0], [-by, 0], [by, 0], [0, -by], [0, by]].every(([dx, dy]) => document.elementFromPoint(x + dx, y + dy) === el);
+    }, half);
+    assert.equal(reach, true, `${where}: ${half} px each way take the tap`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), true, `${where}: open`);
+    assert.notEqual(await turned(), closed, `${where}: the mark turns`);
+    assert.equal(await page.locator('.is-leaving').count(), 0, `${where}: nothing slides away`);
+    const first = await choicesOf(page, t.id);
+    if (inRow) assert.equal(first.includes('Done'), false, `${where}: no second Done`);
+    else {
+      assert.equal(first[0], 'Done', `${where}: Done comes first`);
+      assert.equal(first.includes('Tomorrow'), true, where);
+      assert.equal(await rowOf(page, t.id).locator('> .detail > .choices > button').first().evaluate((el) => getComputedStyle(el).backgroundColor === getComputedStyle(document.querySelector('.capture .primary')).backgroundColor), true, `${where}: in the look of the main button`);
+    }
+    await page.waitForTimeout(350); // a row that is finished slides away for 260 ms
+    assert.equal(await isOpen(page, t.id), true, `${where}: still there and open`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), false, `${where}: a tap on the mark of an open row closes it`);
+    assert.equal(await turned(), closed, `${where}: and the mark turns back`);
+    // The words lead to the same.
+    await page.waitForTimeout(1050);
+    await rowOf(page, t.id).locator('> .task-line .title').tap();
+    assert.deepEqual([await isOpen(page, t.id), await choicesOf(page, t.id)], [true, first], `${where}: the words do the same`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), false, where);
+    // No tick in a closed row: the only thing there that finishes is the button Done of the first row.
+    assert.deepEqual(await page.locator('.task-line [data-act="done"]').allInnerTexts(), await page.locator('.lead').count() ? ['Done'] : [], where);
+    seen.push(where);
+  };
+  await tryIt('Now, the first row', lead, { inRow: true });
+  await tryIt('Now, the second row', chairs);
+  await tryIt('Now, a row with others behind it', signs);
+  await page.locator('.bundle').tap();
+  await tryIt('Now, a row of a bundle', flags);
+  await tryIt('Now, deep work', report);
+  await page.locator('[data-act="rest"]').tap();
+  await tryIt('Now, the rest of today', yard);
+  await page.locator('.tab[data-view="deep"]').tap();
+  await tryIt('Deep', report);
+  await page.locator('.tab[data-view="ledger"]').tap();
+  await tryIt('Ledger, no date yet', loose);
+  await page.fill('#search', 'the');
+  await tryIt('the search', chairs);
+  await settle(page);
+  assert.equal(seen.length, 9);
+  assert.equal(asLists(all), was, 'nothing was changed on any task');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Done in the options finishes the task, with Undo, in the lists and in the search', async () => {
+  const api = fakeSheet();
+  const names = ['Book the hall', 'Order the chairs', 'Print the banner'];
+  const [, chairs, banner] = names.map((n, i) => api.add(n, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - i * 10 } }));
+  const call = api.add('Call the caterer', { day: day(9), labels: ['work'] });
+  const report = api.add('Write the yearly report', { day: day(0), labels: ['work', 'deep'], minutes: 120 });
+  const keys = api.add('Waiting on Ms Y for the keys', { day: day(2), labels: ['work', 'waiting'] });
+  const { ctx, page, errors } = await open(api, { mode: 'work' });
+  for (const [view, t] of [['now', chairs], ['deep', report], ['ahead', call], ['waiting', keys], ['ledger', banner]]) {
+    if (view !== 'now') await page.click(`.tab[data-view="${view}"]`);
+    if (view === 'ledger') await page.fill('#search', t.content);
+    await rowOf(page, t.id).locator('> .task-line .title').click();
+    assert.equal((await choicesOf(page, t.id))[0], 'Done', view);
+    await rowOf(page, t.id).getByRole('button', { name: 'Done', exact: true }).click();
+    await settle(page);
+    assert.equal(t.checked, true, view);
+    assert.equal(await toastText(page), 'Done. Undo', view);
+    await page.click('.toast [data-act="undo"]');
+    await settle(page);
+    assert.equal(t.checked, false, `${view}: Undo brings it back`);
+    assert.equal(await isOpen(page, t.id), false, `${view}: with its options closed`);
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the small circles of the steps inside an opened task still tick a step at the first tap', async () => {
+  const api = fakeSheet();
+  const party = api.add('Get the open day ready', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const [list, signs] = ['Write the guest list', 'Print the signs'].map((n, i) => api.add(n, { parent: party.id, order: i + 1 }));
+  api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', touch: true });
+  await page.locator(`.task[data-row="${party.id}"] > .task-line > .opens`).tap();
+  const tick = (t) => page.locator(`.kids .check.small[data-id="${t.id}"]`);
+  assert.equal(await tick(list).getAttribute('aria-label'), 'Finish Write the guest list');
+  assert.deepEqual(await tick(list).evaluate((el) => [getComputedStyle(el).borderRadius, Math.round(el.getBoundingClientRect().width * 10)]), ['50%', 184]);
+  // One right after the other: they lie close together, and both count.
+  await page.waitForTimeout(1050);
+  await tick(list).tap();
+  await page.waitForFunction((id) => !document.querySelector(`.kids [data-id="${id}"]`), list.id);
+  await tick(signs).tap();
+  await settle(page);
+  assert.deepEqual([list.checked, signs.checked, party.checked], [true, true, false], 'the steps are done and the task is not');
+  assert.equal(await isOpen(page, party.id), true, 'and it is still open');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('opening and closing leaves the row that was tapped where it is on the screen', async () => {
+  for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], description: 'One line\nand another\nand one more', at: { ...AT, impact: 95 - i * 10 } }));
+    const loose = api.add('Loose note about the shed', { labels: ['work'], description: 'One line\nand another\nand one more' });
+    const { ctx, page, errors } = await open(api, { mode: 'work', touch: true, width, height });
+    await settle(page);
+    const top = (t) => rowOf(page, t.id).locator('> .task-line .title').evaluate((el) => el.getBoundingClientRect().top);
+    const stays = async (what, t, { place = 'center' } = {}) => {
+      const mark = rowOf(page, t.id).locator('> .task-line > .opens');
+      for (const now of ['opens', 'closes']) {
+        await page.waitForTimeout(1050);
+        if (now === 'opens') await mark.evaluate((el, block) => el.scrollIntoView({ block }), place);
+        else if (place === 'end') await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        const before = await top(t);
+        const [x, y] = await mark.evaluate((el) => [el.getBoundingClientRect().x + 12, el.getBoundingClientRect().y + 12]);
+        // Scrolled so far down that the row itself is out of sight, only the words can be asked: a key opens it there.
+        if (await mark.evaluate((el, at) => document.elementFromPoint(...at) !== el, [x, y])) await mark.evaluate((el) => el.click());
+        else await page.touchscreen.tap(x, y);
+        assert.equal(await isOpen(page, t.id), now === 'opens', `${what} ${now} at ${size}`);
+        const moved = await top(t) - before;
+        assert.ok(Math.abs(moved) < 1, `${what} ${now} at ${size}: it moved ${moved} px`);
+      }
+    };
+    await stays('the first row', all[0]);
+    await stays('the second row', all[1]);
+    await page.locator('[data-act="rest"]').tap();
+    // The page ends right below the last row, so it gets too short when that one closes.
+    await stays('the last row, scrolled to the end', all[5], { place: 'end' });
+    const extra = () => page.evaluate(() => document.querySelector('#app').style.paddingBottom);
+    if (height === 390) assert.notEqual(await extra(), '', 'the page was too short for that, so it has some room at its end');
+    await page.locator('.tab[data-view="ledger"]').tap();
+    assert.equal(await extra(), '', 'which is gone with the next page');
+    await page.fill('#search', 'loose');
+    assert.ok(await page.locator(`.task[data-row="${loose.id}"]`).count() >= 2, 'it stands higher up as well, and opens there too');
+    await stays('a row in the search', loose);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('the second half of a double tap finishes nothing: not on the mark, not on the words, not where Done has just come up', async () => {
+  let nextDone = 0;
+  for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 95 - i * 10 } }));
+    const [hall, chairs, banner] = all;
+    const party = api.add('Get the open day ready', { labels: ['work'] });
+    let steps = [];
+    const water = api.add('Water the plants', { day: day(9), labels: ['work'], every: 'every day' });
+    const call = api.add('Call the caterer', { day: day(9), labels: ['work'] });
+    const offer = api.add('Read the offer', { labels: ['work'], description: 'https://example.com/offer' });
+    const { ctx, page, errors } = await open(api, { mode: 'work', touch: true, width, height, init: `${CLOCK}${LINKS}` });
+    await settle(page);
+    const facts = () => JSON.stringify([...all, party, ...steps, water, call, offer].map((t) => [t.checked, t.due && t.due.date, t.labels]));
+    const under = {};
+    // A tap at a place in a button, and a second one as much later as a slow double tap can be, some pixels beside it.
+    // [fx, fy] is the place: 0 is the left or upper edge, 1 the right or lower one.
+    const twice = async (what, button, [fx, fy], [dx, dy], gap, ready) => {
+      await ahead(page, 1200);
+      await button.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      const b = await button.boundingBox();
+      const [x, y] = [b.x + 3 + (b.width - 6) * fx, b.y + 2 + (b.height - 4) * fy];
+      const first = await page.evaluate(() => Date.now());
+      await page.touchscreen.tap(x, y);
+      await page.waitForFunction(ready[0], ready[1]);
+      await page.waitForTimeout(30);
+      const openOnes = () => page.evaluate(() => [...document.querySelectorAll('[aria-expanded="true"]')].map((el) => el.dataset.id).join(' '));
+      const opened = await openOnes();
+      await page.evaluate((at) => { window.ahead += Math.max(0, at - Date.now()); }, first + gap);
+      const hit = await page.evaluate(([a, c]) => {
+        const el = (document.elementFromPoint(a, c) || document.body).closest('[data-act], a[href]');
+        return el ? [el.dataset.act || 'link', el.dataset.id].join(' ').trim() : '';
+      }, [x + dx, y + dy]);
+      under[what] = [...(under[what] || []), hit];
+      await page.touchscreen.tap(x + dx, y + dy);
+      await page.waitForTimeout(60);
+      const say = `${what}, ${gap} ms later, ${dx} and ${dy} px beside it, at ${size}, on ${hit || 'nothing'}`;
+      assert.equal(await page.locator('.is-leaving').count(), 0, `nothing slides away: ${say}`);
+      return { opened, now: await openOnes(), say };
+    };
+    const expanded = ([id, yes]) => [...document.querySelectorAll(`.title[data-id="${id}"]`)].at(-1).getAttribute('aria-expanded') === String(yes);
+    const shut = async (t) => {
+      await ahead(page, 1200);
+      if (await isOpen(page, t.id)) await rowOf(page, t.id).locator('> .task-line .title').tap();
+    };
+    const beside = [[0, 0], [0, 12], [0, 24], [0, 38], [24, 24], [-24, 24], [0, -24]];
+
+    // On the mark and on the words, right at their lower edge, from where the options are nearest.
+    const start = facts();
+    const opening = async (list, t) => {
+      for (const [what, part] of [['the mark', '> .task-line > .opens'], ['the words', '> .task-line .title']]) {
+        const button = rowOf(page, t.id).locator(part);
+        if (!(await button.count())) continue; // Ahead has the day there
+        for (const [i, off] of beside.entries()) {
+          const { say } = await twice(`${what} in ${list}`, button, [what === 'the mark' ? 0.5 : 0, 1], off, [80, 450, 900][i % 3], [expanded, [t.id, true]]);
+          await page.waitForTimeout(300); // what is finished or moved slides away for 260 ms first
+          assert.equal(facts(), start, say);
+          assert.equal(await page.locator('.toast').count(), 0, say);
+          await shut(t);
+        }
+      }
+    };
+    await opening('Now, the first row', hall);
+    await opening('Now, the second row', chairs);
+    await page.locator('.tab[data-view="ahead"]').tap();
+    await opening('Ahead', call);
+    assert.ok(under['the words in Ahead'].includes(`done ${call.id}`), `Done lies that close there: ${under['the words in Ahead']}`);
+    // The other choices lie as close. Not one of them is taken either.
+    await rowOf(page, call.id).locator('> .task-line .title').tap();
+    const [left, wide, to] = await rowOf(page, call.id).evaluate((el) => {
+      const [t, b] = ['.title', '[data-act="move"][data-days="1"]'].map((q) => el.querySelector(q).getBoundingClientRect());
+      return [t.x, t.width, b.x + b.width / 2];
+    });
+    await shut(call);
+    for (const gap of [80, 900]) {
+      const { say } = await twice('the words over Tomorrow', rowOf(page, call.id).locator('> .task-line .title'), [(to - left - 3) / (wide - 6), 1], [0, 38], gap, [expanded, [call.id, true]]);
+      await page.waitForTimeout(300);
+      assert.equal(facts(), start, say);
+      await shut(call);
+    }
+    assert.deepEqual(under['the words over Tomorrow'], [`move ${call.id}`, `move ${call.id}`]);
+    await page.locator('.tab[data-view="ledger"]').tap();
+    await page.fill('#search', party.content);
+    await opening('the search', party);
+    // A link at the top of the notes, a little below the mark and to the right of it.
+    await page.fill('#search', offer.content);
+    await twice('the mark, over a link', rowOf(page, offer.id).locator('> .task-line > .opens'), [1, 1], [16, 32], 450, [expanded, [offer.id, true]]);
+    assert.deepEqual([under['the mark, over a link'], await links(page)], [['link'], []], 'the link lies there and was not followed');
+    await page.fill('#search', party.content);
+
+    // The last step ticked: its line goes, and Done of the whole task comes up where it was.
+    for (const [i, off] of [[0, 0], [0, 12], [0, 24]].entries()) {
+      steps = [...steps, api.add(`Bring table ${i + 1}`, { parent: party.id })];
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.waitForFunction((id) => document.querySelector(`.task[data-row="${id}"]`).innerText.includes('1 item inside'), party.id);
+      await ahead(page, 1200);
+      if (!(await isOpen(page, party.id))) await rowOf(page, party.id).locator('> .task-line .title').tap();
+      const tick = rowOf(page, party.id).locator('.kids .check.small');
+      const { say } = await twice('the last step', tick, [0.5, 0.5], off, 450, [() => !document.querySelector('.kids')]);
+      await settle(page);
+      assert.deepEqual([steps[i].checked, party.checked, party.due], [true, false, null], say);
+    }
+    assert.ok(under['the last step'].includes(`done ${party.id}`), `Done comes up there: ${under['the last step']}`);
+
+    // One that repeats stays in the search when it is done, so its own Done could be there again.
+    await page.fill('#search', water.content);
+    for (const [i, off] of [[0, 0], [0, 12], [12, 0]].entries()) {
+      await ahead(page, 1200);
+      await rowOf(page, water.id).locator('> .task-line .title').tap();
+      const { say } = await twice('Done of one that repeats', rowOf(page, water.id).locator('> .detail .primary'), [0.5, 0.5], off, 450, [expanded, [water.id, false]]);
+      await settle(page);
+      assert.equal(water.due.date, day(10 + i), `one day further, not two: ${say}`);
+    }
+
+    // Done moves the list up. The next one is open too, so its Done comes to lie where the first one was.
+    await page.locator('.tab[data-view="now"]').tap();
+    await ahead(page, 1200);
+    if (await page.locator('[data-act="all"][aria-expanded="false"]').count()) await page.locator('[data-act="all"]').tap();
+    await ahead(page, 1200);
+    const back = async (t) => {
+      await settle(page);
+      await page.locator('.toast [data-act="undo"]').tap();
+      await settle(page);
+      assert.equal(t.checked, false);
+    };
+    // Or it is closed, and then the words of one further down lie there.
+    for (const [off, both] of [[[0, 0], true], [[0, 24], true], [[24, 0], true], [[0, 0], false], [[0, -14], false], [[0, -28], false], [[24, 24], false]]) {
+      await shut(banner);
+      for (const t of both ? [chairs, banner] : [chairs]) {
+        await ahead(page, 1200);
+        if (!(await isOpen(page, t.id))) await rowOf(page, t.id).locator('> .task-line > .opens').tap();
+      }
+      const { opened, now, say } = await twice('Done in the options', rowOf(page, chairs.id).locator('> .detail .primary'), [0.5, 0.5], off, 450, [(id) => !document.querySelector(`.task[data-row="${id}"]`), chairs.id]);
+      assert.equal(now, opened, `nothing opens or closes: ${say}`);
+      await page.waitForTimeout(300);
+      assert.equal(await toastText(page), 'Done. Undo', say);
+      await settle(page);
+      assert.deepEqual(all.map((t) => [t.checked, t.due.date]), all.map((t) => [t === chairs, day(0)]), say);
+      await back(chairs);
+    }
+    assert.ok(under['Done in the options'].includes(`done ${banner.id}`), `the Done of the next one lies there: ${under['Done in the options']}`);
+    assert.ok(under['Done in the options'].some((what) => what.startsWith('toggle')), `and the words of another one: ${under['Done in the options']}`);
+    await shut(banner);
+    // The first row has its Done in the row, and the next one takes its place there.
+    const { say } = await twice('Done in the first row', rowOf(page, hall.id).locator('.lead-actions .primary'), [0.5, 0.5], [0, 0], 450, [(id) => !document.querySelector(`.task[data-row="${id}"]`), hall.id]);
+    await settle(page);
+    assert.deepEqual([hall.checked, ...all.slice(1).map((t) => t.checked)], [true, false, false, false, false, false], say);
+    if (under['Done in the first row'][0] === `done ${chairs.id}`) nextDone += 1;
+    // A second later it counts again.
+    await ahead(page, 1200);
+    await rowOf(page, chairs.id).locator('.lead-actions .primary').tap();
+    await settle(page);
+    assert.equal(chairs.checked, true);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+  assert.ok(nextDone >= 2, `after Done in the first row the Done of the next one lies there: at ${nextDone} of 3 sizes`);
+});
+
+test('with a keyboard and a reader the words are the one button that opens a task, and Done is the next step from there', async () => {
+  const api = fakeSheet();
+  const [hall, chairs] = ['Book the hall', 'Order the chairs'].map((n, i) => api.add(n, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - i * 10 } }));
+  const { ctx, page, errors } = await open(api, { mode: 'work' });
+  // The mark is neither named nor reached. What opens the task says its name, and whether it is open.
+  const row = rowOf(page, chairs.id);
+  assert.deepEqual(await row.locator('.opens').evaluate((el) => [el.getAttribute('aria-hidden'), el.tabIndex]), ['true', -1]);
+  assert.equal(await row.getByRole('button').count(), 1);
+  assert.equal(await row.getByRole('button', { name: 'Order the chairs', expanded: false }).count(), 1);
+  const on = () => page.evaluate(() => [document.activeElement.innerText, document.activeElement.dataset.act, document.activeElement.dataset.id]);
+  await page.locator('.lead-actions button').last().focus();
+  await page.keyboard.press('Tab');
+  assert.deepEqual(await on(), ['Order the chairs', 'toggle', chairs.id], 'from the first row straight to the words of the second');
+  await page.keyboard.press('Enter');
+  assert.equal(await row.getByRole('button', { name: 'Order the chairs', expanded: true }).count(), 1);
+  assert.deepEqual(await on(), ['Order the chairs', 'toggle', chairs.id], 'the keyboard is still there');
+  await page.keyboard.press('Tab');
+  assert.deepEqual(await on(), ['Done', 'done', chairs.id]);
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Space');
+  assert.deepEqual([await isOpen(page, chairs.id), await on()], [false, ['Order the chairs', 'toggle', chairs.id]], 'and closed the same way');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter'); // keys one right after the other: none of them is taken for a second tap
+  await settle(page);
+  assert.deepEqual([chairs.checked, hall.checked], [true, false]);
   assert.deepEqual(errors, []);
   await ctx.close();
 });

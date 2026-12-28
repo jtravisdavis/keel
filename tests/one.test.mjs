@@ -93,7 +93,7 @@ test('a smaller step stands in for the real one today, and only there', () => {
 // Raise it here together with sw.js at each release.
 test('the service worker has the name of this release', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /^const VERSION = 'lam-gi-v19';$/m);
+  assert.match(sw, /^const VERSION = 'lam-gi-v20';$/m);
 });
 
 test('every file of the app is kept on the phone for when it is offline', () => {

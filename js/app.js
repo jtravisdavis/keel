@@ -245,6 +245,7 @@ const actions = {
       const alone = ui.view === 'one';
       const snap = store.close(id);
       if (!snap) return;
+      ui.open.delete(id); // a repeating task can stay in the list, and its Done is not to lie under the finger again
       bump('done');
       saveMemory(afterDone(before, row, top));
       if (!last && top === row) ui.card = null;
@@ -691,7 +692,14 @@ function handedTag(row) {
   return words ? `<span class="with-claude"><span class="claude-mark" aria-hidden="true"></span>${words}</span>` : '';
 }
 
-function detail(row) {
+// The words of a task in a list: a tap opens its options, and another one closes them.
+const titleButton = (row) => `<button class="title" data-act="toggle" data-near data-id="${esc(row.id)}" aria-expanded="${ui.open.has(row.id)}">${inline(row.content)}</button>`;
+// The mark beside them does the same and nothing else: a first tap on a row never finishes the task. For a reader and
+// the Tab key the words are that button already, so the mark is hidden from both.
+const openMark = (row) => `<button class="opens" data-act="toggle" data-near data-id="${esc(row.id)}" tabindex="-1" aria-hidden="true"></button>`;
+
+// finish: with Done as the first choice. The first row on Now has that button in the row itself.
+function detail(row, { finish = true } = {}) {
   const kids = row.children.map((id) => model.rows.get(id)).filter(Boolean);
   const plan = row.handed === 'plan' ? planLink(row) : '';
   return `
@@ -701,6 +709,7 @@ function detail(row) {
       ${row.step && !kids.length ? `<p class="start-with">Start with: ${esc(row.step)} <button class="link" data-act="sheet-step" data-id="${esc(row.id)}" aria-label="Change the first step">Change</button></p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span>${handedTag(k)}${k.handed || k.handedLink ? `<button class="link" data-act="take-back" data-near data-id="${esc(k.id)}" aria-label="Take ${esc(k.content)} back from Claude">Take it back</button>` : ''}</li>`).join('')}</ul>` : ''}
       <div class="choices">
+        ${finish ? `<button class="primary" data-act="done" data-near data-own data-id="${esc(row.id)}">Done</button>` : ''}
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
         <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
         <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
@@ -727,18 +736,41 @@ function taskRow(row, { reason = true, showDay = false, number = null, lead = fa
     <li class="task${lead ? ' lead' : ''}${open ? ' is-open' : ''}" data-row="${esc(row.id)}">
       <div class="task-line">
         ${number ? `<span class="rank" aria-hidden="true">${number}</span>` : ''}
-        <button class="check" data-act="done" data-id="${esc(row.id)}" aria-label="Finish ${esc(row.content)}"></button>
+        ${openMark(row)}
         <div class="task-body">
-          <button class="title" data-act="toggle" data-id="${esc(row.id)}" aria-expanded="${open}">${inline(row.content)}</button>
+          ${titleButton(row)}
           ${reason ? `<p class="reason${row.why ? ' from-claude' : ''}">${esc(row.reason)}</p>` : ''}
           <p class="meta">${areaTag(row, model.mode)}${metaBits(row, { showDay })}${bundleTag(row)}${handedTag(row)}</p>
           ${claudeLine(row)}
-          ${lead ? `<div class="lead-actions"><button class="primary" data-act="done" data-id="${esc(row.id)}">Done</button><button data-act="sheet-later" data-id="${esc(row.id)}">Not now</button></div>` : ''}
+          ${lead ? `<div class="lead-actions"><button class="primary" data-act="done" data-near data-id="${esc(row.id)}">Done</button><button data-act="sheet-later" data-id="${esc(row.id)}">Not now</button></div>` : ''}
         </div>
       </div>
-      ${open ? detail(row) : ''}
+      ${open ? detail(row, { finish: !lead }) : ''}
       ${mates(row, (m) => taskRow(m))}
     </li>`;
+}
+
+// Opens or closes the options of a task. The row that was tapped stays where it is on the screen. The page would move
+// it in two cases: in the Ledger the same task can stand higher up as well and opens there too, and a page that gets
+// shorter than where it is scrolled to is pulled down by the browser.
+function toggleRow(el, id, byKey) {
+  const all = () => [...document.querySelectorAll(`[data-row="${CSS.escape(id)}"]`)];
+  const which = all().indexOf(el.closest('[data-row]'));
+  const top = all()[which].getBoundingClientRect().top;
+  if (ui.open.has(id)) ui.open.delete(id);
+  else ui.open.add(id);
+  render();
+  const row = all()[which];
+  if (!row) return;
+  const off = () => row.getBoundingClientRect().top - top;
+  if (off()) window.scrollBy(0, off());
+  if (off() >= 1) {
+    $('#app').style.paddingBottom = `${Math.ceil(off())}px`; // until the page is drawn again
+    window.scrollBy(0, off());
+  }
+  if ($('.lead .title')) $('.lead .title').style.animation = 'none'; // it has come in already
+  // On a keyboard the next Tab goes on from here, into the options.
+  if (byKey) row.querySelector('.title').focus({ preventScroll: true });
 }
 
 // ---------- views ----------
@@ -837,9 +869,9 @@ function deepRow(r) {
   return `
     <li class="task deep-row${ui.open.has(r.id) ? ' is-open' : ''}" data-row="${esc(r.id)}">
       <div class="task-line">
-        <button class="check" data-act="done" data-id="${esc(r.id)}" aria-label="Finish ${esc(r.content)}"></button>
+        ${openMark(r)}
         <div class="task-body">
-          <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+          ${titleButton(r)}
           <p class="meta">${areaTag(r, model.mode)}<span>${r.minutes ? formatMinutes(r.minutes) : 'No length set'}</span>${blocked ? `<span>Blocked at ${r.time}</span>` : r.day > model.today ? `<span>${esc(relativeDay(r.day, model.today))}${r.time ? ` ${r.time}` : ''}</span>` : r.rolled ? `<span>Carried from ${esc(relativeDay(r.day, model.today))}</span>` : ''}${r.deadline ? `<span class="deadline">Deadline ${esc(relativeDay(r.deadline, model.today))}</span>` : ''}${bundleTag(r)}${handedTag(r)}</p>
           ${claudeLine(r)}
         </div>
@@ -864,7 +896,7 @@ function viewWaiting() {
         <div class="task-line">
           <div class="task-body">
             ${who ? `<p class="who">${esc(who.charAt(0).toUpperCase() + who.slice(1))}</p>` : ''}
-            <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+            ${titleButton(r)}
             <p class="meta">${areaTag(r, model.mode)}${since ? `<span>Since ${esc(since)}</span>` : ''}<span>${r.nudgeDue ? 'Check today' : `Check ${esc(relativeDay(r.day, model.today))}`}</span>${handedTag(r)}</p>
             <div class="choices">
               <button data-act="done" data-id="${esc(r.id)}">They replied</button>
@@ -918,7 +950,7 @@ function aheadRow(r) {
       <div class="task-line">
         <span class="when">${esc(diffDays(r.day, model.today) <= 7 ? weekdayName(r.day).slice(0, 3) : shortDate(r.day))}</span>
         <div class="task-body">
-          <button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button>
+          ${titleButton(r)}
           <p class="meta">${areaTag(r, model.mode)}${r.deep ? '<span>Deep work</span>' : ''}${metaBits(r)}${bundleTag(r)}${handedTag(r)}</p>
         </div>
       </div>
@@ -1006,7 +1038,7 @@ function viewLedger() {
       <div class="choices"><button data-act="sweep" data-kind="area">Confirm them one by one</button></div></section>` : ''}
 
     ${a.oldest.length ? `<section><h3>Longest untouched</h3>
-      <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body"><button class="title" data-act="toggle" data-id="${esc(r.id)}" aria-expanded="${ui.open.has(r.id)}">${inline(r.content)}</button><p class="meta"><span>${esc(dayMeaning(r, model.today))}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
+      <ul class="plain">${a.oldest.map((r) => `<li class="task" data-row="${esc(r.id)}"><div class="task-line"><span class="when">${esc(shortDate(dayString(new Date(r.updatedAt))))}</span><div class="task-body">${titleButton(r)}<p class="meta"><span>${esc(dayMeaning(r, model.today))}</span></p></div></div>${ui.open.has(r.id) ? detail(r) : ''}</li>`).join('')}</ul></section>` : ''}
 
     <section><h3>Find anything</h3>
       <div class="with-say"><input class="field" type="search" id="search" data-hold placeholder="Search every open task" value="${esc(ui.search)}" autocomplete="off">${talkButton('search', 'search')}</div>
@@ -2976,6 +3008,7 @@ function render({ background = false } = {}) {
   // swallow a tap, move the scroll or close something that was open.
   if (background && drawn && drawn.html === html && drawn.over === over) return;
   drawn = { html, over };
+  app.style.paddingBottom = ''; // see toggleRow
   if (ui.view !== 'home') app.innerHTML = html;
   if ($('#capture')) $('#capture').value = ui.addDraft;
   if (keep) {
@@ -3095,7 +3128,11 @@ document.addEventListener('touchcancel', dropSwipe);
 // there now is something else than what was tapped. A tap anywhere else counts at once, and so does the same button
 // again. This is the one place for it, for whatever changed the page and however: nothing has to report that it did.
 // On the lists it is the same for the sheets that ask who takes it, and for the buttons that are marked data-near:
-// handing a task over or passing it on takes its row away, and the next row comes up under the finger.
+// handing a task over or passing it on takes its row away, and the next row comes up under the finger. So does Done, and
+// opening a row brings its options up close to the words.
+// Done in those options is marked data-own as well: it takes a tap of its own. Whatever button was tapped before, close
+// by and within that second, and brought it there (the last step ticked above it, Undo in a message that lay on it),
+// the second half of that tap does not finish the task.
 // A key is not a tap (it has no count in detail).
 const TAP_AGAIN = 1000;
 const TAP_NEAR = 40; // px. A finger does not come down twice on the same point, and the next button is further off than this
@@ -3114,7 +3151,7 @@ document.addEventListener('click', (e) => {
   const again = tapped && sameSpot(e);
   const at = touchedAt(e);
   finger = null;
-  if (again && does && does !== tapped.does && (tapped.near || ui.view === 'one')) {
+  if (again && does && does !== tapped.does && (tapped.near || ui.view === 'one' || (tapped.does && 'own' in el.dataset))) {
     e.preventDefault(); // a link is not followed and a form is not sent
     e.stopImmediatePropagation();
     return;
@@ -3442,9 +3479,7 @@ document.addEventListener('click', (e) => {
       setMode(el.dataset.mode);
       break;
     case 'toggle':
-      if (ui.open.has(id)) ui.open.delete(id);
-      else ui.open.add(id);
-      render();
+      toggleRow(el, id, !e.detail);
       break;
     case 'all':
       ui.allOpen = !ui.allOpen;
