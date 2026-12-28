@@ -54,7 +54,7 @@ export const mayOffer = (use) => use.ignored < IGNORED_MOST;
  * mvNone: closed without a choice after "I'm stuck", which puts nothing aside.
  */
 export const MOVE_ANSWERS = [
-  ['mvClaude', 'handed to Claude'], ['whyBig', 'made smaller'], ['mvFive', 'started with 5 minutes'], ['mvTalk', 'talked through'], ['mvFirst', 'something put first'], ['mvCal', 'put on the calendar'],
+  ['mvClaude', 'handed to Claude'], ['mvPass', 'passed to someone'], ['whyBig', 'made smaller'], ['mvFive', 'started with 5 minutes'], ['mvTalk', 'talked through'], ['mvFirst', 'something put first'], ['mvCal', 'put on the calendar'],
   ['whyWaiting', 'waiting on someone'], ['whyDropped', 'dropped'], ['whySkipped', 'skipped this time'], ['whyDay', 'for another day'], ['whyNotNow', 'just not now'], ['mvNone', 'closed without choosing'],
 ];
 const times = (n) => (n === 1 ? 'once' : `${n} times`);

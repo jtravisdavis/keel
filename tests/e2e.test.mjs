@@ -3188,7 +3188,7 @@ test('"Make it smaller" gives a smaller way in for today, and Done then finishes
   await page.waitForTimeout(450);
   await page.click('[data-act="one-stuck"]');
   await page.waitForSelector('.sheet.moving');
-  assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
+  assert.deepEqual(await whyTexts(page), ['Pass it to someone', 'More ways', 'Not today']);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.sheet'));
   assert.match(await stepText(page), /^Two minutes, then stop: /, '"I’m stuck", closed again, changed nothing');
@@ -3352,7 +3352,7 @@ test('the second "Not now" to the same step brings up "Get it moving", and no ch
   assert.equal(await sheetHead(page), 'Get it moving');
   assert.equal(await page.locator('.toast').count(), 0, 'the Undo of the "Not now" before is gone: it would put that one back under the sheet');
   assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
-  assert.deepEqual(await whyTexts(page), ['Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(await whyTexts(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
   assert.equal(await page.evaluate(() => document.body.dataset.view), 'one', 'the step is still behind it');
   // "Not now" has taken effect by now. The question is an extra on top of it.
@@ -3582,7 +3582,7 @@ test('get it moving: for one second after it comes up nothing in it takes a tap,
   // A double tap is over within half a second. 400 ms is what the app's other sheets wait.
   for (const ms of [0, 400, 999]) {
     await clockAt(ms);
-    await tapAll(['[data-act="move-smaller"]', '[data-act="move-ways"]', '[data-act="move-nottoday"]']);
+    await tapAll(['[data-act="move-pass"]', '[data-act="move-smaller"]', '[data-act="move-ways"]', '[data-act="move-nottoday"]']);
     await untouched('Get it moving', ms);
   }
   await clockAt(1000);
@@ -3707,7 +3707,7 @@ test('get it moving: while it is open, keys and the page behind it do nothing, a
     stops.push(await page.evaluate(() => (document.activeElement.closest('#app') ? 'the page behind' : document.activeElement.innerText || '')));
   }
   assert.equal(stops.includes('the page behind'), false);
-  assert.deepEqual(stops.slice(0, 3), ['Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(stops.slice(0, 4), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   await settle(page);
   assert.deepEqual([rent.checked, rent.due.date], [false, day(0)], 'nothing was done to it');
   assert.equal(api.writes().length, before);
@@ -3728,6 +3728,8 @@ test('get it moving: while it is open, keys and the page behind it do nothing, a
   await page.keyboard.press('Enter');
   await page.waitForSelector('.sheet.moving');
   await quiet(page);
+  await page.keyboard.press('Tab');
+  assert.equal(await focusOn(), 'move-pass');
   await page.keyboard.press('Tab');
   assert.equal(await focusOn(), 'move-smaller');
   await page.keyboard.press('Enter');
@@ -3846,8 +3848,7 @@ test('get it moving: while it is open the step is rewritten or finished on anoth
   await page.click('[data-act="card-rest"]');
   await page.waitForSelector('.sheet.moving');
   await quiet(page);
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Tab');
+  for (let i = 0; i < 3; i += 1) await page.keyboard.press('Tab');
   await elsewhere(page, api, chairs, { step: 'Ask Dana how many are coming' });
   assert.equal(await page.locator('.sheet.moving').count(), 1, 'the question stays');
   assert.equal(await stepText(page), 'Ask Dana how many are coming', 'the page behind it is drawn anew');
@@ -4097,7 +4098,7 @@ test('get it moving: "Make it smaller" makes the step smaller and stays, so it d
   await askNow(page);
   await page.click('[data-act="card-rest"]');
   await page.waitForSelector('.sheet.moving');
-  assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
+  assert.deepEqual(await whyTexts(page), ['Pass it to someone', 'More ways', 'Not today']);
   await settle(page);
   assert.equal(api.writes().length, before, 'nothing on the list changed');
   assert.deepEqual(await whyCounts(page), [2, 1, 0, 0, 0, 0, 1]);
@@ -4336,7 +4337,7 @@ const PICKUP = "localStorage.getItem('keel.pickup') || localStorage.setItem('kee
 // The address a Claude session writes into the list, in the shape the pickup uses.
 const SESSION = 'https://claude.ai/code/session_01AbCdEfGhJkLmNpQrStUv';
 // Everything the device counts about "Get it moving" and handing over, the ones above zero.
-const MOVE_KEYS = ['why', 'mvClaude', 'whyBig', 'mvFive', 'mvTalk', 'mvFirst', 'mvCal', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow', 'mvNone', 'handed', 'tookBack'];
+const MOVE_KEYS = ['why', 'mvClaude', 'mvPass', 'whyBig', 'mvFive', 'mvTalk', 'mvFirst', 'mvCal', 'whyWaiting', 'whyDropped', 'whySkipped', 'whyDay', 'whyNotNow', 'mvNone', 'handed', 'tookBack'];
 const moveCounts = (page) => page.evaluate((keys) => {
   const u = JSON.parse(localStorage.getItem('keel.use')) || {};
   return Object.fromEntries(keys.filter((k) => u[k]).map((k) => [k, u[k]]));
@@ -4482,7 +4483,7 @@ test('"I’m stuck" brings up "Get it moving" and changes nothing by itself: clo
   await page.waitForSelector('.sheet.moving');
   assert.equal(await sheetHead(page), 'Get it moving');
   assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the venue for the spring party');
-  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today'], 'no row for Claude while the switch is off');
+  assert.deepEqual(await sheetRows(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today'], 'no row for Claude while the switch is off');
   assert.doesNotMatch(await page.locator('.sheet').innerText(), /chairs|\d/, 'no other task and no number');
   assert.equal(await inert(page), true);
   assert.deepEqual(await moveCounts(page), { why: 1, mvNone: 1 }, 'until something is chosen it stands as closed without choosing');
@@ -4666,7 +4667,7 @@ test('get it moving: on every sheet a second tap where the button was changes no
     assert.equal(await stepText(page), 'Email the caretaker');
     assert.deepEqual(await twice('[data-act="one-stuck"]'), [], `${size}: nothing that changes the task lies where "I’m stuck" was`);
     assert.equal(await sheetHead(page), 'Get it moving', `${size}: the second half of the double tap did nothing`);
-    assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+    assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
     await unchanged('I’m stuck');
     // "More ways".
     await quiet(page);
@@ -5163,7 +5164,7 @@ test('"Claude, do this": the task is marked in the list for Claude, the page is 
   assert.ok(claudeAi.every((r) => r.frame().page() !== page), 'the app itself asked claude.ai for nothing');
   // "I'm stuck" has no row for Claude while Claude has it.
   await stuck(page);
-  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(await sheetRows(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.sheet'));
 
@@ -5353,7 +5354,7 @@ test('the Ledger has the switch for "Claude, do this", off until it is turned on
   assert.equal(await stepText(page), 'Book the caterer');
   assert.equal(await page.locator('.one-ways').count(), 0);
   await stuck(page);
-  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(await sheetRows(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('.sheet'));
   await page.keyboard.press('Escape');
@@ -5363,7 +5364,7 @@ test('the Ledger has the switch for "Claude, do this", off until it is turned on
   await toLedger(page);
   const box = page.locator('#pickup-box');
   assert.equal(await box.locator('h4').innerText(), 'Claude picks up what I hand over');
-  assert.equal(await box.locator('p').innerText(), 'With this on, a step has the button “Claude, do this”. It only works once the hourly pickup is running in your Claude account.');
+  assert.equal(await box.locator('p').innerText(), 'With this on, tasks have the button “Claude, do this”: under the step, on the first card on Now, and in the options of a task in the lists. It only works once the hourly pickup is running in your Claude account.');
   const sw = box.locator('[data-act="pickup-switch"]');
   assert.deepEqual([await sw.innerText(), await sw.getAttribute('role'), await sw.getAttribute('aria-checked')], ['Off', 'switch', 'false']);
   assert.equal(await sw.evaluate((el) => document.getElementById(el.getAttribute('aria-labelledby')).innerText), 'Claude picks up what I hand over');
@@ -5384,7 +5385,7 @@ test('the Ledger has the switch for "Claude, do this", off until it is turned on
   await askNow(page);
   assert.deepEqual(await waysOnPage(page), ['Claude, do this']);
   await stuck(page);
-  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   await page.click('.sheet [data-act="move-hand"]');
   await page.waitForSelector('#dump');
   assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
@@ -5403,12 +5404,12 @@ test('the Ledger has the switch for "Claude, do this", off until it is turned on
   assert.deepEqual((await lines()).slice(1), ['“Get it moving” came up 2 times on this device: 1 handed to Claude, 1 closed without choosing.', 'Handed to Claude once from this device.']);
   await page.evaluate(() => {
     const u = JSON.parse(localStorage.getItem('keel.use'));
-    localStorage.setItem('keel.use', JSON.stringify({ ...u, why: 78, mvClaude: 1, whyBig: 2, mvFive: 3, mvTalk: 4, mvFirst: 5, mvCal: 6, whyWaiting: 7, whyDropped: 8, whySkipped: 9, whyDay: 10, whyNotNow: 11, mvNone: 12, handed: 13, tookBack: 14 }));
+    localStorage.setItem('keel.use', JSON.stringify({ ...u, why: 91, mvClaude: 1, mvPass: 13, whyBig: 2, mvFive: 3, mvTalk: 4, mvFirst: 5, mvCal: 6, whyWaiting: 7, whyDropped: 8, whySkipped: 9, whyDay: 10, whyNotNow: 11, mvNone: 12, handed: 13, tookBack: 14 }));
   });
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.view === 'ledger' && document.querySelector('#move-line'));
   assert.deepEqual((await lines()).slice(1), [
-    '“Get it moving” came up 78 times on this device: 1 handed to Claude, 2 made smaller, 3 started with 5 minutes, 4 talked through, 5 something put first, 6 put on the calendar, 7 waiting on someone, 8 dropped, 9 skipped this time, 10 for another day, 11 just not now, 12 closed without choosing.',
+    '“Get it moving” came up 91 times on this device: 1 handed to Claude, 13 passed to someone, 2 made smaller, 3 started with 5 minutes, 4 talked through, 5 something put first, 6 put on the calendar, 7 waiting on someone, 8 dropped, 9 skipped this time, 10 for another day, 11 just not now, 12 closed without choosing.',
     'Handed to Claude 13 times from this device, 14 taken back.',
   ]);
   // Off again: the button is gone, and what Claude holds stays as it is.
@@ -5472,7 +5473,7 @@ test('get it moving after a second "Not now": a way that gets the step moving ta
 
   // Claude, do this: handed over, off the page, and not left resting, so that it is their turn at once when a plan is there.
   await again(venue);
-  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
   await page.click('.sheet [data-act="move-hand"]');
   await page.waitForSelector('#dump');
   assert.match(await page.locator('.toast').innerText(), /^Handed to Claude\.\s*Take it back$/);
@@ -6075,6 +6076,1472 @@ test('with letters twice as large the bottom buttons scroll with the page, and n
   }
 });
 
+// ---------- "Claude, do this" on every task, and "Pass it to someone" ----------
+// Everybody here is made up. A number begins with 555 01, an address ends on example.com.
+
+const PEOPLE = [
+  { id: 'p1', name: 'Ms X', how: 'text', to: '+15550100123', at: 50 },
+  { id: 'p2', name: 'Mr Y', how: 'email', to: 'y@example.com', at: 40 },
+];
+const knows = (...people) => `localStorage.getItem('keel.people') || localStorage.setItem('keel.people', ${JSON.stringify(JSON.stringify(people))});`;
+const kept = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('keel.people') || '[]').map(({ name, how, to }) => `${name} | ${how} | ${to}`));
+// Follows no link, and keeps the address each one had when the browser would have opened it.
+const LINKS = `window.links = []; window.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a) return;
+  let stopped = false;
+  e.preventDefault();
+  e.preventDefault = () => { stopped = true; };
+  setTimeout(() => { if (!stopped) window.links.push(a.getAttribute('href')); });
+}, true);`;
+const links = (page) => page.evaluate(() => new Promise((yes) => { setTimeout(() => yes(window.links.splice(0)), 40); }));
+const toastText = (page) => page.locator('.toast').innerText().then((t) => t.replace(/\s+/g, ' ').trim());
+// A task in one of the lists, with its options open.
+const optionsOf = async (page, t, view) => {
+  if (view) {
+    await page.click(`.tab[data-view="${view}"]`);
+    await page.waitForFunction((v) => document.body.dataset.view === v, view);
+  }
+  if (view === 'ledger') await page.fill('#search', t.content);
+  const title = page.locator(`[data-act="toggle"][data-id="${t.id}"]`).last();
+  if (!(await title.count())) await page.click('[data-act="rest"][aria-expanded="false"]'); // "Show 3 more tasks for today"
+  if (await title.getAttribute('aria-expanded') !== 'true') await title.click();
+  await page.waitForSelector(`[data-act="drop"][data-id="${t.id}"]`);
+};
+const option = (page, act, t) => page.locator(`[data-act="${act}"][data-id="${t.id}"]`).last();
+const noSheet = (page) => page.waitForFunction(() => !document.querySelector('.sheet'));
+// The middle of something in a list, once it lies still there. Opening the options of a row moves what is below, and
+// so does the word "Saving", which can have a line of its own in a row and goes when it is saved.
+const still = async (page, selector) => {
+  await page.waitForSelector(selector);
+  return page.evaluate((what) => new Promise((yes) => {
+    let last = '';
+    let same = 0;
+    const look = () => {
+      const el = [...document.querySelectorAll(what)].at(-1);
+      if (el) el.scrollIntoView({ block: 'center' }); // not under the row of tabs
+      const b = el ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+      const at = [b.x + b.width / 2, b.y + b.height / 2];
+      same = el && String(at) === last && !document.querySelector('.saving') ? same + 1 : 0;
+      last = String(at);
+      if (same >= 4) yes(at);
+      else requestAnimationFrame(look);
+    };
+    look();
+  }), selector);
+};
+
+test('"Claude, do this" is in the options of every kind of task, in every list, and they stay in that list', async () => {
+  const api = fakeSheet();
+  const kinds = {
+    today: api.add('Email the caterer', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } }),
+    first: api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } }),
+    repeats: api.add('Water the plants', { day: day(0), labels: ['work'], every: 'every week', at: { ...AT, impact: 15 } }),
+    ahead: api.add('Print the banner', { day: day(5), labels: ['work'], at: AT }),
+    waits: api.add('Hear back about the chairs', { day: day(2), labels: ['work', 'waiting'], at: AT }),
+    thought: api.add('A choir for the party', { day: day(9), labels: ['work', 'thought'], at: AT }),
+    deep: api.add('Write the whole plan', { day: day(0), labels: ['work', 'deep'], minutes: 120, at: { ...AT, impact: 10 } }),
+    whole: api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 12 } }),
+  };
+  const step = api.add('Write the guest list', { parent: kinds.whole.id, order: 1, day: null });
+  const { ctx, page, errors } = await open(api, { mode: 'work', init: PICKUP });
+  await settle(page);
+  const count = (t) => page.locator(`[data-act="hand"][data-id="${t.id}"]`).count();
+  let n = 0;
+  for (const [t, view] of [[kinds.today, 'now'], [kinds.repeats, 'now'], [kinds.whole, 'now'], [kinds.ahead, 'ahead'], [kinds.waits, 'waiting'], [kinds.deep, 'deep'], [kinds.thought, 'ledger'], [step, 'ledger']]) {
+    const name = `${t.content}, in ${view}`;
+    await optionsOf(page, t, view === 'now' ? null : view);
+    const was = rest(api, t);
+    const where = await page.evaluate(() => [document.body.dataset.view, location.hash]);
+    assert.equal(await option(page, 'hand', t).innerText(), 'Claude, do this', name);
+    await page.waitForTimeout(450);
+    await option(page, 'hand', t).click();
+    n += 1;
+    assert.equal(await toastText(page), 'Handed to Claude. Take it back', name);
+    assert.deepEqual(await page.evaluate(() => [document.body.dataset.view, location.hash]), where, `${name}: still in the same list`);
+    assert.equal(await count(t), 0, `${name}: not offered twice`);
+    assert.equal(await page.locator(`[data-act="pass"][data-id="${t.id}"]`).count(), 0, `${name}: what Claude has is not passed to somebody as well`);
+    assert.ok(await page.locator('.meta, li', { hasText: 'Claude has this' }).count() > 0, `${name}: the list says who has it`);
+    await settle(page);
+    assert.deepEqual([t.handed, t.handed_link], ['asked', ''], name);
+    assert.equal(rest(api, t), was, `${name}: nothing else about it changed`);
+    // "Take it back" is in the message and in the options.
+    if (n % 2) await page.click('.toast [data-act="undo"]');
+    else await option(page, 'take-back', t).click();
+    await settle(page);
+    assert.equal(t.handed, '', `${name}: taken back`);
+    assert.deepEqual(await page.evaluate(() => [document.body.dataset.view, location.hash]), where);
+    assert.equal(await count(t) > 0, true, `${name}: offered again`);
+  }
+  assert.deepEqual(await moveCounts(page), { handed: n, tookBack: n }, 'nothing is counted as chosen in "Get it moving"');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Claude, do this" on the first card on Now: they stay on Now, the next one comes up, and "Take it back" brings it back', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], step: 'Email the caretaker', at: { ...AT, impact: 95 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', all: false, init: PICKUP });
+  await settle(page);
+  const step = () => page.locator('.card-step').innerText();
+  assert.equal(await step(), 'Email the caretaker');
+  assert.deepEqual(await page.locator('.card-do > *').allInnerTexts(), ['Done', 'Not now', 'Claude, do this']);
+  await beat(page);
+  await page.click('[data-act="card-hand"]');
+  assert.equal(await toastText(page), 'Handed to Claude. Take it back');
+  assert.equal(await page.evaluate(() => document.body.dataset.view), 'now');
+  assert.equal(await step(), 'Order the chairs');
+  await settle(page);
+  assert.deepEqual([hall.handed, hall.checked, hall.due.date], ['asked', false, day(0)]);
+  await page.click('.toast [data-act="undo"]');
+  assert.equal(await step(), 'Email the caretaker', 'the same one is back on the card');
+  await settle(page);
+  assert.equal(hall.handed, '');
+
+  // Changed on another device since the card was drawn: the tap was for what was on the screen.
+  await beat(page);
+  api.change(hall.id, { step: 'Call the caretaker' });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => document.querySelector('.card-step').innerText === 'Call the caretaker');
+  await page.evaluate(() => document.querySelector('[data-act="card-hand"]').click());
+  await settle(page);
+  assert.equal(await step(), 'Call the caretaker');
+  assert.equal(hall.handed, '', 'in the moment it changes a tap does nothing');
+  // A smaller step was made of it in another window: the tap was for the words on the screen.
+  await beat(page);
+  await page.evaluate(([id, on]) => {
+    const m = JSON.parse(localStorage.getItem('keel.card') || '{}');
+    localStorage.setItem('keel.card', JSON.stringify({ rest: {}, last: [], begun: [], skips: {}, run: 0, ...m, day: on, tiny: { [id]: { text: 'Find the number', of: 'Call the caretaker', times: 1, did: [] } } }));
+  }, [hall.id, day(0)]);
+  await page.click('[data-act="card-hand"]');
+  await settle(page);
+  assert.deepEqual([hall.handed, await step()], ['', 'Find the number'], 'another step than the one on the screen is not handed over');
+  // The switch was turned off in another window: nothing is handed over and the button goes.
+  await page.evaluate(() => localStorage.setItem('keel.pickup', 'false'));
+  await beat(page);
+  await page.click('[data-act="card-hand"]');
+  await page.waitForFunction(() => !document.querySelector('[data-act="card-hand"]'));
+  await settle(page);
+  assert.deepEqual([hall.handed, chairs.handed], ['', '']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with the switch off no list and no card says a word about handing over, and a task the pickup would not find is never offered to it', async () => {
+  const fill = () => {
+    const api = fakeSheet();
+    const odd = api.add('Typed into the sheet by hand', { day: day(0), labels: ['work'], at: { ...AT, impact: 10 }, id: 'my own id' });
+    return { api, odd, hall: api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } }), chairs: api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } }) };
+  };
+  const off = fill();
+  const a = await open(off.api, { mode: 'work', all: false });
+  await settle(a.page);
+  assert.deepEqual(await a.page.locator('.card-do > *').allInnerTexts(), ['Done', 'Not now']);
+  await showAll(a.page);
+  await optionsOf(a.page, off.chairs);
+  assert.equal(await option(a.page, 'pass', off.chairs).innerText(), 'Pass it to someone', 'passing it on needs no switch');
+  assert.equal(await a.page.locator('#main', { hasText: 'Claude' }).count(), 0);
+  // Not even when something else asks for it.
+  await a.page.evaluate((id) => {
+    const b = document.createElement('button');
+    b.dataset.act = 'hand';
+    b.dataset.id = id;
+    document.querySelector('#main').append(b);
+    b.click();
+  }, off.chairs.id);
+  await settle(a.page);
+  assert.deepEqual([off.chairs.handed || '', off.api.writes().length], ['', 0]);
+  assert.deepEqual(a.errors, []);
+  await a.ctx.close();
+
+  const on = fill();
+  const b = await open(on.api, { mode: 'work', init: PICKUP });
+  await settle(b.page);
+  await optionsOf(b.page, on.odd);
+  assert.equal(await b.page.locator('[data-act="hand"][data-id="my own id"]').count(), 0);
+  assert.equal(await option(b.page, 'pass', on.odd).count(), 1, 'it can be passed to somebody all the same');
+  await optionsOf(b.page, on.chairs);
+  assert.equal(await option(b.page, 'hand', on.chairs).count(), 1);
+  assert.deepEqual(b.errors, []);
+  await b.ctx.close();
+
+  // Nor on the card, on the step page and in its sheet, when it is the first in the order.
+  const first = fakeSheet();
+  first.add('Typed into the sheet by hand', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 }, id: 'my own id' });
+  const c = await open(first, { mode: 'work', all: false, init: PICKUP });
+  await settle(c.page);
+  assert.deepEqual(await c.page.locator('.card-do > *').allInnerTexts(), ['Done', 'Not now']);
+  await toHome(c.page);
+  await askNow(c.page);
+  assert.equal(await stepText(c.page), 'Typed into the sheet by hand');
+  assert.deepEqual(await waysOnPage(c.page), []);
+  await stuck(c.page);
+  assert.deepEqual(await sheetRows(c.page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
+  assert.deepEqual(c.errors, []);
+  await c.ctx.close();
+});
+
+test('a step inside a task, handed over from the search: its task waits for it, and the step page speaks of that step', async () => {
+  const api = fakeSheet();
+  const party = api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const list = api.add('Write the guest list', { parent: party.id, order: 1, day: null });
+  api.add('Send the invitations', { parent: party.id, order: 2, day: null });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', all: false, init: PICKUP });
+  await settle(page);
+  await optionsOf(page, list, 'ledger');
+  await option(page, 'hand', list).click();
+  await settle(page);
+  assert.deepEqual([list.handed, party.handed || ''], ['asked', '']);
+  await page.click('.tab[data-view="now"]');
+  await showAll(page);
+  assert.match(await page.locator(`.task:has([data-act="toggle"][data-id="${party.id}"]) .meta`).innerText(), /Next: Write the guest list\s+Claude has this/);
+  await toHome(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Order the chairs', 'the task whose step Claude has is not offered');
+  // Handed over on another device while it is on the page: it stays there, and is not passed to somebody as well.
+  await elsewhere(page, api, chairs, { handed: 'asked' });
+  assert.equal(await stepText(page), 'Order the chairs');
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  await elsewhere(page, api, chairs, { handed: '' });
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  // Its plan is there: the step is back, and the page speaks of that step and not of the task around it.
+  await elsewhere(page, api, list, { handed: 'plan', handed_link: SESSION });
+  await page.reload(); // what was on the page last is kept for a while. This is a new visit
+  await page.waitForSelector('#dump');
+  await settle(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Write the guest list');
+  assert.deepEqual(await waysOnPage(page), ['Claude has a plan', 'Open the plan']);
+  assert.equal(await page.locator('[data-act="one-plan"]').getAttribute('href'), SESSION);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today'], 'what has a plan is not handed over again');
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  await elsewhere(page, api, list, { handed: 'done' });
+  page.on('dialog', (d) => d.accept());
+  await page.waitForTimeout(450);
+  await page.click('[data-act="one-take"]');
+  await settle(page);
+  assert.deepEqual([list.handed, list.handed_link, party.handed || '', chairs.handed || ''], ['', '', '', ''], 'taken back from the step, which is where it stood');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+  // The card on Now goes by the step as well: with a plan there is nothing to hand over.
+  api.change(list.id, { handed: 'plan', handed_link: SESSION });
+  const card = await open(api, { mode: 'work', all: false, init: PICKUP });
+  await settle(card.page);
+  assert.equal(await card.page.locator('.card-step').innerText(), 'Write the guest list');
+  assert.deepEqual(await card.page.locator('.card-do > *').allInnerTexts(), ['Done', 'Not now']);
+  assert.deepEqual(card.errors, []);
+  await card.ctx.close();
+});
+
+test('the same work is not offered twice: a task while Claude has a step in it, and a step while Claude has its task', async () => {
+  const api = fakeSheet();
+  const party = api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const list = api.add('Write the guest list', { parent: party.id, order: 1, day: null });
+  const invite = api.add('Send the invitations', { parent: party.id, order: 2, day: null });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', all: false, init: `${PICKUP}${knows(...PEOPLE)}` });
+  await settle(page);
+  // What the options of a task have of the two, in the search.
+  const has = async (t) => {
+    await optionsOf(page, t, 'ledger');
+    return [await option(page, 'hand', t).count(), await option(page, 'pass', t).count()].join(' ');
+  };
+  const all = async () => [await has(party), await has(list), await has(invite), await has(chairs)];
+  const onNow = async () => {
+    await page.click('.tab[data-view="now"]');
+    await page.waitForSelector('.card');
+    return [await page.locator('.card-step').innerText(), await page.locator('[data-act="card-hand"]').count()];
+  };
+  assert.deepEqual(await all(), ['1 1', '1 1', '1 1', '1 1']);
+  assert.deepEqual(await onNow(), ['Write the guest list', 1]);
+
+  // Claude has the step after the one that comes next. The task cannot go to Claude or to somebody as a whole, on the
+  // card, on the page of the step or in its sheet. The step that is there is other work, and can be passed on.
+  await elsewhere(page, api, invite, { handed: 'has', handed_link: SESSION });
+  assert.deepEqual(await all(), ['0 0', '1 1', '0 0', '1 1']);
+  assert.deepEqual(await onNow(), ['Write the guest list', 0]);
+  await showAll(page);
+  await optionsOf(page, party);
+  assert.deepEqual([await option(page, 'hand', party).count(), await option(page, 'pass', party).count()], [0, 0], 'in the list as in the search');
+  await toHome(page);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Write the guest list');
+  assert.deepEqual(await waysOnPage(page), []);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  // Then Claude gets the task itself, on another device: now nothing of it is offered.
+  await elsewhere(page, api, party, { handed: 'asked', updated_at: new Date().toISOString() });
+  assert.equal(await stepText(page), 'Write the guest list');
+  assert.deepEqual(await waysOnPage(page), ['Claude has this', 'Take it back']);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Make it smaller', 'More ways', 'Not today']);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  await page.waitForTimeout(450);
+  await toLedger(page);
+  await elsewhere(page, api, invite, { handed: '', handed_link: '' });
+  assert.deepEqual(await all(), ['0 0', '0 0', '0 0', '1 1']);
+
+  // Taken back here, and before Undo is tapped a step of it was handed over elsewhere: Undo does not hand it over again.
+  await optionsOf(page, party, 'ledger');
+  await quiet(page);
+  await option(page, 'take-back', party).click();
+  await settle(page);
+  assert.equal(await toastText(page), 'Taken back. Undo');
+  await elsewhere(page, api, list, { handed: 'asked' });
+  await quiet(page);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([party.handed, list.handed], ['', 'asked']);
+  // With a plan it is their turn, and the task as a whole can go to somebody.
+  await elsewhere(page, api, list, { handed: 'plan', handed_link: SESSION });
+  assert.deepEqual(await all(), ['1 1', '0 1', '1 1', '1 1']);
+  // While the settings are being filled in the page is not drawn, so the button is still there. What has come in counts.
+  await optionsOf(page, party, 'ledger');
+  await page.locator('#settings-form input').first().focus();
+  await elsewhere(page, api, invite, { handed: 'asked' });
+  assert.equal(await option(page, 'hand', party).count(), 1);
+  await quiet(page);
+  await page.evaluate((id) => document.querySelector(`[data-act="hand"][data-id="${id}"]`).click(), party.id); // the cursor stays where it is, as on an iPhone
+  await settle(page);
+  assert.equal(party.handed, '');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Pass it to someone": the form for the first one, the message with the words of the task, and it waits on them; Undo puts every cell back', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the "big" hall & stage', { day: day(0), labels: ['work'], step: 'Email the caretaker', description: 'Their own words.\nTwo lines.', at: { ...AT, impact: 95 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: `${PICKUP}${LINKS}` });
+  await settle(page);
+  const was = rest(api, hall);
+  const before = api.writes().length;
+  await askNow(page);
+  await stuck(page);
+  assert.deepEqual(await sheetRows(page), ['Claude, do this', 'Pass it to someone', 'Make it smaller', 'More ways', 'Not today']);
+  await page.click('.sheet [data-act="move-pass"]');
+  assert.equal(await sheetHead(page), 'Who takes it?');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the "big" hall & stage', 'these words go into the message');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'person-name', 'nobody is saved yet, so it is the form at once');
+  // The second half of a double tap, and then a tap with nothing filled in.
+  await page.click('#person-go');
+  assert.equal(await page.locator('#person-error').innerText(), '');
+  await quiet(page);
+  await page.click('#person-go');
+  assert.equal(await page.locator('#person-error').innerText(), 'Write a name first.');
+  await page.fill('#person-name', 'Ms X');
+  await page.press('#person-name', 'Enter');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'person-to', 'Enter goes on to the number');
+  await page.fill('#person-to', '12 34');
+  await page.press('#person-to', 'Enter');
+  assert.equal(await page.locator('#person-error').innerText(), 'That number is too short.');
+  await page.fill('#person-to', '555 0100 / 555 0101');
+  await page.press('#person-to', 'Enter');
+  assert.equal(await page.locator('#person-error').innerText(), 'Write one number only.');
+  // The box asks for what the way needs.
+  await page.click('.sheet label:has-text("WhatsApp")');
+  assert.equal(await page.locator('#person-error').innerText(), '');
+  assert.equal(await page.locator('#person-to').getAttribute('placeholder'), 'Number, like +1 555 0100');
+  await page.fill('#person-to', '555 010 0123');
+  await page.click('#person-go');
+  assert.equal(await page.locator('#person-error').innerText(), 'WhatsApp needs the country code in front, like +1 or +44.');
+  await page.click('.sheet label:has-text("Email")');
+  assert.deepEqual([await page.locator('#person-to').getAttribute('placeholder'), await page.locator('#person-to').getAttribute('inputmode')], ['Email address', 'email']);
+  await page.click('.sheet label:has-text("Text")');
+  assert.deepEqual([await links(page), await kept(page), api.writes().length - before], [[], [], 0], 'nothing was opened, kept or saved so far');
+
+  await page.fill('#person-to', '+1 (555) 010-0123');
+  await page.press('#person-to', 'Enter');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await links(page), [`sms:+15550100123?&body=${encodeURIComponent('Book the "big" hall & stage')}`]);
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  assert.deepEqual(await kept(page), ['Ms X | text | +15550100123']);
+  await settle(page);
+  assert.deepEqual([hall.labels, hall.due.date, hall.fixed, hall.checked, hall.handed || ''], [['work', 'waiting'], day(3), false, false, ''], 'as after "I am waiting on someone for this"');
+  assert.equal(hall.description, `Their own words.\nTwo lines.\n\nPassed to Ms X on ${day(0)}`);
+  assert.deepEqual([hall.content, hall.step], ['Book the "big" hall & stage', 'Email the caretaker']);
+  assert.deepEqual(await moveCounts(page), { why: 1, mvPass: 1 });
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, hall), was, 'every cell is as it was');
+  assert.deepEqual(await kept(page), ['Ms X | text | +15550100123'], 'the person stays: only the passing on was taken back');
+
+  // The next time the name is there: two taps.
+  await page.waitForTimeout(450);
+  await askNow(page);
+  await stuck(page);
+  await page.click('.sheet [data-act="move-pass"]');
+  await quiet(page);
+  assert.deepEqual(await sheetRows(page), ['Ms X / Text', 'Someone else']);
+  await page.click('.sheet [data-act="pass-to"]');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await links(page), [`sms:+15550100123?&body=${encodeURIComponent('Book the "big" hall & stage')}`]);
+  await settle(page);
+  // The lists say who has it. It comes back in three days, when nothing arrives.
+  await page.click('.home-list');
+  await page.waitForSelector('.tabs');
+  await page.click('.tab[data-view="waiting"]');
+  assert.equal(await page.locator('.wait .who').innerText(), 'Ms X');
+  assert.match(await page.locator('.wait .meta').innerText(), /Since [A-Z][a-z]{2} \d+/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('nothing about a person leaves the device but the name in the notes: not to the list, not to the settings, not to Claude', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const claude = fakeClaude();
+  const { ctx, page, errors } = await open(api, { mode: 'work', claude, init: `${LINKS}${withKey()}` });
+  const sent = [];
+  page.on('request', (r) => sent.push(`${r.url()} ${JSON.stringify(r.headers())} ${r.postData() || ''}`));
+  await settle(page);
+  for (const [name, way, to] of [['Ms X', 'Text', '555 010 0123'], ['Mr Y', 'Email', 'y.last@example.com']]) {
+    await optionsOf(page, hall, name === 'Ms X' ? null : 'waiting');
+    await option(page, 'pass', hall).click();
+    await quiet(page);
+    if (await page.locator('.sheet [data-act="pass-else"]').count()) {
+      await page.click('.sheet [data-act="pass-else"]');
+      await quiet(page);
+    }
+    await page.fill('#person-name', name);
+    await page.click(`.sheet label:has-text("${way}")`);
+    await page.fill('#person-to', to);
+    await page.click('#person-go');
+    await noSheet(page);
+    await settle(page);
+  }
+  // Something for Claude to read, and settings to save, so that everything that is sent has been sent.
+  await page.fill('#capture', 'Ask about the stage');
+  await page.press('#capture', 'Enter');
+  await settle(page);
+  await page.click('.tab[data-view="ledger"]');
+  await page.click('#settings-form button[type="submit"]');
+  await settle(page);
+  assert.ok(claude.requests.length > 0 && api.writes().length > 2);
+  const secret = /555\D{0,3}010\D{0,3}0123|5550100123|y\.last|keel\.people/;
+  assert.ok(sent.length > 5 && !sent.some((s) => secret.test(s) || secret.test(decodeURIComponent(s.replace(/%(?![0-9a-f]{2})/gi, '%25')))), 'in no request');
+  for (const [name, file] of api.files) assert.doesNotMatch(file.text, secret, name);
+  assert.doesNotMatch(JSON.stringify(claude.requests), secret);
+  // On the device they stand in one place, apart from the changes that wait to be sent.
+  const where = await page.evaluate(() => Object.keys(localStorage).filter((k) => /5550100123|y\.last/.test(localStorage.getItem(k))));
+  assert.deepEqual(where, ['keel.people']);
+  assert.match(hall.description, /^Passed to Ms X on \S+\n\nPassed to Mr Y on \S+$/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('"Pass it to someone" from the options in the lists: the row waits on them, and they stay in the list they were in', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 20 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const banner = api.add('Print the banner', { day: day(5), fixed: true, labels: ['work'], at: AT });
+  const party = api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 30 } });
+  const list = api.add('Write the guest list', { parent: party.id, order: 1, day: null });
+  api.add('Send the invitations', { parent: party.id, order: 2, day: null });
+  const { ctx, page, errors } = await open(api, { mode: 'work', init: `${LINKS}${knows(...PEOPLE, { id: 'p3', name: 'Ms Z', how: 'whatsapp', to: '+15550100124', at: 60 })}` });
+  await settle(page);
+  const passOn = async (t, view, name) => {
+    const was = rest(api, t);
+    await optionsOf(page, t, view);
+    const here = await page.evaluate(() => document.body.dataset.view);
+    await option(page, 'pass', t).click();
+    assert.equal(await inert(page), true);
+    await quiet(page);
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), t.content);
+    await page.click(`.sheet .to:has-text("${name}")`);
+    await noSheet(page);
+    assert.equal(await toastText(page), `Passed to ${name}. Undo`);
+    assert.equal(await page.evaluate(() => document.body.dataset.view), here);
+    assert.equal(await inert(page), false);
+    await settle(page);
+    assert.deepEqual([t.labels.includes('waiting'), t.due.date, t.fixed, t.description], [true, day(3), false, `Passed to ${name} on ${day(0)}`], t.content);
+    return was;
+  };
+  // Closed again, nothing has happened, and the keyboard is back where it was.
+  await optionsOf(page, hall);
+  await option(page, 'pass', hall).click();
+  await quiet(page);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  assert.equal(await page.evaluate(() => `${document.activeElement.dataset.act} ${document.activeElement.dataset.id}`), `pass ${hall.id}`);
+  assert.equal(api.writes().length, 0);
+
+  // In its first second no name takes a tap, wherever it lies.
+  await option(page, 'pass', hall).click();
+  await page.evaluate(() => document.querySelectorAll('.sheet .to').forEach((a) => a.click()));
+  assert.deepEqual([await sheetHead(page), await links(page), await page.locator('.toast').count()], ['Who takes it?', [], 0]);
+  await quiet(page);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+
+  // Mail: the title is the subject, and there is nothing more to say.
+  let was = await passOn(hall, null, 'Mr Y');
+  assert.deepEqual(await links(page), ['mailto:y@example.com?subject=Book%20the%20hall']);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, hall), was);
+  // A day of their own is given back as their own.
+  was = await passOn(banner, 'ahead', 'Ms Z');
+  assert.deepEqual(await links(page), ['https://wa.me/15550100124?text=Print%20the%20banner']);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, banner), was);
+  assert.equal(banner.fixed, true);
+  // One step out of a bigger task, found in the search: that step waits, and the rest of the task goes on.
+  was = await passOn(list, 'ledger', 'Mr Y');
+  assert.deepEqual(await links(page), ['mailto:y@example.com?subject=Write%20the%20guest%20list']);
+  assert.deepEqual([party.labels, party.due.date, party.description || ''], [['work'], day(0), '']);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, list), was);
+  // The task itself with all its steps: its own title goes out, and not that of the step it is on.
+  was = await passOn(party, 'now', 'Ms X');
+  assert.deepEqual(await links(page), ['sms:+15550100123?&body=Plan%20the%20party']);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, party), was);
+  // Nothing of this was asked in "Get it moving", so nothing is counted for it.
+  assert.deepEqual(await moveCounts(page), {});
+  // Used last, first in the list.
+  await optionsOf(page, hall, 'ledger');
+  await option(page, 'pass', hall).click();
+  assert.deepEqual(await sheetRows(page), ['Ms X / Text', 'Mr Y / Email', 'Ms Z / WhatsApp', 'Someone else']);
+  await quiet(page);
+  await page.click('.sheet .to:has-text("Ms Z")');
+  await noSheet(page);
+  await settle(page);
+  // Somebody new is reached the way the last one was, until they tap another.
+  await optionsOf(page, party, 'ledger');
+  await option(page, 'pass', party).click();
+  await quiet(page);
+  await page.click('.sheet [data-act="pass-else"]');
+  assert.equal(await page.locator('.sheet input:checked').getAttribute('value'), 'whatsapp');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('WhatsApp opens beside the app with the words filled in, and the app itself asks it for nothing', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', view: 'home' });
+  const seen = await standIn(ctx, 'wa.me');
+  await settle(page);
+  // Out of the form, where the address of the button is only known when it is tapped.
+  await askNow(page);
+  await stuck(page);
+  await page.click('.sheet [data-act="move-pass"]');
+  await quiet(page);
+  await page.fill('#person-name', 'Ms Z');
+  await page.click('.sheet label:has-text("WhatsApp")');
+  await page.fill('#person-to', '+1 555 010 0124');
+  const [tab] = await Promise.all([ctx.waitForEvent('page'), page.click('#person-go')]);
+  await tab.waitForLoadState();
+  assert.equal(tab.url(), 'https://wa.me/15550100124?text=Book%20the%20hall');
+  assert.equal(await tab.evaluate(() => window.opener), null);
+  assert.ok(seen.every((r) => r.frame().page() !== page && !r.headers().referer));
+  await tab.close();
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.equal(hall.description, `Passed to Ms Z on ${day(0)}`);
+  // And out of the list of names, the next time.
+  await page.waitForTimeout(450);
+  await askNow(page);
+  await stuck(page);
+  await page.click('.sheet [data-act="move-pass"]');
+  await quiet(page);
+  const [next] = await Promise.all([ctx.waitForEvent('page'), page.click('.sheet .to')]);
+  await next.waitForLoadState();
+  assert.equal(next.url(), 'https://wa.me/15550100124?text=Order%20the%20chairs');
+  await next.close();
+  await page.waitForSelector('#dump');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('four names at most, then "Someone else" with the others, and then somebody new; a name is never read as a part of the page', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the <b>hall</b> "now"', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const nasty = 'Y "<img src=x onerror=bad=1>" & \'Z\'';
+  const many = [...['A', 'B', 'C'].map((n, i) => ({ id: `m${i}`, name: `Ms ${n}`, how: 'text', to: `+1555010012${i}`, at: 90 - i })), { id: '"><b>', name: nasty, how: 'text', to: '+15550100129', at: 80 },
+    { id: 'e1', name: 'Ms D', how: 'text', to: '+15550100130', at: 70 }, { id: 'e2', name: 'Ms D', how: 'text', to: '+15550100131', at: 60 }, { id: 'broken', name: 'No number', how: 'text', to: 'javascript:window.bad=1', at: 99 }];
+  const { ctx, page, errors } = await open(api, { mode: 'work', init: `${LINKS}${knows(...many)}` });
+  await settle(page);
+  await optionsOf(page, hall);
+  await option(page, 'pass', hall).click();
+  await quiet(page);
+  assert.deepEqual(await sheetRows(page), ['Ms A / Text', 'Ms B / Text', 'Ms C / Text', `${nasty} / Text`, 'Someone else']);
+  await page.click('.sheet [data-act="pass-else"]');
+  await quiet(page);
+  assert.deepEqual(await sheetRows(page), ['Ms D / Text, +15550100130', 'Ms D / Text, +15550100131', 'Someone new'], 'two with the same name are told apart');
+  await page.click('.sheet [data-act="pass-else"]');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'person-name');
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  await option(page, 'pass', hall).click();
+  await quiet(page);
+  await page.click('.sheet .to >> nth=3');
+  await noSheet(page);
+  assert.deepEqual(await links(page), [`sms:+15550100129?&body=${encodeURIComponent('Book the <b>hall</b> "now"')}`]);
+  assert.equal(await toastText(page), `Passed to ${nasty}. Undo`);
+  await settle(page);
+  assert.equal(hall.description, `Passed to ${nasty} on ${day(0)}`);
+  await page.click('.tab[data-view="waiting"]');
+  assert.equal(await page.locator('.wait .who').innerText(), nasty);
+  await page.click('.tab[data-view="ledger"]');
+  assert.equal(await page.locator('#people-box li span').first().innerText().then((t) => t.split('\n')[0]), nasty);
+  await page.fill('#search', 'hall');
+  await page.waitForSelector(`.task [data-act="toggle"][data-id="${hall.id}"]`);
+  assert.ok((await page.locator(`.task:has([data-act="toggle"][data-id="${hall.id}"]) .meta`).last().innerText()).includes(`Waiting on ${nasty}`));
+  assert.equal(await page.locator('#app img').count(), 0);
+  await page.fill('#search', '');
+  // Changed and removed by an id that holds the same signs.
+  await page.locator('#people-box [data-act="person-edit"]').first().click();
+  assert.equal(await page.inputValue('#person-name'), nasty);
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'person-edit');
+  assert.deepEqual([await page.locator('#app img, #overlay img, #toast img').count(), await page.evaluate(() => window.bad)], [0, undefined]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('one step of a bigger task on the step page: only that step waits, and the next one is there to do', async () => {
+  const api = fakeSheet();
+  const party = api.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const list = api.add('Write the guest list', { parent: party.id, order: 1, day: null });
+  const invite = api.add('Send the invitations', { parent: party.id, order: 2, day: null });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: `${LINKS}${knows(...PEOPLE)}` });
+  await settle(page);
+  const was = [rest(api, party), rest(api, list), rest(api, invite)];
+  const pass = async () => {
+    await page.click('.sheet [data-act="move-pass"]');
+    await quiet(page);
+    assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Write the guest list');
+    // The task it is part of can be the very thing this person should not hear of: a party for them.
+    assert.equal(await page.evaluate(() => /party/i.test(decodeURIComponent(document.querySelector('.sheet').innerHTML))), false);
+    await page.click('.sheet .to:has-text("Mr Y")');
+    await page.waitForSelector('#dump');
+    assert.deepEqual(await links(page), ['mailto:y@example.com?subject=Write%20the%20guest%20list']);
+    await settle(page);
+  };
+  await askNow(page);
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('#dump');
+  await awake(page, party.id);
+  await quiet(page);
+  // After a second "Not now" its task rests. Passed on, the rest of it can go on at once.
+  await askNow(page);
+  assert.equal(await stepText(page), 'Write the guest list');
+  await page.click('[data-act="card-rest"]');
+  await page.waitForSelector('.sheet.moving');
+  assert.equal(await resting(page, party.id), true);
+  await quiet(page);
+  await pass();
+  assert.deepEqual([list.labels.includes('waiting'), list.due.date, list.description], [true, day(3), `Passed to Mr Y on ${day(0)}`]);
+  assert.deepEqual([rest(api, party), rest(api, invite)], [was[0], was[2]], 'nothing else in it changed');
+  assert.equal(await resting(page, party.id), false);
+  await page.waitForTimeout(450);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Send the invitations');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await moveCounts(page), { why: 1, mvPass: 1 });
+  // Passed on as the last step that was left, and taken back.
+  await elsewhere(page, api, list, JSON.parse(was[1]));
+  await askNow(page);
+  await stuck(page);
+  await pass();
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([rest(api, party), rest(api, list), rest(api, invite)], was, 'every cell of all three');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // The whole task after a second "Not now": Undo takes back the passing on, and it still rests, as with "I am waiting on someone for this".
+  const other = fakeSheet();
+  const hall = other.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const b = await open(other, { view: 'home', mode: 'work', init: `${LINKS}${knows(...PEOPLE)}` });
+  await settle(b.page);
+  await askNow(b.page);
+  await b.page.click('[data-act="card-rest"]');
+  await b.page.waitForSelector('#dump');
+  await awake(b.page, hall.id);
+  await quiet(b.page);
+  await askNow(b.page);
+  await b.page.click('[data-act="card-rest"]');
+  await b.page.waitForSelector('.sheet.moving');
+  await quiet(b.page);
+  await b.page.click('.sheet [data-act="move-pass"]');
+  await quiet(b.page);
+  await b.page.click('.sheet .to:has-text("Mr Y")');
+  await b.page.waitForSelector('#dump');
+  await b.page.waitForTimeout(450);
+  await b.page.click('.toast [data-act="undo"]');
+  await settle(b.page);
+  assert.deepEqual([hall.labels, await resting(b.page, hall.id)], [['work'], true]);
+  assert.deepEqual(b.errors, []);
+  await b.ctx.close();
+});
+
+test('back from the message: "Passed to Ms X." is there once more with its Undo, for a few seconds and only then', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: `${CLOCK}${LINKS}${knows(...PEOPLE)}` });
+  await settle(page);
+  const was = rest(api, hall);
+  const pass = async () => {
+    await ahead(page, 1200);
+    await askNow(page);
+    await openWays(page, 'move-pass', 'pass-to');
+    await page.waitForSelector('#dump');
+    await settle(page);
+    assert.ok(hall.labels.includes('waiting'));
+  };
+  const undone = async () => {
+    await page.click('.toast [data-act="undo"]');
+    await settle(page);
+    assert.equal(rest(api, hall), was);
+  };
+  const says = () => page.locator('.toast').count();
+  const away = async (minutes) => {
+    await page.evaluate(putAway);
+    assert.equal(await says(), 0);
+    await ahead(page, minutes * 60000);
+    await page.evaluate(bringBack);
+  };
+  await pass();
+  await away(5);
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  assert.equal(await page.locator('.toast [data-act="undo"][data-near]').count(), 1, 'a second tap beside this one does nothing either');
+  assert.equal(await onHome(page), true, 'over the empty page');
+  await undone();
+  // Once: the next time the app is opened nothing is said.
+  await away(1);
+  assert.equal(await says(), 0, 'it was taken back');
+  await pass();
+  await away(1);
+  assert.equal(await says(), 1);
+  await page.waitForFunction(() => !document.querySelector('.toast'), null, { timeout: 9000 });
+  await away(1);
+  assert.equal(await says(), 0, 'said once');
+  await elsewhere(page, api, hall, JSON.parse(was));
+  // Much later it is a new visit.
+  await pass();
+  await away(25);
+  assert.equal(await says(), 0);
+  await elsewhere(page, api, hall, JSON.parse(was));
+  // Put away long after the message: that was for something else.
+  await pass();
+  await ahead(page, 61000);
+  await page.waitForFunction(() => !document.querySelector('.toast'), null, { timeout: 9000 });
+  await away(1);
+  assert.equal(await says(), 0);
+  await elsewhere(page, api, hall, JSON.parse(was));
+  // A phone that says it is in front before it shows the page: said when the page is there, and not lost before.
+  await pass();
+  await page.evaluate(putAway);
+  await ahead(page, 5 * 60000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.evaluate(bringBack);
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  await undone();
+  // It does not wait any more by the time the app is left: there is nothing to say.
+  await pass();
+  await page.click('.home-list');
+  await optionsOf(page, hall, 'waiting');
+  await option(page, 'not-waiting', hall).click();
+  await settle(page);
+  assert.equal(hall.labels.includes('waiting'), false);
+  await page.waitForFunction(() => !document.querySelector('.toast'), null, { timeout: 9000 });
+  await away(1);
+  assert.equal(await says(), 0, 'it is theirs again');
+  await toHome(page);
+  await elsewhere(page, api, hall, JSON.parse(was));
+  // Finished on another device in between, which comes in once they are back: Undo says so, and opens nothing again.
+  await pass();
+  await page.evaluate(putAway);
+  await elsewhere(page, api, hall, { checked: true, status: 'done', finished_at: new Date().toISOString() });
+  await page.evaluate(bringBack);
+  await settle(page);
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  await page.click('.toast [data-act="undo"]');
+  assert.equal(await toastText(page), 'That was finished on another device.');
+  await settle(page);
+  assert.deepEqual([hall.status, hall.labels.includes('waiting')], ['done', true]);
+  await elsewhere(page, api, hall, { ...JSON.parse(was), checked: false, status: 'open', finished_at: null });
+  // On a computer another window comes in front and this one stays in sight.
+  await pass();
+  await page.evaluate(bringBack); // looked at a moment ago, so that coming back does not look again
+  await page.waitForFunction(() => !document.querySelector('.toast'), null, { timeout: 9000 });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(await says(), 0, 'the app was never left');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await says(), 0);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  await undone();
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('changed, finished or given to Claude on another device while "Who takes it?" is open: no message opens, and a line says why', async () => {
+  const api = fakeSheet();
+  const over = () => ({ checked: true, status: 'done', finished_at: new Date().toISOString() });
+  const [hall, chairs, banner, yard, pass] = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Renew the pass'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 95 - i * 10 } }));
+  const { ctx, page, errors } = await open(api, { mode: 'work', init: `${CLOCK}${LINKS}` });
+  await settle(page);
+  const form = async (t, name, to) => {
+    await optionsOf(page, t);
+    await option(page, 'pass', t).click();
+    await ahead(page, 1200);
+    if (await page.locator('.sheet [data-act="pass-else"]').count()) await page.click('.sheet [data-act="pass-else"]');
+    await ahead(page, 1200);
+    await page.fill('#person-name', name);
+    await page.fill('#person-to', to);
+  };
+  const nothing = async (t, text) => {
+    await page.click('#person-go');
+    await noSheet(page);
+    assert.equal(await toastText(page), text, t.content);
+    assert.deepEqual(await links(page), [], `${t.content}: no message was opened`);
+    await settle(page);
+    assert.deepEqual([(t.labels || []).includes('waiting'), t.description || ''], [false, ''], t.content);
+  };
+  await form(chairs, 'Ms X', '555 010 0123');
+  await elsewhere(page, api, chairs, over());
+  await nothing(chairs, 'That was finished on another device.');
+  assert.deepEqual(await kept(page), ['Ms X | text | 5550100123'], 'who was typed is there the next time');
+  await form(banner, 'Mr Y', '555 010 0124');
+  await elsewhere(page, api, banner, { content: 'Print two banners' });
+  await nothing(banner, 'That has changed meanwhile. It was not passed on.');
+  await form(yard, 'Ms Z', '555 010 0125');
+  await elsewhere(page, api, yard, { handed: 'asked' });
+  await nothing(yard, 'That has changed meanwhile. It was not passed on.');
+  assert.equal(yard.handed, 'asked');
+  // Nothing typed: the sheet closes by itself, and says why too.
+  await optionsOf(page, pass);
+  await option(page, 'pass', pass).click();
+  await ahead(page, 1200);
+  await elsewhere(page, api, pass, over());
+  await noSheet(page);
+  assert.equal(await toastText(page), 'That was finished on another device.');
+  // On the step page: the step was rewritten.
+  await toHome(page);
+  await ahead(page, 1200);
+  await askNow(page);
+  assert.equal(await stepText(page), 'Book the hall');
+  await openWays(page, 'move-pass');
+  await elsewhere(page, api, hall, { step: 'Call the caretaker' });
+  await page.click('.sheet .to:has-text("Ms X")');
+  await noSheet(page);
+  assert.equal(await toastText(page), 'That has changed meanwhile. It was not passed on.');
+  assert.deepEqual(await links(page), []);
+  assert.equal(await stepText(page), 'Call the caretaker', 'and the new step is on the page');
+  // The step stands as it was, and the title was rewritten: that is what would have gone out. The sheet still shows what
+  // it was asked with, with the people to choose from and with the form.
+  await openWays(page, 'move-pass');
+  await elsewhere(page, api, hall, { content: 'Do not book the hall' });
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the hall');
+  await page.click('.sheet .to:has-text("Ms X")');
+  await noSheet(page);
+  assert.equal(await toastText(page), 'That has changed meanwhile. It was not passed on.');
+  assert.equal(await stepText(page), 'Call the caretaker');
+  await openWays(page, 'move-pass', 'pass-else');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Do not book the hall');
+  await page.fill('#person-name', 'Mr V');
+  await page.fill('#person-to', '555 010 0126');
+  await elsewhere(page, api, hall, { content: 'Book the small hall' });
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Do not book the hall');
+  await nothing(hall, 'That has changed meanwhile. It was not passed on.');
+  // Asked again, it is about the words as they are now.
+  await openWays(page, 'move-pass');
+  assert.equal(await page.locator('.sheet .sheet-title').innerText(), 'Book the small hall');
+  await page.click('.sheet .to:has-text("Ms X")');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await links(page), ['sms:5550100123?&body=Book%20the%20small%20hall']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('passed on without a connection: it waits here, is sent once, and what another device wrote in between stays', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], description: 'First words', at: { ...AT, impact: 95 } });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', init: `${LINKS}${knows(...PEOPLE)}` });
+  await settle(page);
+  api.offline = true;
+  await optionsOf(page, hall);
+  await option(page, 'pass', hall).click();
+  await quiet(page);
+  await page.click('.sheet .to:has-text("Ms X")');
+  await noSheet(page);
+  assert.equal((await links(page)).length, 1);
+  assert.equal(await toastText(page), 'Passed to Ms X. Undo');
+  await settle(page);
+  assert.equal(hall.description, 'First words', 'not sent yet');
+  await page.reload();
+  await page.waitForSelector('.tabs');
+  // Another device, with the version before this one, adds words and a deadline.
+  api.change(hall.id, { description: 'First words\n\nThe stage too', deadline: { date: day(20) } });
+  api.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await settle(page);
+  assert.equal(hall.description, `First words\n\nThe stage too\n\nPassed to Ms X on ${day(0)}`);
+  assert.deepEqual([hall.labels, hall.due.date, hall.deadline.date], [['work', 'waiting'], day(3), day(20)]);
+  assert.equal(await waiting(page), 0);
+  // The other device reads who it waits on out of the same notes.
+  const other = await open(api, { mode: 'work', view: 'waiting', all: false });
+  await settle(other.page);
+  assert.equal(await other.page.locator('.wait .who').innerText(), 'Ms X');
+  assert.deepEqual(await kept(other.page), [], 'and knows no number');
+  assert.deepEqual([...errors, ...other.errors], []);
+  await other.ctx.close();
+  await ctx.close();
+});
+
+test('Undo after something else has changed takes back only the passing on', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], description: 'First words', at: { ...AT, impact: 95 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', view: 'home', init: `${CLOCK}${LINKS}${knows(...PEOPLE)}` });
+  await settle(page);
+  await askNow(page);
+  await openWays(page, 'move-pass', 'pass-to');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  await page.evaluate(putAway);
+  // They write the message. On another device the task gets more words, another title and a day of its own.
+  await ahead(page, 60000);
+  await elsewhere(page, api, hall, { content: 'Book the big hall', description: `${hall.description}\n\nMore words`, labels: ['work', 'waiting', 'deep'], due: { ...hall.due, date: day(9) }, fixed: true });
+  await page.evaluate(bringBack);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([hall.content, hall.description, hall.labels, hall.due.date, hall.fixed], ['Book the big hall', 'First words\n\nMore words', ['work', 'deep'], day(9), true]);
+  // The day they picked can be the one the app had picked: now it is theirs, and stays.
+  await elsewhere(page, api, hall, { labels: ['work'], due: { ...hall.due, date: day(0) }, fixed: false });
+  await ahead(page, 1200);
+  await askNow(page);
+  await openWays(page, 'move-pass', 'pass-to');
+  await page.waitForSelector('#dump');
+  await settle(page);
+  assert.deepEqual([hall.due.date, hall.fixed], [day(3), false]);
+  await elsewhere(page, api, hall, { fixed: true });
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([hall.labels, hall.due.date, hall.fixed], [['work'], day(3), true]);
+  // One that waited on somebody before waits on them again, and nothing is said about it later.
+  await elsewhere(page, api, hall, { labels: ['work', 'waiting'], due: { ...hall.due, date: day(2) }, fixed: false, description: `Passed to Mr Y on ${day(-1)}` });
+  const was = rest(api, hall);
+  await page.click('.home-list');
+  await optionsOf(page, hall, 'waiting');
+  await ahead(page, 1200);
+  await option(page, 'pass', hall).click();
+  await ahead(page, 1200);
+  await page.click('.sheet .to:has-text("Ms X")');
+  await noSheet(page);
+  await settle(page);
+  assert.equal(await page.locator('.wait .who').innerText(), 'Ms X');
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.equal(rest(api, hall), was);
+  assert.equal(await page.locator('.wait .who').innerText(), 'Mr Y');
+  await page.evaluate(putAway);
+  await page.evaluate(bringBack);
+  assert.equal(await page.locator('.toast').count(), 0, 'it was taken back');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('waiting again on somebody who is not named: the name from before does not stand for it', async () => {
+  const api = fakeSheet();
+  const claude = fakeClaude();
+  const old = (more = '') => `Passed to Ms X on ${day(-20)}${more}`;
+  const [hall, chairs, banner, yard] = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard'].map((t, i) => api.add(t, { day: day(i === 1 ? -4 : 0), fixed: i === 1, labels: ['work'], description: old(), at: { ...AT, impact: 95 - i * 10 } }));
+  for (const t of ['Fold the napkins', 'Wash the car']) api.add(t, { day: day(-2), fixed: true, labels: ['work'], at: { ...AT, impact: 10 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', claude, init: withKey() });
+  await settle(page);
+  const now = old(`\n\nWaiting on someone since ${day(0)}`);
+  // In the options, with its Undo.
+  await optionsOf(page, hall);
+  await option(page, 'waiting', hall).click();
+  await settle(page);
+  assert.equal(hall.description, now);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([hall.description, hall.labels, hall.due.date], [old(), ['work'], day(0)]);
+  await optionsOf(page, hall);
+  await option(page, 'waiting', hall).click();
+  await settle(page);
+  // One by one, for what was carried over.
+  await page.click('[data-act="sweep"][data-kind="carried"]');
+  await beat(page);
+  assert.equal(await page.locator('.over-title').innerText(), 'Order the chairs');
+  await page.click('[data-act="sweep-do"][data-do="waiting"]');
+  await settle(page);
+  assert.equal(chairs.description, now);
+  await page.click('[data-act="sweep-close"]');
+  // By telling Claude, with its Undo.
+  claude.answer = (body) => ({ text: 'One change.', calls: [{ name: 'edit_task', input: { task: claude.ref(body, 'Print the banner'), ...KEEP, waiting: true } }] });
+  await page.click('[data-act="claude-open"]');
+  await page.fill('#claude-text', 'I am waiting on someone for the banner');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-steps');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.ok(banner.labels.includes('waiting'));
+  assert.equal(banner.description, now);
+  await page.click('.toast [data-act="undo"]');
+  await settle(page);
+  assert.deepEqual([banner.description, banner.labels.includes('waiting')], [old(), false]);
+  // It says already that nobody is named: that is not said twice.
+  await elsewhere(page, api, banner, { description: `Waiting on someone since ${day(-20)}` });
+  await optionsOf(page, banner);
+  await option(page, 'waiting', banner).click();
+  await settle(page);
+  assert.equal(banner.description, `Waiting on someone since ${day(-20)}`);
+  // And when it waits already, another change by Claude says nothing about who it waits on.
+  await elsewhere(page, api, yard, { labels: ['work', 'waiting'], due: { ...yard.due, date: day(2) } });
+  claude.answer = (body) => ({ text: 'One change.', calls: [{ name: 'edit_task', input: { task: claude.ref(body, 'Sweep the yard'), ...KEEP, deep: true } }] });
+  await page.click('[data-act="claude-open"]');
+  await page.fill('#claude-text', 'The yard needs a block of time');
+  await page.press('#claude-text', 'Enter');
+  await page.waitForSelector('.claude-steps');
+  await page.click('#claude-apply');
+  await settle(page);
+  assert.deepEqual([yard.labels, yard.description], [['work', 'waiting', 'deep'], old()]);
+  await page.click('.tab[data-view="waiting"]');
+  const names = await page.locator('.wait .who').allInnerTexts();
+  assert.deepEqual(names, ['Ms X'], 'only the one that was not set to waiting here without a name');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // Passed to somebody on another device while "Not today" is open here: the name that came in stays.
+  const two = fakeSheet();
+  const party = two.add('Plan the party', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const b = await open(two, { mode: 'work', view: 'home' });
+  await settle(b.page);
+  await askNow(b.page);
+  await stuck(b.page);
+  await toNotToday(b.page);
+  await elsewhere(b.page, two, party, { labels: ['work', 'waiting'], due: { ...party.due, date: day(3) }, description: `Passed to Ms X on ${day(0)}` });
+  await b.page.click('.sheet button:has-text("I am waiting on someone")');
+  await noSheet(b.page);
+  await settle(b.page);
+  assert.deepEqual([party.labels, party.description], [['work', 'waiting'], `Passed to Ms X on ${day(0)}`]);
+  assert.deepEqual(b.errors, []);
+  await b.ctx.close();
+});
+
+test('the people in the Ledger: a short list on this device, each can be changed and removed, with Undo; without anybody it is not there', async () => {
+  const api = fakeSheet();
+  const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: AT });
+  const { ctx, page, errors } = await open(api, { mode: 'work', view: 'ledger', init: LINKS });
+  await settle(page);
+  assert.equal(await page.locator('#people-box').count(), 0);
+  await page.evaluate((p) => localStorage.setItem('keel.people', p), JSON.stringify([...PEOPLE, { id: 'p3', name: 'Ms Z', how: 'whatsapp', to: '+15550100124', at: 30 }]));
+  await page.reload();
+  await page.waitForSelector('#people-box');
+  const box = page.locator('#people-box');
+  const list = () => page.locator('#people-box li > span').allInnerTexts().then((all) => all.map((t) => t.replace(/\s*\n\s*/g, ' / ')));
+  assert.equal(await box.locator('h4').innerText(), 'People you pass things to');
+  assert.deepEqual(await list(), ['Ms X / Text, +15550100123', 'Mr Y / Email, y@example.com', 'Ms Z / WhatsApp, +15550100124']);
+  // Changed: a wrong address is said, and nothing is lost by it.
+  const edit = box.locator('[data-act="person-edit"]').nth(1);
+  assert.equal(await edit.getAttribute('aria-label'), 'Change Mr Y');
+  await edit.click();
+  assert.equal(await sheetHead(page), 'Change this person');
+  assert.equal(await page.locator('.sheet input:checked').getAttribute('value'), 'email');
+  await quiet(page);
+  await page.fill('#person-to', 'y@');
+  await page.press('#person-to', 'Enter');
+  assert.equal(await page.locator('#person-error').innerText(), 'That is not an email address.');
+  assert.equal((await list())[1], 'Mr Y / Email, y@example.com');
+  await page.fill('#person-name', 'Mr Y from the shop');
+  await page.fill('#person-to', 'shop@example.com');
+  await page.click('.sheet button[type="submit"]');
+  await noSheet(page);
+  assert.equal(await toastText(page), 'Saved.');
+  assert.deepEqual(await list(), ['Ms X / Text, +15550100123', 'Mr Y from the shop / Email, shop@example.com', 'Ms Z / WhatsApp, +15550100124'], 'where it was');
+  // Closed without Save: as it was. In its first second there is no Save.
+  await box.locator('[data-act="person-edit"]').first().click();
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.querySelector('.sheet button[type="submit"]').click());
+  assert.equal(await sheetHead(page), 'Change this person');
+  await quiet(page);
+  await page.fill('#person-name', 'Somebody');
+  await page.keyboard.press('Escape');
+  await noSheet(page);
+  assert.equal((await list())[0], 'Ms X / Text, +15550100123');
+  // Removed, with a double tap: one goes, not two.
+  const spot = await box.locator('[data-act="person-remove"]').first().boundingBox();
+  await page.mouse.dblclick(spot.x + spot.width / 2, spot.y + spot.height / 2);
+  assert.deepEqual(await list(), ['Mr Y from the shop / Email, shop@example.com', 'Ms Z / WhatsApp, +15550100124']);
+  assert.equal(await toastText(page), 'Ms X was removed. Undo');
+  await page.click('.toast [data-act="undo"]');
+  assert.equal((await list())[0], 'Ms X / Text, +15550100123');
+  for (let i = 0; i < 3; i += 1) {
+    await quiet(page);
+    await box.locator('[data-act="person-remove"]').first().click();
+  }
+  assert.equal(await page.locator('#people-box').count(), 0, 'with nobody left the box is gone');
+  await page.click('.toast [data-act="undo"]');
+  assert.deepEqual(await list(), ['Ms Z / WhatsApp, +15550100124']);
+  // A device that cannot keep anything says so.
+  await quiet(page);
+  await box.locator('[data-act="person-edit"]').first().click();
+  await quiet(page);
+  await page.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function setItem(key, value) {
+      if (key === 'keel.people') throw new DOMException('full', 'QuotaExceededError');
+      return set.call(this, key, value);
+    };
+  });
+  await page.fill('#person-name', 'Ms Zed');
+  await page.click('.sheet button[type="submit"]');
+  await noSheet(page);
+  assert.equal(await toastText(page), 'This device could not keep that.');
+  assert.deepEqual(await list(), ['Ms Z / WhatsApp, +15550100124']);
+  await settle(page);
+  assert.equal(api.writes().length, 0, 'none of it is saved anywhere else');
+  // Passing on works there all the same.
+  await optionsOf(page, hall, 'ledger');
+  await option(page, 'pass', hall).click();
+  await quiet(page);
+  await page.click('.sheet [data-act="pass-else"]');
+  await quiet(page);
+  await page.fill('#person-name', 'Mr V');
+  await page.click('.sheet label:has-text("Text")');
+  await page.fill('#person-to', '555 010 0126');
+  await page.click('#person-go');
+  await noSheet(page);
+  await settle(page);
+  assert.deepEqual([await links(page), hall.description], [['sms:5550100126?&body=Book%20the%20hall'], `Passed to Mr V on ${day(0)}`]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the form can be talked to, and what is in it stays when the page behind it is drawn again or the phone is put away for a while', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const chairs = api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 40 } });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', init: `${CLOCK}${LINKS}${TALKS}` });
+  await settle(page);
+  const say = async (id, words) => {
+    await page.evaluate((w) => { window.__say = [w, '']; }, words);
+    await page.click(`[data-talk="${id}"]`);
+    await page.waitForFunction((x) => document.querySelector(`[data-talk="${x}"]`).dataset.state === 'talk' && document.getElementById(x).value, id);
+    await page.waitForTimeout(450);
+  };
+  await askNow(page);
+  await openWays(page, 'move-pass');
+  assert.deepEqual(await page.locator('.sheet [data-talk]').evaluateAll((all) => all.map((b) => b.getAttribute('aria-label'))), ['Talk: the name', 'Talk: the number or address']);
+  await page.click('.sheet label:has-text("Email")');
+  await say('person-name', 'Ms X');
+  await say('person-to', 'office at example dot com');
+  // Drawn again, with the keyboard on nothing in the sheet and then on a button of it.
+  await page.evaluate(() => document.activeElement.blur());
+  await elsewhere(page, api, chairs, { content: 'Order ten chairs' });
+  assert.deepEqual([await page.inputValue('#person-name'), await page.inputValue('#person-to')], ['Ms X', 'office at example dot com']);
+  await page.focus('[data-talk="person-to"]');
+  await elsewhere(page, api, chairs, { content: 'Order twelve chairs' });
+  await page.evaluate(putAway);
+  await ahead(page, 5 * 60000);
+  await page.evaluate(bringBack);
+  await settle(page);
+  assert.deepEqual([await page.inputValue('#person-name'), await page.inputValue('#person-to'), await page.locator('.sheet input:checked').getAttribute('value'), await page.locator('#person-to').getAttribute('placeholder')], ['Ms X', 'office at example dot com', 'email', 'Email address']);
+  await page.click('#person-go');
+  await page.waitForSelector('#dump');
+  assert.deepEqual(await links(page), ['mailto:office@example.com?subject=Book%20the%20hall']);
+  assert.deepEqual(await kept(page), ['Ms X | email | office@example.com']);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+const MORE_PEOPLE = [{ id: 'p3', name: 'Ms Z', how: 'text', to: '+15550100124', at: 30 }, { id: 'p4', name: 'Ms W', how: 'text', to: '+15550100125', at: 20 }, { id: 'p5', name: 'Mr V', how: 'text', to: '+15550100126', at: 10 }];
+// One tap and then a second one close to it, which must change nothing that the first has not changed already.
+const handed = () => /^Handed/.test((document.querySelector('.toast') || {}).innerText);
+const takenBack = () => /^Taken back/.test((document.querySelector('.toast') || {}).innerText);
+const removed = () => /was removed/.test((document.querySelector('.toast') || {}).innerText);
+const passed = () => /^Passed/.test((document.querySelector('.toast') || {}).innerText) && !document.querySelector('.sheet');
+const quietly = () => !document.querySelector('.toast');
+const closed = () => !document.querySelector('.sheet');
+const namesUp = () => Boolean(document.querySelector('.sheet .to'));
+function tapTwice(page, size) {
+  const state = () => page.evaluate(() => JSON.stringify([
+    document.body.dataset.view, (document.querySelector('.sheet h2') || {}).innerText, (document.querySelector('.toast') || {}).innerText, window.links.length, window.__started, Boolean(document.querySelector('.is-leaving')),
+    [...document.querySelectorAll('.one-step, .card-step, .task .title')].map((el) => el.innerText), [...document.querySelectorAll('[aria-expanded="true"]')].map((el) => el.dataset.id),
+    (document.activeElement || {}).id, (document.querySelector('.sheet input:checked') || {}).value, [...document.querySelectorAll('.lessons li')].length, JSON.parse(localStorage.getItem('keel.people')).length,
+  ]));
+  // One tap, and once the page has answered a second one as much later as a slow double tap can be.
+  const under = [];
+  const twice = async (what, selector, gap, up, [dx, dy] = [0, 0]) => {
+    await ahead(page, 1200);
+    const [x, y] = await still(page, selector);
+    const first = await page.evaluate(() => Date.now());
+    await page.touchscreen.tap(x, y);
+    await page.waitForFunction(up);
+    await page.waitForTimeout(40);
+    const once = await state();
+    await page.evaluate((at) => { window.ahead += at - Date.now(); }, first + gap); // however long this computer took
+    under.push(await page.evaluate(([a, b]) => ((document.elementFromPoint(a, b) || document.body).closest('[data-act], input') || { dataset: { act: '' } }).dataset.act, [x, y]));
+    await page.touchscreen.tap(x + dx, y + dy);
+    await page.waitForTimeout(60);
+    assert.equal(await state(), once, `${what}, ${gap} ms later, ${dx || dy ? `${dx} and ${dy} px beside it, ` : ''}at ${size}`);
+  };
+  const tap = async (selector) => {
+    await ahead(page, 1200);
+    await page.touchscreen.tap(...await still(page, selector));
+  };
+  return { under, twice, tap };
+}
+
+test('no second tap on the same spot does anything after handing over or passing on, on six sizes of screen', async () => {
+  for (const [width, height] of SIZES) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], step: i ? '' : 'Email the caretaker', at: { ...AT, impact: 95 - i * 10 } }));
+    const [hall, chairs] = all;
+    const { ctx, page, errors } = await open(api, { mode: 'work', all: false, width, height, touch: true, init: `${PICKUP}${CLOCK}${LINKS}${TALKS}${knows(...PEOPLE, ...MORE_PEOPLE)}` });
+    await settle(page);
+    const { under, twice, tap } = tapTwice(page, size);
+    for (const gap of [80, 450, 700]) {
+      // The first card on Now, and back again by the message.
+      await twice('handed over on the card', '[data-act="card-hand"]', gap, handed);
+      await twice('"Take it back" in the message', '.toast [data-act="undo"]', gap, quietly);
+    }
+    await tap('[data-act="all"]');
+    const of = (act) => `.task [data-act="${act}"][data-id="${chairs.id}"]`;
+    await tap(of('toggle'));
+    for (const gap of [80, 450, 700]) {
+      await twice('handed over in the options', of('hand'), gap, handed);
+      await twice('taken back in the options', of('take-back'), gap, takenBack);
+      await twice('"Pass it to someone" in the options', of('pass'), gap, namesUp);
+      await twice('"Someone else"', '.sheet [data-act="pass-else"]', gap, () => /Someone new/.test(document.querySelector('.sheet').innerText));
+      await twice('"Someone new"', '.sheet [data-act="pass-else"]', gap, () => Boolean(document.querySelector('#person-go')));
+      await ahead(page, 1200);
+      await page.touchscreen.tap(width / 2, 6);
+      await page.waitForFunction(closed);
+      // A tap beside the sheet closes it: over a row or a button of the list where one lies free there.
+      await tap(of('pass'));
+      const free = await page.evaluate(() => {
+        const spots = [...document.querySelectorAll('.task [data-act]')].map((el) => el.getBoundingClientRect()).map((b) => [b.x + b.width / 2, b.y + b.height / 2]);
+        const [x, y] = spots.find(([a, b]) => b > 0 && document.elementFromPoint(a, b) && document.elementFromPoint(a, b).closest('.scrim')) || [innerWidth / 2, 6];
+        const mark = document.createElement('i');
+        mark.id = 'spot';
+        mark.style.cssText = `position:fixed;left:${x - 1}px;top:${y - 1}px;width:2px;height:2px;pointer-events:none`;
+        document.body.append(mark);
+        return true;
+      });
+      assert.equal(free, true);
+      await twice('beside the sheet', '#spot', gap, closed);
+      await page.evaluate(() => document.querySelector('#spot').remove());
+      await tap(of('pass'));
+      await twice('a name', '.sheet .to[data-id="p1"]', gap, passed);
+      await twice('Undo in the message', '.toast [data-act="undo"]', gap, quietly);
+      await settle(page);
+      if (await page.locator(of('pass')).count() === 0) await tap(of('toggle'));
+    }
+    assert.deepEqual([chairs.labels, chairs.due.date, chairs.handed || '', chairs.description || ''], [['work'], day(0), '', ''], size);
+    // In the Ledger: removed once, and brought back once.
+    await tap('.tab[data-view="ledger"]');
+    await twice('Remove', '[data-act="person-remove"][data-id="p2"]', 450, removed);
+    await twice('Undo of it', '.toast [data-act="undo"]', 450, quietly);
+    await twice('Change', '[data-act="person-edit"][data-id="p2"]', 450, () => Boolean(document.querySelector('#person-form')));
+    await twice('Save', '#person-form [type="submit"]', 450, () => /^Saved/.test((document.querySelector('.toast') || {}).innerText));
+    // On the step page the empty page comes under the finger, with the round button.
+    await tap('.tab[data-view="home"]');
+    await ahead(page, 1200);
+    await askNow(page);
+    await openWays(page);
+    await twice('"Pass it to someone" in the sheet', '.sheet [data-act="move-pass"]', 450, namesUp);
+    await twice('a name, on the step page', '.sheet .to[data-id="p1"]', 450, () => document.body.dataset.view === 'home');
+    await settle(page);
+    assert.deepEqual([hall.labels, hall.description], [['work', 'waiting'], `Passed to Ms X on ${day(0)}`], size);
+    assert.ok(under.filter(Boolean).length >= 6, `some of these have a button under the finger at ${size}: ${under.map((u) => u || '-').join(' ')}`);
+    assert.equal(all.slice(2).every((t) => !t.checked && !t.handed && t.labels.length === 1), true, `${size}: no other task was touched`);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('a second tap a little beside the first does nothing either, after every one of these messages and the buttons that bring them up', async () => {
+  // A finger does not come down twice on the same point. On a low and wide screen the message lies on the row it is about.
+  const beside = [[0, 0], ...[10, 24, 36].flatMap((d) => [[0, -d], [0, d], [-d, 0], [d, 0]])];
+  for (const [width, height] of [[844, 390], [740, 360], [390, 844]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 95 - i * 10 } }));
+    const chairs = all[1];
+    const { ctx, page, errors } = await open(api, { mode: 'work', all: false, width, height, touch: true, init: `${PICKUP}${CLOCK}${LINKS}${knows(...PEOPLE, ...MORE_PEOPLE)}` });
+    await settle(page);
+    const { under, twice, tap } = tapTwice(page, size);
+    for (const off of beside) {
+      await twice('handed over on the card', '[data-act="card-hand"]', 450, handed, off);
+      await twice('"Take it back" in the message', '.toast [data-act="undo"]', 450, quietly, off);
+    }
+    await tap('[data-act="all"]');
+    const of = (act) => `.task [data-act="${act}"][data-id="${chairs.id}"]`;
+    const unfold = async () => {
+      if (await page.locator(of('pass')).count() === 0) await tap(of('toggle'));
+    };
+    for (const off of beside) {
+      await unfold();
+      await twice('handed over in the options', of('hand'), 450, handed, off);
+      await twice('"Take it back" in the message, over a list', '.toast [data-act="undo"]', 450, quietly, off);
+      await unfold();
+      await twice('handed over in the options', of('hand'), 450, handed, off);
+      await twice('taken back in the options', of('take-back'), 450, takenBack, off);
+      await twice('Undo of that', '.toast [data-act="undo"]', 450, quietly, off);
+      await tap(of('take-back'));
+      await unfold();
+      await tap(of('pass'));
+      await twice('a name', '.sheet .to[data-id="p1"]', 450, passed, off);
+      await twice('Undo in the message', '.toast [data-act="undo"]', 450, quietly, off);
+    }
+    await settle(page);
+    assert.deepEqual([chairs.labels, chairs.due.date, chairs.handed || '', chairs.description || ''], [['work'], day(0), '', ''], size);
+    await tap('.tab[data-view="ledger"]');
+    for (const off of beside) {
+      await twice('Remove', '[data-act="person-remove"][data-id="p3"]', 450, removed, off);
+      await twice('Undo of it', '.toast [data-act="undo"]', 450, quietly, off);
+    }
+    assert.ok(under.filter(Boolean).length >= 6, `some of these have a button under the finger at ${size}`);
+    await settle(page);
+    assert.equal(all.every((t) => !t.checked && !t.handed && t.labels.length === 1), true, `${size}: no task was touched`);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('a click that no finger made counts where it is, whatever was touched before it', async () => {
+  // A tool that clicks for somebody sends the click alone. Two of them on two different buttons are not a double tap.
+  const api = fakeSheet();
+  const all = ['Book the hall', 'Order the chairs', 'Print the banner'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 95 - i * 10 } }));
+  const { ctx, page, errors } = await open(api, { mode: 'work', width: 390, height: 844, touch: true, init: PICKUP });
+  await settle(page);
+  await optionsOf(page, all[1]); // touched, so there is a touch before it
+  await page.waitForTimeout(1100);
+  const click = (act, id) => page.evaluate(([a, i]) => {
+    const el = document.querySelector(`.task [data-act="${a}"][data-id="${i}"]`);
+    const b = el.getBoundingClientRect();
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, clientX: b.x + b.width / 2, clientY: b.y + b.height / 2 }));
+  }, [act, id]);
+  await click('hand', all[1].id);
+  await page.waitForTimeout(200);
+  await click('toggle', all[2].id);
+  await page.waitForSelector(`.task [data-act="pass"][data-id="${all[2].id}"]`);
+  await settle(page);
+  assert.equal(all[1].handed, 'asked');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('nobody saved yet: the form comes up under the finger, and a second tap there neither picks a way to reach them nor brings up the keyboard', async () => {
+  const api = fakeSheet();
+  const all = Array.from({ length: 24 }, (x, i) => api.add(`Order chair number ${i + 1}`, { day: day(3), labels: ['work'], at: { ...AT, impact: 95 - i } }));
+  const { ctx, page, errors } = await open(api, { mode: 'work', width: 390, height: 844, touch: true, init: `${CLOCK}${LINKS}` });
+  await settle(page);
+  await optionsOf(page, all[12], 'ahead'); // with enough above and below it to be brought to any height
+  const pass = `.task [data-act="pass"][data-id="${all[12].id}"]`;
+  const box = (selector) => page.evaluate((s) => { const b = [...document.querySelectorAll(s)].at(-1).getBoundingClientRect(); return { x: b.x, y: b.y, right: b.right, middle: b.y + b.height / 2 }; }, selector);
+  // Where the form puts things, seen once.
+  await page.touchscreen.tap(...await still(page, pass));
+  await page.waitForSelector('#person-form');
+  const marks = [];
+  for (const s of ['.sheet label:nth-of-type(1)', '.sheet label:nth-of-type(2)', '.sheet label:nth-of-type(3)', '#person-name', '#person-to']) marks.push([s, await box(s)]);
+  let tried = 0;
+  for (const [what, at] of marks) {
+    await ahead(page, 1200);
+    if (await page.locator('.sheet').count()) await page.keyboard.press('Escape');
+    await noSheet(page);
+    await page.evaluate(() => document.activeElement.blur());
+    // The button is brought to that height, and tapped where both lie.
+    await page.evaluate(([s, y]) => { const b = document.querySelector(s).getBoundingClientRect(); window.scrollBy(0, b.y + b.height / 2 - y); }, [pass, at.middle]);
+    const b = await box(pass);
+    const [from, to] = [Math.max(b.x, at.x) + 3, Math.min(b.right, at.right) - 3];
+    if (from > to || Math.abs(b.middle - at.middle) > 8) continue;
+    tried += 1;
+    const [x, y] = [(from + to) / 2, at.middle];
+    await ahead(page, 1200);
+    await page.touchscreen.tap(x, y);
+    await page.waitForSelector('#person-form');
+    const state = () => page.evaluate(() => [document.querySelector('.sheet input:checked').value, document.activeElement.id, document.activeElement.tagName].join(' '));
+    const once = await state();
+    await ahead(page, 450);
+    assert.ok(await page.evaluate(([a, c, s]) => Boolean(document.elementFromPoint(a, c).closest(s.replace(/:nth.*/, ''))), [x, y, what]), what);
+    await page.touchscreen.tap(x, y);
+    await page.waitForTimeout(60);
+    assert.equal(await state(), once, what);
+  }
+  assert.ok(tried >= 2, `tried ${tried} of them`);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with letters twice as large and on small screens every row of the new sheets can be reached, and nothing is cut off', async () => {
+  for (const [width, height, large] of [[320, 568, false], [568, 320, false], [844, 390, false], [390, 844, true], [320, 568, true]]) {
+    const size = `${width}x${height}${large ? ', large' : ''}`;
+    const api = fakeSheet();
+    const hall = api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+    const long = { id: 'p9', name: 'Donaudampfschifffahrtsgesellschaft Mr V', how: 'email', to: 'a.very.long.address.of.somebody@mail.example.com', at: 99 };
+    const { ctx, page, errors } = await open(api, { mode: 'work', view: 'home', width, height, touch: true, init: `${PICKUP}${CLOCK}${LINKS}${withKey()}${knows(long, ...PEOPLE)}` });
+    await settle(page);
+    if (large) await page.evaluate(() => { document.documentElement.style.fontSize = '32px'; });
+    const reach = async (what) => {
+      const bad = await page.evaluate(() => {
+        const sheet = document.querySelector('.sheet');
+        return [...sheet.querySelectorAll('.stack > *, .stack input:not([type="radio"]), .stack label, .say')].flatMap((el) => {
+          if (!el.innerText && !/INPUT|BUTTON/.test(el.tagName)) return [];
+          el.scrollIntoView({ block: 'center' });
+          const b = el.getBoundingClientRect();
+          const at = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2);
+          const ok = at && (el.contains(at) || at.contains(el)) && b.left >= 0 && b.right <= innerWidth + 0.5 && el.scrollWidth <= el.clientWidth + 1;
+          return ok || /INPUT/.test(el.tagName) ? [] : [el.outerHTML.slice(0, 80)];
+        }).concat(sheet.scrollWidth > sheet.clientWidth ? ['the sheet is too wide'] : []);
+      });
+      assert.deepEqual(bad, [], `${what} at ${size}`);
+    };
+    await askNow(page);
+    await openWays(page);
+    assert.equal((await sheetRows(page)).length, 5);
+    // On a phone held sideways all five are in sight at once.
+    if (height === 390) assert.deepEqual(await page.evaluate(() => { const s = document.querySelector('.sheet'); return [s.scrollTop, s.scrollHeight <= s.clientHeight]; }), [0, true]);
+    await reach('Get it moving');
+    await page.locator('.sheet [data-act="move-pass"]').tap();
+    await ahead(page, 1200);
+    await reach('Who takes it?');
+    await page.locator('.sheet [data-act="pass-else"]').tap();
+    await ahead(page, 1200);
+    await page.locator('#person-go').tap();
+    await reach('the form');
+    await page.fill('#person-name', 'Ms X');
+    await page.locator('.sheet label:has-text("Text")').tap(); // email was used last, so it is what the form begins with
+    await page.fill('#person-to', '555 010 0123');
+    await ahead(page, 1200);
+    await page.locator('#person-go').tap();
+    await page.waitForSelector('#dump');
+    assert.equal((await links(page)).length, 1, size);
+    await settle(page);
+    assert.ok(hall.labels.includes('waiting'), size);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
 test('the one thing never turns into another one by itself', async () => {
   const api = fakeSheet();
   const first = api.add('First thing', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
@@ -6411,7 +7878,7 @@ test('when "Make it smaller" is used up the three buttons stay where they are, a
     await page.waitForTimeout(450);
     await page.click('[data-act="one-stuck"]');
     await page.waitForSelector('.sheet.moving');
-    assert.deepEqual(await whyTexts(page), ['More ways', 'Not today']);
+    assert.deepEqual(await whyTexts(page), ['Pass it to someone', 'More ways', 'Not today']);
     await ctx.close();
   }
 });

@@ -190,6 +190,34 @@ export function waitingSince(content, addedAt) {
   return null;
 }
 
+// Passed to somebody with "Pass it to someone": one line in the notes says to whom and when, so that every device, the
+// lists here and whoever reads the sheet can tell who it waits on. The last such line is the one that counts. A task that
+// is set to waiting later without a name gets a line that says that, or the name from before would still stand for it.
+const PASSED = /^(?:Passed to (.+) on|Waiting on someone since) (\d{4}-\d{2}-\d{2})(?: at \d{2}:\d{2})?$/;
+/** The notes without these lines. Every guess is made from this: a name must not decide which side a task is on. */
+export const ownNotes = (notes) => String(notes || '').split('\n').filter((l) => !PASSED.test(l.trim())).join('\n');
+const passedLines = (notes) => String(notes || '').split('\n').map((l) => l.trim()).filter((l) => PASSED.test(l));
+
+/** Who the notes say it was passed to last, and on which day, or null. An empty name: it waits on somebody the notes do not name. */
+export function passedTo(notes) {
+  const last = passedLines(notes).at(-1);
+  if (!last) return null;
+  const [, name = '', day] = last.match(PASSED);
+  return { name, day };
+}
+
+/** The line to add, or '' when the notes say it already. A line that stands further up, before another one, gets the time as well. */
+export function passedLine(notes, name, now = new Date()) {
+  const line = `${name ? `Passed to ${name} on` : 'Waiting on someone since'} ${dayString(now)}`;
+  const said = passedLines(notes);
+  if (said.at(-1) === line) return '';
+  return said.includes(line) ? `${line} at ${pad(now.getHours())}:${pad(now.getMinutes())}` : line;
+}
+
+/** Who a waiting task waits on: the one it was passed to, or the one its title names, or null. */
+export const waitsOn = (row) => (row.passed && row.passed.name) || waitingWho(row.content);
+export const waitsSince = (row) => (row.passed ? shortDate(row.passed.day) : waitingSince(row.content, row.addedAt));
+
 // Tasks that are really "open this Claude session and say this".
 export function claudeSession(content, description = '') {
   const text = `${content}\n${description}`;
@@ -225,7 +253,7 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
   for (const t of open) {
     const labels = t.labels || [];
     const due = parseDue(t.due);
-    const text = `${t.content} ${t.description || ''}`;
+    const notes = ownNotes(t.description);
     const hasArea = labels.includes(LABEL.work) || labels.includes(LABEL.personal);
     const minutes = durationMinutes(t.duration);
     const waitingTagged = labels.includes(LABEL.waiting);
@@ -248,16 +276,17 @@ export function derive(items, today, settings = DEFAULT_SETTINGS) {
         ? 'personal'
         : labels.includes(LABEL.work)
           ? 'work'
-          : guessArea(text, settings.personalWords),
+          : guessArea(`${t.content} ${notes}`, settings.personalWords),
       areaGuessed: !hasArea,
       waiting: waitingTagged || waitingGuess,
       waitingGuessed: waitingGuess,
+      passed: waitingTagged ? passedTo(t.description) : null, // who it was passed to, for as long as it waits
       thought: labels.includes(LABEL.thought),
       order: t.child_order || 0,
       deep: labels.includes(LABEL.deep) || minutes >= settings.deepMinutes,
       claude: labels.includes(LABEL.claude)
-        ? claudeSession(t.content, t.description) || { url: null, project: null, phrase: null }
-        : claudeSession(t.content, t.description),
+        ? claudeSession(t.content, notes) || { url: null, project: null, phrase: null }
+        : claudeSession(t.content, notes),
       why: t.why || null,
       placed: t.at || null,
       step: t.step && t.step !== FIND ? t.step : '',

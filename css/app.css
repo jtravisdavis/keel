@@ -651,6 +651,8 @@ section > p { max-width: 34rem; }
   font-size: 1rem;
 }
 .stack > .primary { padding: 0.9rem 1rem; }
+.stack > a.primary { text-decoration: none; }
+.stack > p:empty { display: none; }
 .stack > .soft { background: none; color: var(--muted); }
 .pick { display: flex; justify-content: space-between; align-items: center; gap: 1rem; color: var(--ink); }
 .pick input { border: 0; background: none; }
@@ -682,7 +684,8 @@ section > p { max-width: 34rem; }
 .sheet .stack { margin-top: 1.1rem; }
 /* "Get it moving" and the sheets behind it: the rows can move up, so that none that changes something is where the
    button was that brought the sheet up. See coverSpot() in app.js. */
-.sheet.moving { padding-bottom: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px)); }
+.sheet.moving { --foot: 1.5rem; --gap: 0.55rem; padding-bottom: calc(var(--foot) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px)); }
+.sheet.moving .stack { gap: var(--gap); }
 .sheet:focus { outline: none; } /* the keyboard is in the sheet as a whole: Tab goes to its first button */
 /* On a screen too low for all of it, "Just not now" stays in sight at the foot of the sheet while the answers scroll
    under it. The gap over it and the edge under it are part of it, so nothing that cannot be seen can be tapped there.
@@ -691,10 +694,14 @@ section > p { max-width: 34rem; }
 .sheet.moving .stack > .soft:not([data-change]) { position: sticky; bottom: 0; background: var(--bg); }
 .sheet.moving .stack > .soft:not([data-change])::before,
 .sheet.moving .stack > .soft:not([data-change])::after { content: ''; position: absolute; left: -1px; right: -1px; background: var(--bg); }
-.sheet.moving .stack > .soft:not([data-change])::before { bottom: calc(100% + 1px); height: 0.55rem; }
-.sheet.moving .stack > .soft:not([data-change])::after { top: calc(100% + 1px); height: calc(1.5rem + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px) - 1px); }
+.sheet.moving .stack > .soft:not([data-change])::before { bottom: calc(100% + 1px); height: var(--gap); }
+.sheet.moving .stack > .soft:not([data-change])::after { top: calc(100% + 1px); height: calc(var(--foot) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px) - 1px); }
 /* A row with a second line that says what it uses, and Claude's mark in front of a row. */
-.stack > button small { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.86rem; }
+.stack > button small,
+.stack > .button small { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.86rem; }
+/* A person in "Who takes it?": the name, and at the end of the row how they are reached. */
+.stack > .button.to { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.15rem 1rem; overflow-wrap: anywhere; }
+.stack > .button.to small { margin-top: 0; }
 .stack > button > .claude-mark { display: inline-block; margin-right: 0.6rem; vertical-align: 0.08em; }
 .sheet textarea.field { resize: none; }
 .lengths { display: flex; flex-wrap: wrap; gap: 0.45rem; }
@@ -808,7 +815,9 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
 }
 .card-of { margin-top: 0.35rem; font-size: 0.9rem; line-height: 1.45; overflow-wrap: anywhere; }
 .card-bits { display: flex; flex-wrap: wrap; gap: 0.1rem 0.9rem; margin-top: 0.35rem; color: var(--muted); font-size: 0.85rem; line-height: 1.45; }
-.card-do { display: flex; gap: 0.6rem; margin-top: 1rem; }
+.card-do { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1rem; }
+.card-do > button > .claude-mark,
+.choices > button > .claude-mark { display: inline-block; margin-right: 0.5rem; vertical-align: 0.05em; }
 .card-do > button { min-height: 2.75rem; padding: 0.5rem 1.4rem; border-radius: var(--radius); font-size: 0.95rem; }
 .card-do > button:not(.primary) { border: 1px solid var(--line); background: var(--surface); }
 /* Long words are cut, not the space to write in. All of it is one tap away. */
@@ -991,6 +1000,8 @@ body[data-view='one'] #toast { bottom: calc(9.5rem + env(safe-area-inset-bottom)
 .lessons li { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
 .lessons span { min-width: 0; overflow-wrap: anywhere; }
 .lessons .link { flex: none; }
+.lessons li > span:first-child:not(:only-child) { flex: 1; }
+.lessons small { display: block; color: var(--muted); font-size: 0.86rem; }
 .next-step, .part-of { overflow-wrap: anywhere; }
 .bundle {
   padding: 0.35rem 0;
@@ -1198,11 +1209,19 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     padding: 1.75rem;
   }
   .sheet.claude-sheet { width: 30rem; }
-  .sheet.moving { padding-bottom: calc(1.75rem + var(--room, 0px)); margin-top: calc(0px - var(--lift, 0px)); }
-  .sheet.moving .stack > .soft:not([data-change])::after { height: calc(1.75rem + var(--room, 0px) - 1px); }
+  .sheet.moving { --foot: 1.75rem; padding-bottom: calc(var(--foot) + var(--room, 0px)); margin-top: calc(0px - var(--lift, 0px)); }
+  .sheet.moving .stack > .soft:not([data-change])::after { height: calc(var(--foot) + var(--room, 0px) - 1px); }
   .lead .title { font-size: 2.75rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
+}
+
+/* A phone held sideways: five rows, closer together, so that all of "Get it moving" is in sight at once. */
+@media (max-height: 480px) and (orientation: landscape) {
+  .sheet.moving { --foot: 0.9rem; --gap: 0.35rem; padding-top: 0.9rem; }
+  .sheet.moving .stack { margin-top: 0.6rem; }
+  .sheet.moving .stack > button:not(.primary),
+  .sheet.moving .stack > .button { padding-top: 0.6rem; padding-bottom: 0.6rem; }
 }
