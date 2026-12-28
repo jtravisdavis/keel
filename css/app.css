@@ -819,18 +819,18 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
 }
 .kb-up .home-foot { padding-bottom: 0.85rem; }
-/* A small arrow at the edge the lists come in from, pointing the way the finger goes to bring them. It is only a sign:
-   a tap on it is a tap on the page, and where there is no finger to swipe with it is not there. */
+/* A small arrow at each edge, pointing out to it: Home can be swiped both ways. They are only signs: a tap on one is
+   a tap on the page, and where there is no finger to swipe with they are not there. */
 .swipe-hint {
   --beside: max(0px, (100vw - 44rem) / 2); /* on a wide screen Home stands in the middle, and the edge is further out */
   display: none;
   position: absolute;
+  right: calc(max(0.75rem, env(safe-area-inset-right)) - var(--beside));
   bottom: calc(1.6rem + env(safe-area-inset-bottom));
-  left: calc(max(0.75rem, env(safe-area-inset-left)) - var(--beside));
   color: color-mix(in srgb, var(--muted) 78%, var(--bg));
   line-height: 0;
 }
-.swipe-hint.is-left { right: calc(max(0.75rem, env(safe-area-inset-right)) - var(--beside)); left: auto; transform: scaleX(-1); }
+.swipe-hint.is-left { right: auto; left: calc(max(0.75rem, env(safe-area-inset-left)) - var(--beside)); transform: scaleX(-1); }
 .kb-up .swipe-hint { bottom: 0.85rem; }
 @media (pointer: coarse) {
   .swipe-hint { display: block; }

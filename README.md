@@ -8,7 +8,7 @@ Làm Gì is a static web app. It has no server of its own. Tasks, settings and w
 
 | Screen | What it is for |
 |---|---|
-| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. A small arrow at the edge of the screen, just above the keyboard, points the way to swipe for the lists. It is only a sign, not a button, and it is gone while you write or talk. |
+| Home | A blank page that asks “Làm gì?”, which means “do what?”. Write what is on your mind, or tap the round button and say it; the button turns into Save once there are words. Claude works out what it is and files it. It opens empty every time: nothing that is due, asked or left open is on it. On a phone it lies in the middle: a swipe one way leads to Now and on through the lists, a swipe the other way to the one thing. A small arrow at each edge of the screen, just above the keyboard, shows that both swipes are there and points the way the finger goes. They are only signs, not buttons, and they are gone while you write or talk. |
 | The one thing | One step in big letters on an empty page, and nothing else. It comes only when you ask: see below. |
 | Now | One card: the next thing to do, with its first step in big letters. “Show everything for today” shows the list in its place: the top 3, each with the reason it ranks there, deep work, and what else is due. |
 | Waiting | Everything you are waiting on someone for: who, since when, and the day to check. |
@@ -122,7 +122,7 @@ Home never shows a task by itself. There are three ways to ask for one:
 
 - Type or say “What now?”, or ask the page its own question back: “Làm gì?”. At the end of a thought, “that’s all, what now?” saves the thought first. “That’s all” alone is answered with “It’s all kept.”
 - Tap “Show me one step”, the line that appears under a thought once it is saved. While you write or talk it is gone, with everything else under the box. When it was there on 10 days in a row without a tap it stays away; Ledger has a switch for it.
-- Swipe, away from the side where the lists are.
+- Swipe on Home, the other way than for the lists.
 
 What comes up is the next step alone: no list, no count, not even the name of the task, which is one tap on the words away. **Làm gì?** at the top is the way to a new thought. **Smaller** asks Claude for a smaller way in, for today and on this device only; without Claude it says to do two minutes and stop. When the small bit is done, Smaller goes on from there the next time. **Done** finishes the step, and “All of it is done” in the message closes the task. **Done** and **Not now** lead back to the empty page, never to another task; the second Not now to the same step asks one question on the way, see below. The step never changes into another one while you look at it. Asked again, the page shows the same step until it is done or put aside. The page is hidden the moment the app is put away and is never what the app opens with. The rules are in `js/one.js`.
 
