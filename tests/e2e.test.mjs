@@ -3003,6 +3003,89 @@ test('the way the thumb already goes keeps leading to the lists', async () => {
   await ctx.close();
 });
 
+test('a small arrow at each edge of Home points the way to swipe, and is only a sign', async () => {
+  for (const onward of [1, -1]) {
+    const api = fakeSheet();
+    api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: `${TALKS}; localStorage.setItem('keel.onward', '${onward}')` });
+    await settle(page);
+    const arrows = page.locator('.swipe-hint');
+    const seen = async () => [await arrows.nth(0).isVisible(), await arrows.nth(1).isVisible()];
+    assert.equal(await arrows.count(), 2);
+    assert.deepEqual(await seen(), [true, true]);
+    assert.deepEqual(await arrows.evaluateAll((els) => els.map((el) => el.getAttribute('aria-hidden'))), ['true', 'true']);
+
+    // Each at its own edge and pointing out to it, low on the screen, also with a keyboard of 300 px laid over the page.
+    const lies = async (bottom, wide = 390, on = page) => {
+      const both = await on.locator('.swipe-hint').evaluateAll((els) => els.map((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        // The point of the arrow is drawn on the right; turned round it is on the left.
+        return { x, y, width, height, way: Math.sign(new DOMMatrix(getComputedStyle(el).transform).a) };
+      }));
+      assert.deepEqual(both.map((a) => a.way), [-1, 1]);
+      for (const a of both) {
+        const gap = a.way < 0 ? a.x : wide - a.x - a.width;
+        assert.ok(gap >= 4 && gap <= 16, `at the edge of ${wide}: ${gap}`);
+        assert.ok(a.width <= 24, 'small');
+        assert.ok(a.y + a.height <= bottom - 4 && a.y + a.height > bottom - 30, `just above ${bottom}`);
+      }
+      return both;
+    };
+    await lies(844);
+    // On its side Home is narrower than the screen. A page of its own, because turning this one would put its keyboard away.
+    const side = await open(fakeSheet(), { view: 'home', mode: 'work', touch: true, width: 844, height: 390, init: TALKS });
+    await lies(390, 844, side.page);
+    await side.ctx.close();
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--kb', '300px');
+      document.documentElement.classList.add('kb-up');
+    });
+    const both = await lies(544);
+
+    // A tap on one is a tap on the empty page: the box is ready, and nothing opens.
+    for (const a of both) {
+      await page.evaluate(() => document.activeElement.blur());
+      await page.touchscreen.tap(a.x + a.width / 2, a.y + a.height / 2);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
+      assert.equal(await page.locator('.home').count(), 1);
+    }
+
+    // Nothing else is on the page while something is written or said, and nothing moves when they go.
+    const before = await page.locator('#home-go').boundingBox();
+    await page.fill('#dump', 'half a thought');
+    assert.deepEqual(await seen(), [false, false], 'not while something is written');
+    assert.deepEqual(await page.locator('#home-go').boundingBox(), before);
+    await page.fill('#dump', '');
+    assert.deepEqual(await seen(), [true, true]);
+    await page.evaluate(() => { window.__slow = 5000; });
+    await page.tap('#home-go');
+    assert.deepEqual(await seen(), [false, false], 'not while it listens');
+    await page.tap('#home-go');
+    await page.waitForSelector('#home-go[data-state="talk"]');
+
+    // A swipe towards either one leads somewhere: one way to the lists, the other to the one thing.
+    const cdp = await ctx.newCDPSession(page);
+    const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
+    for (const { way, y } of both) {
+      await page.evaluate(() => { location.hash = 'home'; });
+      await page.waitForSelector('.home');
+      await touch('touchStart', 195, y);
+      for (let i = 1; i <= 6; i += 1) await touch('touchMove', 195 + way * i * 28, y);
+      await touch('touchEnd');
+      await page.waitForTimeout(420);
+      assert.equal(await page.evaluate(() => location.hash), way === onward ? '#now' : '#one');
+      assert.equal(await arrows.count(), 0, 'on Home only');
+    }
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  const { ctx, page } = await open(fakeSheet(), { view: 'home', mode: 'work' });
+  const shown = await page.locator('.swipe-hint').evaluateAll((els) => els.map((el) => getComputedStyle(el).display));
+  assert.deepEqual(shown, ['none', 'none'], 'nor where there is no finger to swipe with');
+  await ctx.close();
+});
+
 test('once a thought is saved a line offers to ask, and leads to one thing on an empty page', async () => {
   const api = fakeSheet();
   const first = api.add('Book the venue for the spring party', { day: day(0), labels: ['work'], at: AT, step: 'Open the booking page of the hall' });
