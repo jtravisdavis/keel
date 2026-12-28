@@ -8607,8 +8607,8 @@ test('Done in the options finishes the task, with Undo, in the lists and in the 
     if (view === 'ledger') await page.fill('#search', t.content);
     await rowOf(page, t.id).locator('> .task-line .title').click();
     assert.equal((await choicesOf(page, t.id))[0], 'Done', view);
-    // A reader hears which task it finishes, as the circle said before. The word on it is still Done.
-    await rowOf(page, t.id).getByRole('button', { name: `Finish ${t.content}`, exact: true }).click();
+    // A reader hears which task it finishes, and the name starts with the word on it, so speech control finds it.
+    await rowOf(page, t.id).getByRole('button', { name: `Done: ${t.content}`, exact: true }).click();
     await settle(page);
     assert.equal(t.checked, true, view);
     assert.equal(await toastText(page), 'Done. Undo', view);
@@ -8863,8 +8863,8 @@ test('with a keyboard and a reader the words are the one button that opens a tas
   assert.deepEqual(await on(), ['Order the chairs', 'toggle', chairs.id], 'the keyboard is still there');
   await page.keyboard.press('Tab');
   assert.deepEqual(await on(), ['Done', 'done', chairs.id]);
-  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Finish Order the chairs', 'a reader hears which task Done is for');
-  assert.equal(await row.getByRole('button', { name: 'Finish Order the chairs', exact: true }).count(), 1);
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Done: Order the chairs', 'a reader hears which task Done is for');
+  assert.equal(await row.getByRole('button', { name: 'Done: Order the chairs', exact: true }).count(), 1);
   await page.keyboard.press('Shift+Tab');
   await page.keyboard.press('Space');
   assert.deepEqual([await isOpen(page, chairs.id), await on()], [false, ['Order the chairs', 'toggle', chairs.id]], 'and closed the same way');

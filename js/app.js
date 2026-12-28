@@ -709,7 +709,7 @@ function detail(row, { finish = true } = {}) {
       ${row.step && !kids.length ? `<p class="start-with">Start with: ${esc(row.step)} <button class="link" data-act="sheet-step" data-id="${esc(row.id)}" aria-label="Change the first step">Change</button></p>` : ''}
       ${kids.length ? `<ul class="kids">${kids.map((k) => `<li data-row="${esc(k.id)}"><button class="check small" data-act="done" data-id="${esc(k.id)}" aria-label="Finish ${esc(k.content)}"></button><span>${inline(k.content)}</span>${handedTag(k)}${k.handed || k.handedLink ? `<button class="link" data-act="take-back" data-near data-id="${esc(k.id)}" aria-label="Take ${esc(k.content)} back from Claude">Take it back</button>` : ''}</li>`).join('')}</ul>` : ''}
       <div class="choices">
-        ${finish ? `<button class="primary" data-act="done" data-near data-own data-id="${esc(row.id)}" aria-label="Finish ${esc(row.content)}">Done</button>` : ''}
+        ${finish ? `<button class="primary" data-act="done" data-near data-own data-id="${esc(row.id)}" aria-label="Done: ${esc(row.content)}">Done</button>` : ''}
         ${row.day !== model.today ? `<button data-act="move" data-id="${esc(row.id)}" data-days="0">Today</button>` : ''}
         <button data-act="move" data-id="${esc(row.id)}" data-days="1">Tomorrow</button>
         <button data-act="move" data-id="${esc(row.id)}" data-days="7">Next week</button>
