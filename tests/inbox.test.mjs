@@ -105,6 +105,23 @@ test('a key that stopped working keeps the thought, and a new one for the same p
   assert.equal(inInbox(gh).length, 1);
 });
 
+test('a key that may only read, or that lost the repository, asks for a new one too, and the thought is kept', async () => {
+  for (const [what, value] of [['readOnly', true], ['visible', false]]) {
+    const gh = fakeGitHub();
+    const { box } = phone(gh);
+    await box.connect(gh.token);
+    const was = gh[what];
+    gh[what] = value;
+    box.keep('still here');
+    await box.send();
+    assert.deepEqual([box.status.state, box.status.waiting], ['auth', 1], what);
+    gh[what] = was;
+    await box.connect(gh.token);
+    await until(() => box.status.waiting === 0);
+    assert.equal(inInbox(gh).length, 1, what);
+  }
+});
+
 test('a phone that is full says so, and a public repository or a wrong key is refused', async () => {
   const gh = fakeGitHub();
   const { box, storage } = phone(gh);

@@ -62,7 +62,7 @@ function keyHtml() {
         ${ui.keyError ? `<p class="fine warn-text" id="key-error" role="alert">${esc(ui.keyError)}</p>` : ''}
         <button class="primary" type="submit">${ui.connecting ? 'Checking…' : 'Connect'}</button>
         <p class="fine"><a class="link" href="${esc(KEY_URL)}" target="_blank" rel="noopener">Create a token on GitHub</a></p>
-        <p class="fine">Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>. Make one just for this phone, so you can switch it off alone.</p>
+        <p class="fine">Under Repository access choose “Only select repositories” and pick <span class="nb">${esc(DEFAULT_REPO)}</span>. If the form opens empty, also set Contents to “Read and write”. Make one just for this phone, so you can switch it off alone.</p>
         ${ui.rekey ? '<p class="fine"><button type="button" class="link" id="key-later">Not now</button></p>' : ''}
       </form>
     </div>`;
@@ -87,7 +87,7 @@ function afterHtml() {
   if (ui.problem) return `<p class="fine warn-text" id="dump-error" role="alert">${esc(ui.problem)}</p>`;
   const { state, message, waiting: n } = box.status;
   const kept = n === 1 ? 'Your thought is kept on this phone' : `Your ${n} thoughts are kept on this phone`;
-  if (n && state === 'auth') return `<p class="home-note">The key on this phone does not work any more. ${kept}.</p><div class="choices"><button type="button" id="new-key">Use a new key</button></div>`;
+  if (n && state === 'auth') return `<p class="home-note">The key on this phone cannot save. ${kept}.</p><div class="choices"><button type="button" id="new-key">Use a new key</button></div>`;
   if (n && state === 'offline') return `<p class="home-note">No connection. ${kept} and ${n === 1 ? 'goes' : 'go'} out when you open this online.</p>`;
   if (n && state === 'error') return `<p class="home-note">Not sent yet. ${kept} and tried again. ${esc(message)}</p>`;
   if (!ui.saved) return '';

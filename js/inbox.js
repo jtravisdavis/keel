@@ -120,12 +120,14 @@ export function createOutbox({ storage = globalThis.localStorage, fetch, now = (
         say('idle');
       } catch (err) {
         running = null;
-        if (err.kind !== 'auth') {
+        // Not found, for a file that is only being added, means that the key does not reach the repository any more.
+        const locked = err.kind === 'auth' || err.kind === 'missing';
+        if (!locked) {
           timer = setTimeout(send, retryDelays[Math.min(step, retryDelays.length - 1)]);
           if (timer.unref) timer.unref();
           step += 1;
         }
-        say(err.kind === 'auth' ? 'auth' : err.passing ? 'offline' : 'error', err.message);
+        say(locked ? 'auth' : err.passing ? 'offline' : 'error', err.message);
       }
     })();
     return running;

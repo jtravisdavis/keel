@@ -236,7 +236,7 @@ test('a phone whose key was switched off keeps what is put down, and a new key s
   api.token = 'github_pat_new';
   await page.fill('#dump', 'after the key was switched off');
   await page.press('#dump', 'Enter');
-  await says(page, 'The key on this phone does not work any more');
+  await says(page, 'The key on this phone cannot save');
   await page.click('#new-key');
   await page.click('#key-later');
   await page.waitForSelector('#dump');
