@@ -187,18 +187,30 @@ body { touch-action: pan-y pinch-zoom; }
   display: flex;
   justify-content: space-around;
   height: calc(var(--tabs-h) + env(safe-area-inset-bottom));
-  padding: 0 0.5rem env(safe-area-inset-bottom);
+  padding: 0 min(0.25rem, 1.25vw) env(safe-area-inset-bottom);
   background: var(--surface);
   border-top: 1px solid var(--line);
 }
+/* Seven of them fit a screen of 320 px with the letters as large as they were, and each is at least 44 px wide and
+   high, which is what a finger needs. For that the row gives up the room at its sides on a narrow screen, each tab
+   keeps a little air beside its word, and "One step" stands on two lines where one is too wide. "Waiting", the longest
+   word, stands between two short ones and needs no air of its own. With very large letters the words, and the count
+   beside them, stop growing at the size that still fits the width, so no tab is out of reach. */
 .tab {
   position: relative;
-  flex: 1;
+  flex: 1 0 44px;
+  padding: 0 0.15em;
   text-align: center;
-  font-size: 0.9rem;
+  font-size: min(0.9rem, 4.5vw);
   color: var(--muted);
 }
+.tab[data-view='waiting'] { padding: 0; }
 .tab.is-on { color: var(--ink); font-weight: 700; }
+/* There the open page is marked a little less heavily: fully bold, "Waiting" leaves the row no room to spare. */
+@media (max-width: 359px) {
+  .tabs { padding-left: 0; padding-right: 0; }
+  .tab.is-on { font-weight: 600; }
+}
 .tab.is-on::before {
   content: '';
   position: absolute;
@@ -219,6 +231,13 @@ body { touch-action: pan-y pinch-zoom; }
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.15rem;
+}
+.tab .count {
+  min-width: min(1.15rem, 5.75vw);
+  margin-left: min(0.3rem, 1.5vw);
+  padding: 0 min(0.3rem, 1.5vw);
+  font-size: min(0.72rem, 3.6vw);
+  line-height: min(1.15rem, 5.75vw);
 }
 
 .capture {
@@ -299,7 +318,7 @@ body { touch-action: pan-y pinch-zoom; }
   gap: 0.5rem;
   margin-top: 0.75rem;
 }
-.choices > button,
+.choices > button:not(.primary),
 .choices > a,
 .lead-actions > button:not(.primary),
 .block-btn {
@@ -380,6 +399,22 @@ section > p { max-width: 34rem; }
 .check::before { content: ''; position: absolute; inset: -0.6rem; }
 .check:hover, .check:active { border-color: var(--accent); background: var(--wash); }
 .check.small { width: 1.15rem; height: 1.15rem; }
+/* Beside the words of a task. It opens the options, as the words do: it points at them, and down once they are open. */
+.opens { flex: none; position: relative; width: 1.5rem; height: 1.5rem; margin-top: 0.08rem; color: var(--muted); }
+.opens::before { content: ''; position: absolute; inset: -0.65rem; }
+.opens::after {
+  content: '';
+  position: absolute;
+  top: calc(50% - 0.28rem);
+  left: calc(50% - 0.4rem);
+  width: 0.56rem;
+  height: 0.56rem;
+  border: solid currentColor;
+  border-width: 2px 2px 0 0;
+  transform: rotate(45deg);
+}
+.is-open > .task-line > .opens::after { transform: translate(0.1rem, -0.12rem) rotate(135deg); }
+.opens:hover, .opens:active { color: var(--accent); }
 
 .title {
   display: block;
@@ -445,7 +480,7 @@ section > p { max-width: 34rem; }
 }
 .lead .task-line { padding: 0.25rem 0 1.5rem; }
 .lead .rank { display: none; }
-.lead .check { width: 2rem; height: 2rem; margin-top: 0.35rem; border-width: 2px; }
+.lead > .task-line > .opens { width: 2rem; height: 2rem; margin-top: calc(clamp(1.4rem, 5.3vw, 2.05rem) * 0.6 - 0.85rem); }
 .lead .title {
   font: 600 clamp(1.4rem, 5.3vw, 2.05rem) / 1.2 var(--display);
   letter-spacing: -0.03em;
@@ -684,7 +719,16 @@ section > p { max-width: 34rem; }
 .sheet .stack { margin-top: 1.1rem; }
 /* "Get it moving" and the sheets behind it: the rows can move up, so that none that changes something is where the
    button was that brought the sheet up. See coverSpot() in app.js. */
-.sheet.moving { --foot: 1.5rem; --gap: 0.55rem; padding-bottom: calc(var(--foot) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px)); }
+.sheet.moving { --foot: 1.5rem; --gap: 0.55rem; padding-bottom: calc(var(--foot) + var(--under, 0px) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px)); }
+/* The page of the one step ends above the row of pages, so its buttons stand that much higher than they did. The
+   sheets over it keep their rows where they were against those buttons: the room is under the rows. */
+body[data-view='one'] .sheet.moving { --under: calc(var(--tabs-h) - 1rem); }
+@media (max-height: 480px) {
+  body[data-view='one'] .sheet.moving { --under: calc(var(--tabs-h) - 0.4rem); }
+}
+@media (max-height: 480px) and (orientation: landscape) {
+  body[data-view='one'] .sheet.moving { --under: 0px; } /* a phone on its side has no room to give: see coverSpot() */
+}
 .sheet.moving .stack { gap: var(--gap); }
 .sheet:focus { outline: none; } /* the keyboard is in the sheet as a whole: Tab goes to its first button */
 /* On a screen too low for all of it, "Just not now" stays in sight at the foot of the sheet while the answers scroll
@@ -695,7 +739,7 @@ section > p { max-width: 34rem; }
 .sheet.moving .stack > .soft:not([data-change])::before,
 .sheet.moving .stack > .soft:not([data-change])::after { content: ''; position: absolute; left: -1px; right: -1px; background: var(--bg); }
 .sheet.moving .stack > .soft:not([data-change])::before { bottom: calc(100% + 1px); height: var(--gap); }
-.sheet.moving .stack > .soft:not([data-change])::after { top: calc(100% + 1px); height: calc(var(--foot) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px) - 1px); }
+.sheet.moving .stack > .soft:not([data-change])::after { top: calc(100% + 1px); height: calc(var(--foot) + var(--under, 0px) + env(safe-area-inset-bottom) + var(--lift, 0px) + var(--room, 0px) - 1px); }
 /* A row with a second line that says what it uses, and Claude's mark in front of a row. */
 .stack > button small,
 .stack > .button small { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.86rem; }
@@ -839,8 +883,9 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
 }
 .kb-up .home-foot { padding-bottom: 0.85rem; }
-/* A small arrow at each edge, pointing out to it: Home can be swiped both ways. They are only signs: a tap on one is
-   a tap on the page, and where there is no finger to swipe with they are not there. */
+/* One small arrow at the right edge, pointing out to it: Home is the page on the far left, and the next one lies
+   there. It is only a sign: a tap on it is a tap on the page, and where there is no finger to swipe with it is not
+   there. */
 .swipe-hint {
   --beside: max(0px, (100vw - 44rem) / 2); /* on a wide screen Home stands in the middle, and the edge is further out */
   display: none;
@@ -850,7 +895,6 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   color: color-mix(in srgb, var(--muted) 78%, var(--bg));
   line-height: 0;
 }
-.swipe-hint.is-left { right: auto; left: calc(max(0.75rem, env(safe-area-inset-left)) - var(--beside)); transform: scaleX(-1); }
 .kb-up .swipe-hint { bottom: 0.85rem; }
 @media (pointer: coarse) {
   .swipe-hint { display: block; }
@@ -898,6 +942,12 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   font-family: var(--display);
 }
 .one button { font-family: inherit; }
+/* Under it is the same row of pages as under the lists, with this page marked in it. The page ends above the row. Also
+   on a wide screen, where the lists have theirs as a rail on the left: this page stands in the middle, and has no
+   room there. The five minutes with a clock have no row, and end at the same height, so that no button moves when
+   they begin or end. */
+.one { bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom)); }
+.is-away .one-tabs { visibility: hidden; }
 .one-write {
   flex: none;
   padding: calc(4.1rem + env(safe-area-inset-top)) 1.6rem 1.5rem;
@@ -926,7 +976,7 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
 .one-about { margin-top: 1.1rem; color: var(--muted); font-size: 0.95rem; line-height: 1.5; overflow-wrap: anywhere; }
 .one-about .link { min-height: 2.75rem; }
 .one-none { color: var(--muted); font-size: 1.1rem; line-height: 1.5; }
-.one-do { flex: none; display: flex; flex-wrap: wrap; gap: 0.6rem; padding: 0.75rem 1.6rem calc(2rem + env(safe-area-inset-bottom)); }
+.one-do { flex: none; display: flex; flex-wrap: wrap; gap: 0.6rem; padding: 0.75rem 1.6rem 1rem; }
 .one-do > button { min-height: 3rem; padding: 0.5rem 1.2rem; border-radius: var(--radius); font-size: 0.95rem; }
 .one-do > button:not(.primary) { border: 1px solid var(--line); background: var(--surface); }
 /* Under the step: the place where it is done, and Claude. One of each at most. */
@@ -956,11 +1006,11 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
 .five main { padding-top: calc(4.1rem + env(safe-area-inset-top)); }
 .five p.one-step { margin: 0; }
 .is-away .one, .is-away #overlay { visibility: hidden; }
-body[data-view='one'] #toast { bottom: calc(9.5rem + env(safe-area-inset-bottom)); }
+body[data-view='one'] #toast { bottom: calc(8.5rem + var(--tabs-h) + env(safe-area-inset-bottom)); }
 @media (max-height: 480px) {
   .one-write { padding-top: calc(1.2rem + env(safe-area-inset-top)); padding-bottom: 0.6rem; }
   .one main { min-height: 5rem; padding-bottom: 1rem; }
-  .one-do { padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
+  .one-do { padding-bottom: 0.6rem; }
 }
 
 .home-after { margin-top: 1.75rem; font-family: var(--display); font-size: 0.92rem; line-height: 1.5; }
@@ -1172,7 +1222,7 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     background: none;
   }
   .pill { text-align: left; }
-  .tabs {
+  .tabs:not(.one-tabs) {
     top: 8.5rem;
     left: max(2rem, 50vw - 31rem);
     right: auto;
@@ -1185,8 +1235,8 @@ body.has-overlay[data-view] #toast { top: calc(1rem + env(safe-area-inset-top));
     background: none;
     border: 0;
   }
-  .tab { text-align: left; padding: 0.4rem 0; font-size: 1.05rem; }
-  .tab.is-on::before { top: 0.55rem; bottom: 0.55rem; left: -0.9rem; right: auto; width: 3px; height: auto; border-radius: 2px; }
+  .tabs:not(.one-tabs) .tab { flex: 0 0 auto; text-align: left; padding: 0.4rem 0; font-size: 1.05rem; }
+  .tabs:not(.one-tabs) .tab.is-on::before { top: 0.55rem; bottom: 0.55rem; left: -0.9rem; right: auto; width: 3px; height: auto; border-radius: 2px; }
   .day { padding-top: 2.25rem; }
   .capture {
     left: calc(max(2rem, 50vw - 31rem) + var(--rail) + 3.5rem);

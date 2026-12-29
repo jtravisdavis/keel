@@ -150,6 +150,13 @@ const showAll = async (page) => {
   await page.click('[data-act="all"][aria-expanded="false"]');
   await page.waitForTimeout(420); // a tap right after the switch is taken for the second half of a double tap
 };
+// Finishing a task in a list: open its options, then Done. The first row on Now has its Done in the row.
+const doneButton = async (page, id) => {
+  const done = `.task [data-act="done"][data-id="${id}"]`;
+  if (!(await page.locator(done).count())) await page.click(`[data-row="${id}"] .opens`);
+  return done;
+};
+const finish = async (page, id) => page.click(await doneButton(page, id));
 // Put away and opened again. `minutes` is how long it was away.
 const flip = (page, to, minutes = 0) => page.evaluate(([state, m]) => {
   const real = Date.now;
@@ -262,7 +269,7 @@ test('offline: changes wait on the device, survive a reload, then send exactly o
   api.offline = true;
   await page.fill('#capture', 'Thought while offline');
   await page.press('#capture', 'Enter');
-  await page.click(`[data-row="${first.id}"] [data-act="done"]`);
+  await finish(page, first.id);
   await settle(page);
   assert.match(await pill(page), /Offline\. 2 changes saved here/);
   assert.equal(await page.locator('.title', { hasText: 'Thought while offline' }).count(), 1, 'shown at once');
@@ -327,7 +334,7 @@ test('a repeating task is never finished twice when the answer is lost', async (
   const { ctx, page } = await open(api);
   await settle(page);
   api.loseNextReply = true;
-  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await finish(page, rent.id);
   await settle(page);
   const once = rent.due.date;
   assert.equal(once, nextMonth(day(0)), 'the change arrived, only its answer was lost');
@@ -346,7 +353,7 @@ test('a double tap on Done finishes a repeating task once, and Undo still works'
   const rent = api.add('Pay rent', { day: day(0), labels: ['personal'], every: 'every month' });
   api.add('Other', { day: day(0), labels: ['personal'] });
   const { ctx, page } = await open(api);
-  await page.dblclick(`[data-row="${rent.id}"] [data-act="done"]`);
+  await page.dblclick(await doneButton(page, rent.id));
   await settle(page);
   assert.equal(api.writes().length, 1, 'one tap counted');
   assert.equal(rent.due.date, nextMonth(day(0)), 'it moved one month, not two');
@@ -921,8 +928,8 @@ test('a public repository is refused with a reason, and disconnecting takes the 
 
 test('two windows on one device share what is waiting, and disconnecting one disconnects both', async () => {
   const api = fakeSheet();
-  api.add('Pay rent', { day: day(0), every: 'every full moon', labels: ['personal'] });
-  api.add('Reply to Dana', { day: day(0), labels: ['work'] });
+  const rent = api.add('Pay rent', { day: day(0), every: 'every full moon', labels: ['personal'] });
+  const dana = api.add('Reply to Dana', { day: day(0), labels: ['work'] });
   const { ctx, page, errors } = await open(api);
   const second = await ctx.newPage();
   second.on('pageerror', (e) => errors.push(e.message));
@@ -930,7 +937,7 @@ test('two windows on one device share what is waiting, and disconnecting one dis
   await second.getByText('Reply to Dana').first().waitFor();
   await showAll(second);
   api.offline = true;
-  await page.click('[data-act="done"][aria-label*="Reply to Dana"]');
+  await finish(page, dana.id);
   await settle(page);
   await second.getByText('Reply to Dana').first().waitFor({ state: 'detached' });
   assert.equal(await waiting(second), 1);
@@ -941,7 +948,7 @@ test('two windows on one device share what is waiting, and disconnecting one dis
   assert.equal(api.find('Reply to Dana').status, 'done', 'the window that stayed sent it');
   assert.equal(await waiting(second), 0);
   // A repeat the app cannot read does not promise a next date.
-  await second.click('[data-act="done"][aria-label*="Pay rent"]');
+  await finish(second, rent.id);
   await second.getByText('Give it its next date').waitFor();
   await second.waitForTimeout(1200);
 
@@ -1008,7 +1015,7 @@ test('a device that used Todoist is asked for the GitHub token once, and every o
   // The rent is finished here. The next look at Todoist, where it is still open, must not bring it back.
   await page.click('[data-mode="all"]');
   await showAll(page);
-  await page.click(`[data-row="${rent.id}"] [data-act="done"]`);
+  await finish(page, rent.id);
   await settle(page);
   td.add('Added by a helper', { day: day(0), labels: ['work'], added_at: new Date().toISOString() });
   await page.click('.tab[data-view="ledger"]');
@@ -1911,14 +1918,14 @@ test('putting the app away right after a tap sends the change at once, in a way 
 
   // Tap done and put the phone away in the same breath: no time for the slide or the short pause.
   const hid = await page.evaluate(
-    ([id, away]) => {
+    ([done, away]) => {
       const before = window.sent.length;
       const tapped = performance.now();
-      document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+      document.querySelector(done).click();
       new Function(`(${away})()`)();
       return { before, tapped };
     },
-    [first.id, putAway.toString()],
+    [await doneButton(page, first.id), putAway.toString()],
   );
   await settle(page);
   let sent = (await page.evaluate(() => window.sent)).slice(hid.before).filter((r) => r.writes);
@@ -1934,13 +1941,13 @@ test('putting the app away right after a tap sends the change at once, in a way 
   assert.match(await pill(page), /All 2 in place/);
 
   // Some phones close an app with a pagehide and nothing else.
-  const closed = await page.evaluate((id) => {
+  const closed = await page.evaluate((done) => {
     const before = window.sent.length;
     const tapped = performance.now();
-    document.querySelector(`[data-row="${id}"] [data-act="done"]`).click();
+    document.querySelector(done).click();
     window.dispatchEvent(new Event('pagehide'));
     return { before, tapped };
-  }, second.id);
+  }, await doneButton(page, second.id));
   await settle(page);
   sent = (await page.evaluate(() => window.sent)).slice(closed.before).filter((r) => r.writes);
   assert.equal(sent.length, 1);
@@ -1956,7 +1963,7 @@ test('in plain sight a change is sent the ordinary way', async () => {
   const t = api.add('Finish in plain sight', { day: day(0), labels: ['work'] });
   api.add('Stay', { day: day(0), labels: ['work'] });
   const { ctx, page } = await open(api, { init: watchSends });
-  await page.click(`[data-row="${t.id}"] [data-act="done"]`);
+  await finish(page, t.id);
   await settle(page);
   const sent = await page.evaluate(() => window.sent);
   assert.ok(sent.some((r) => r.writes), 'the change was sent');
@@ -2919,13 +2926,16 @@ test('a thought still being sorted when the app is closed is told about when it 
   await ctx.close();
 });
 
-test('a swipe leads from Home to the lists on one side and the one thing on the other, and presses nothing on its way', async () => {
-  const api = fakeSheet();
-  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
-  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: TALKS });
+// The pages in the one order they have: in the tab row, and under a finger that swipes.
+const PAGES = ['home', 'one', 'now', 'waiting', 'deep', 'ahead', 'ledger'];
+const TAB_NAMES = ['Home', 'One step', 'Now', 'Waiting', 'Deep', 'Ahead', 'Ledger'];
+const PHONES = [[390, 844], [320, 568]];
+// A finger on the screen. dx below zero: it moves left.
+const finger = async (ctx, page) => {
   const cdp = await ctx.newCDPSession(page);
+  const { width, height } = page.viewportSize();
   const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
-  const swipe = async (dx, { dy = 0, x = dx > 0 ? 90 : 300, y = 420, rest = 0 } = {}) => {
+  const swipe = async (dx, { dy = 0, x = dx > 0 ? 60 : width - 60, y = Math.round(height / 2), rest = 0 } = {}) => {
     await touch('touchStart', x, y);
     if (rest) await page.waitForTimeout(rest);
     for (let i = 1; i <= 6; i += 1) {
@@ -2935,154 +2945,398 @@ test('a swipe leads from Home to the lists on one side and the one thing on the 
     await touch('touchEnd');
     await page.waitForTimeout(420);
   };
-  const at = () => page.evaluate(() => location.hash.slice(1) || 'home');
-  await settle(page);
+  return { swipe, left: (more) => swipe(-180, more), right: (more) => swipe(180, more) };
+};
+const pageNow = (page) => page.evaluate(() => location.hash.slice(1) || 'home');
+const askedTimes = (page) => page.evaluate(() => (JSON.parse(localStorage.getItem('keel.use')) || {}).asked || 0);
+const sprungBack = (page) => page.evaluate(() => {
+  const el = document.querySelector('.home') || document.querySelector('.one') || document.querySelector('#main');
+  return new DOMMatrix(getComputedStyle(el).transform).e;
+});
 
-  await page.fill('#dump', 'half a thought');
-  await swipe(200);
-  assert.equal(await at(), 'now');
-  assert.match(await page.locator('.card').innerText(), /Book the venue/);
-  await swipe(200);
-  assert.equal(await at(), 'waiting', 'the same way leads on');
-  await swipe(-200);
-  await swipe(-200);
-  assert.equal(await at(), 'home', 'the other way leads back');
-  assert.equal(await page.inputValue('#dump'), 'half a thought');
-  await swipe(-200);
-  assert.equal(await at(), 'one', 'on the other side lies the one thing, with no list on the way');
-  assert.match(await page.locator('.one').innerText(), /^Làm gì\?\s+Book the venue\s+Done\s+Not now\s+I’m stuck$/);
-  await swipe(-200);
-  assert.equal(await at(), 'one', 'and nothing behind it');
-  await swipe(200);
-  assert.equal(await at(), 'home');
-  assert.equal(await page.inputValue('#dump'), 'half a thought');
-  await swipe(200);
-  for (const next of ['waiting', 'deep', 'ahead', 'ledger', 'ledger']) {
-    await swipe(200);
-    assert.equal(await at(), next);
+test('a swipe goes through the pages in the order of the tab row: Home on the far left, then the one step, then the lists', async () => {
+  for (const [width, height] of PHONES) {
+    const api = fakeSheet();
+    api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, width, height, init: TALKS });
+    const { swipe, left, right } = await finger(ctx, page);
+    const size = `${width}x${height}`;
+    await settle(page);
+
+    // Home is the far left page. A finger that moves right has nowhere to go, and the page springs back.
+    await page.fill('#dump', 'half a thought');
+    await right();
+    assert.equal(await pageNow(page), 'home', `nothing lies left of Home, ${size}`);
+    assert.equal(await page.locator('.home').count(), 1);
+    assert.equal(await sprungBack(page), 0, 'it sprang back');
+    assert.equal(await askedTimes(page), 0, 'and nothing was asked');
+    assert.equal(await page.inputValue('#dump'), 'half a thought');
+
+    // A finger that moves left brings the next page: the one step.
+    await left();
+    assert.equal(await pageNow(page), 'one', `one swipe from Home, ${size}`);
+    assert.match(await page.locator('.one').innerText(), /^Làm gì\?\s+Book the venue\s+Done\s+Not now\s+I’m stuck$/);
+    assert.equal(await askedTimes(page), 1, 'the swipe asked for it');
+    await right();
+    assert.equal(await pageNow(page), 'home', `from the one step a finger that moves right leads to Home, ${size}`);
+    assert.equal(await page.inputValue('#dump'), 'half a thought');
+
+    // On through all of them, and the last one springs back.
+    await left();
+    for (const next of ['now', 'waiting', 'deep', 'ahead', 'ledger', 'ledger']) {
+      await left();
+      assert.equal(await pageNow(page), next, `left from the page before leads to ${next}, ${size}`);
+    }
+    assert.equal(await sprungBack(page), 0, 'nothing lies right of the Ledger');
+    assert.equal(await page.locator('.tab[aria-current="page"]').getAttribute('data-view'), 'ledger');
+    // And back the same way. From Now the page before is the one step: it is shown, and that is not asking for it.
+    for (const next of ['ahead', 'deep', 'waiting', 'now', 'one', 'home', 'home']) {
+      await right();
+      assert.equal(await pageNow(page), next, `right from the page after leads to ${next}, ${size}`);
+    }
+    assert.equal(await askedTimes(page), 2, 'the two swipes from Home asked, and passing through on the way back from Now did not');
+    assert.equal(await page.inputValue('#dump'), 'half a thought', 'what was written on Home waited there');
+    assert.deepEqual(errors, []);
+    await ctx.close();
   }
-  await page.click('.tab[data-view="now"]');
+});
+
+test('a swipe presses nothing on its way, and scrolling, a rested finger and the edge of the screen are not swipes', async () => {
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: TALKS });
+  const { swipe } = await finger(ctx, page);
+  await settle(page);
+  await swipe(-200);
+  await swipe(-200);
+  assert.equal(await pageNow(page), 'now');
 
   await swipe(60, { dy: -200 });
-  assert.equal(await at(), 'now', 'scrolling is not a swipe');
+  assert.equal(await pageNow(page), 'now', 'scrolling is not a swipe');
   await swipe(-200, { rest: 600 });
-  assert.equal(await at(), 'now', 'nor is a finger that rested first');
+  assert.equal(await pageNow(page), 'now', 'nor is a finger that rested first');
   await swipe(200, { x: 5 });
-  assert.equal(await at(), 'now', 'the edge belongs to the phone');
+  assert.equal(await pageNow(page), 'now', 'the edge belongs to the phone');
+  await swipe(-200, { x: 385 });
+  assert.equal(await pageNow(page), 'now', 'the other edge too');
   const done = await page.locator('[data-act="card-done"]').boundingBox();
-  await swipe(24, { x: done.x + 10, y: done.y + 10 });
-  assert.equal(await at(), 'now', 'too short');
+  await swipe(-24, { x: done.x + 40, y: done.y + 10 });
+  assert.equal(await pageNow(page), 'now', 'too short');
   assert.equal(await page.evaluate(() => document.querySelector('#main').style.transform), '');
-  await swipe(200, { x: done.x + 10, y: done.y + 10 });
-  assert.equal(await at(), 'waiting');
+  await swipe(-200, { x: done.x + 40, y: done.y + 10 });
+  assert.equal(await pageNow(page), 'waiting');
   await settle(page);
   assert.equal(api.open().length, 1, 'the button under the finger was not pressed');
 
-  await page.click('.tab[data-view="home"]');
-  await page.fill('#dump', '');
+  // The page of the one step lies between two pages now, and keeps the same rule at its edges: there the phone's own
+  // way back leads to Home already, and both at once would turn two pages.
+  await page.click('.tab[data-view="one"]');
+  await page.waitForTimeout(450);
+  await swipe(200, { x: 5 });
+  assert.equal(await pageNow(page), 'one', 'the left edge of the one step belongs to the phone');
+  await swipe(-200, { x: 385 });
+  assert.equal(await pageNow(page), 'one', 'and its right edge');
+  const first = await page.locator('.one [data-act="card-done"]').boundingBox();
+  await swipe(-200, { x: first.x + first.width + 100, y: first.y + 10 });
+  assert.equal(await pageNow(page), 'now', 'a swipe that begins further in counts');
+  await swipe(200, { x: 60, y: first.y + 10 });
+  assert.equal(await pageNow(page), 'one');
+  await swipe(200, { x: first.x + 10, y: first.y + 10 });
+  assert.equal(await pageNow(page), 'home');
+  await settle(page);
+  assert.equal(api.open().length, 1, 'Done under the finger was not pressed');
+
   await page.evaluate(() => { window.__slow = 5000; });
   await page.tap('#home-go');
-  await swipe(200);
-  assert.equal(await at(), 'home', 'not while it listens');
+  await swipe(-200);
+  assert.equal(await pageNow(page), 'home', 'not while it listens');
   assert.deepEqual(errors, []);
   await ctx.close();
 });
 
-test('the way the thumb already goes keeps leading to the lists', async () => {
-  const api = fakeSheet();
-  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
-  const { ctx, page } = await open(api, { view: 'home', mode: 'work', touch: true, init: "localStorage.setItem('keel.onward', '-1')" });
-  const cdp = await ctx.newCDPSession(page);
-  const touch = (type, x) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: 420 }] });
-  await settle(page);
-  await touch('touchStart', 300);
-  for (let i = 1; i <= 6; i += 1) await touch('touchMove', 300 - i * 33);
-  await touch('touchEnd');
-  await page.waitForTimeout(420);
-  assert.equal(await page.evaluate(() => location.hash), '#now');
-  await ctx.close();
-});
-
-test('a small arrow at each edge of Home points the way to swipe, and is only a sign', async () => {
-  for (const onward of [1, -1]) {
+test('which way was once learned from the first swipes is not read any more: a stored keel.onward changes nothing', async () => {
+  const seen = [];
+  for (const onward of [null, -1, 1]) {
     const api = fakeSheet();
     api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
-    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: `${TALKS}; localStorage.setItem('keel.onward', '${onward}')` });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, init: onward === null ? null : `localStorage.setItem('keel.onward', '${onward}')` });
+    const { left, right } = await finger(ctx, page);
+    await settle(page);
+    const went = [];
+    const arrow = await page.locator('.swipe-hint').evaluateAll((els) => els.map((el) => {
+      const { x, width } = el.getBoundingClientRect();
+      return [Math.round(x), width, new DOMMatrix(getComputedStyle(el).transform).a];
+    }));
+    for (const move of [right, left, left, left, right, right, right, right]) {
+      await move();
+      went.push(await pageNow(page));
+    }
+    assert.deepEqual(went, ['home', 'one', 'now', 'waiting', 'now', 'one', 'home', 'home'], `with keel.onward ${onward}`);
+    seen.push(JSON.stringify([went, arrow]));
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+  assert.equal(new Set(seen).size, 1, 'the same pages and the same arrow, whatever is stored');
+});
+
+test('one small arrow at the right edge of Home points to the next page, and is only a sign', async () => {
+  for (const [width, height] of PHONES) {
+    const api = fakeSheet();
+    api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, width, height, init: TALKS });
     await settle(page);
     const arrows = page.locator('.swipe-hint');
-    const seen = async () => [await arrows.nth(0).isVisible(), await arrows.nth(1).isVisible()];
-    assert.equal(await arrows.count(), 2);
-    assert.deepEqual(await seen(), [true, true]);
-    assert.deepEqual(await arrows.evaluateAll((els) => els.map((el) => el.getAttribute('aria-hidden'))), ['true', 'true']);
+    assert.equal(await arrows.count(), 1, 'one, not two');
+    assert.equal(await arrows.isVisible(), true);
+    assert.equal(await arrows.getAttribute('aria-hidden'), 'true');
+    assert.equal(await page.locator('.tabs, .count, .pill').count(), 0, 'Home has nothing else: no row of pages, no count');
 
-    // Each at its own edge and pointing out to it, low on the screen, also with a keyboard of 300 px laid over the page.
-    const lies = async (bottom, wide = 390, on = page) => {
-      const both = await on.locator('.swipe-hint').evaluateAll((els) => els.map((el) => {
-        const { x, y, width, height } = el.getBoundingClientRect();
-        // The point of the arrow is drawn on the right; turned round it is on the left.
-        return { x, y, width, height, way: Math.sign(new DOMMatrix(getComputedStyle(el).transform).a) };
-      }));
-      assert.deepEqual(both.map((a) => a.way), [-1, 1]);
-      for (const a of both) {
-        const gap = a.way < 0 ? a.x : wide - a.x - a.width;
-        assert.ok(gap >= 4 && gap <= 16, `at the edge of ${wide}: ${gap}`);
-        assert.ok(a.width <= 24, 'small');
-        assert.ok(a.y + a.height <= bottom - 4 && a.y + a.height > bottom - 30, `just above ${bottom}`);
-      }
-      return both;
+    // At the right edge and pointing out to it, low on the screen, also with a keyboard of 300 px laid over the page.
+    const lies = async (bottom, wide = width, on = page) => {
+      const a = await on.locator('.swipe-hint').evaluate((el) => {
+        const { x, y, width: w, height: h } = el.getBoundingClientRect();
+        // The point of the arrow is drawn on the right; turned round it would be on the left.
+        return { x, y, width: w, height: h, way: Math.sign(new DOMMatrix(getComputedStyle(el).transform).a) };
+      });
+      assert.equal(a.way, 1, 'it points right');
+      const gap = wide - a.x - a.width;
+      assert.ok(gap >= 4 && gap <= 16, `at the right edge of ${wide}: ${gap}`);
+      assert.ok(a.width <= 24, 'small');
+      assert.ok(a.y + a.height <= bottom - 4 && a.y + a.height > bottom - 30, `just above ${bottom}`);
+      return a;
     };
-    await lies(844);
+    await lies(height);
     // On its side Home is narrower than the screen. A page of its own, because turning this one would put its keyboard away.
-    const side = await open(fakeSheet(), { view: 'home', mode: 'work', touch: true, width: 844, height: 390, init: TALKS });
-    await lies(390, 844, side.page);
+    const side = await open(fakeSheet(), { view: 'home', mode: 'work', touch: true, width: height, height: width, init: TALKS });
+    assert.equal(await side.page.locator('.swipe-hint').count(), 1);
+    await lies(width, height, side.page);
     await side.ctx.close();
     await page.evaluate(() => {
       document.documentElement.style.setProperty('--kb', '300px');
       document.documentElement.classList.add('kb-up');
     });
-    const both = await lies(544);
+    const a = await lies(height - 300);
 
-    // A tap on one is a tap on the empty page: the box is ready, and nothing opens.
-    for (const a of both) {
-      await page.evaluate(() => document.activeElement.blur());
-      await page.touchscreen.tap(a.x + a.width / 2, a.y + a.height / 2);
-      assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
-      assert.equal(await page.locator('.home').count(), 1);
-    }
+    // A tap on it is a tap on the empty page: the box is ready, and nothing opens.
+    await page.evaluate(() => document.activeElement.blur());
+    await page.touchscreen.tap(a.x + a.width / 2, a.y + a.height / 2);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
+    assert.equal(await page.locator('.home').count(), 1);
+    // Where the other arrow was there is nothing: a tap there is a tap on the page too.
+    assert.equal(await page.evaluate(([x, y]) => Boolean(document.elementFromPoint(x, y).closest('.swipe-hint')), [width - a.x - a.width / 2, a.y + a.height / 2]), false);
 
-    // Nothing else is on the page while something is written or said, and nothing moves when they go.
+    // Nothing else is on the page while something is written or said, and nothing moves when it goes.
     const before = await page.locator('#home-go').boundingBox();
     await page.fill('#dump', 'half a thought');
-    assert.deepEqual(await seen(), [false, false], 'not while something is written');
+    assert.equal(await arrows.isVisible(), false, 'not while something is written');
     assert.deepEqual(await page.locator('#home-go').boundingBox(), before);
     await page.fill('#dump', '');
-    assert.deepEqual(await seen(), [true, true]);
+    assert.equal(await arrows.isVisible(), true);
     await page.evaluate(() => { window.__slow = 5000; });
     await page.tap('#home-go');
-    assert.deepEqual(await seen(), [false, false], 'not while it listens');
+    assert.equal(await arrows.isVisible(), false, 'not while it listens');
     await page.tap('#home-go');
     await page.waitForSelector('#home-go[data-state="talk"]');
 
-    // A swipe towards either one leads somewhere: one way to the lists, the other to the one thing.
-    const cdp = await ctx.newCDPSession(page);
-    const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
-    for (const { way, y } of both) {
-      await page.evaluate(() => { location.hash = 'home'; });
-      await page.waitForSelector('.home');
-      await touch('touchStart', 195, y);
-      for (let i = 1; i <= 6; i += 1) await touch('touchMove', 195 + way * i * 28, y);
-      await touch('touchEnd');
-      await page.waitForTimeout(420);
-      assert.equal(await page.evaluate(() => location.hash), way === onward ? '#now' : '#one');
-      assert.equal(await arrows.count(), 0, 'on Home only');
-    }
+    // The next page lies where it points: the finger pulls it in from there. The other way there is nothing.
+    const { swipe } = await finger(ctx, page);
+    await swipe(170, { x: width / 2, y: a.y });
+    assert.equal(await pageNow(page), 'home');
+    assert.equal(await arrows.count(), 1);
+    await swipe(-170, { x: width / 2, y: a.y });
+    assert.equal(await pageNow(page), 'one');
+    assert.equal(await arrows.count(), 0, 'on Home only');
     assert.deepEqual(errors, []);
     await ctx.close();
   }
 
   const { ctx, page } = await open(fakeSheet(), { view: 'home', mode: 'work' });
   const shown = await page.locator('.swipe-hint').evaluateAll((els) => els.map((el) => getComputedStyle(el).display));
-  assert.deepEqual(shown, ['none', 'none'], 'nor where there is no finger to swipe with');
+  assert.deepEqual(shown, ['none'], 'nor where there is no finger to swipe with');
+  await ctx.close();
+});
+
+// The words of each tab, as they lie on the screen.
+const tabWords = (page) => page.evaluate(() => {
+  const nav = document.querySelector('.tabs').getBoundingClientRect();
+  return {
+    nav: { left: nav.left, right: nav.right, top: nav.top, bottom: nav.bottom },
+    wide: document.documentElement.scrollWidth,
+    tabs: [...document.querySelectorAll('.tabs .tab')].map((t) => {
+      const range = document.createRange();
+      range.selectNodeContents(t);
+      const words = range.getBoundingClientRect();
+      const box = t.getBoundingClientRect();
+      return {
+        view: t.dataset.view,
+        name: t.firstChild.textContent,
+        on: t.getAttribute('aria-current') === 'page' && t.classList.contains('is-on'),
+        letters: parseFloat(getComputedStyle(t).fontSize),
+        left: words.left, right: words.right, top: words.top, bottom: words.bottom,
+        box: { left: box.left, right: box.right, width: box.width, height: box.height },
+        cut: t.scrollWidth > t.clientWidth || words.left < box.left - 0.5 || words.right > box.right + 0.5,
+      };
+    }),
+  };
+});
+
+test('the row of pages has "One step" second, in the same order on every page that shows it, with that page marked; seven fit 320 px', async () => {
+  for (const [width, height] of PHONES) {
+    const api = fakeSheet();
+    api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+    // A count on Waiting and on Deep, of two digits: the widest the row gets.
+    for (let i = 0; i < 11; i += 1) {
+      api.add(`Waiting on shop ${i} for a quote`, { day: day(-1), labels: ['work', 'waiting'] });
+      api.add(`Write chapter ${i}`, { day: day(0), labels: ['work', 'deep'], minutes: 120, at: AT });
+    }
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, width, height });
+    await settle(page);
+    assert.equal(await page.locator('.tabs').count(), 0, 'Home has no row');
+    await page.tap('.home-list');
+    await page.waitForSelector('.tabs');
+    for (const view of ['one', 'now', 'waiting', 'deep', 'ahead', 'ledger']) {
+      await page.waitForTimeout(450);
+      await page.tap(`.tab[data-view="${view}"]`);
+      await page.waitForFunction((v) => document.body.dataset.view === v, view);
+      const at = `on ${view} at ${width}x${height}`;
+      assert.equal(await page.locator('.tabs').count(), 1, `one row ${at}`);
+      const row = await tabWords(page);
+      assert.deepEqual(row.tabs.map((t) => t.view), PAGES, `the order ${at}`);
+      assert.deepEqual(row.tabs.map((t) => t.name), TAB_NAMES, `the names ${at}`);
+      assert.deepEqual(row.tabs.filter((t) => t.on).map((t) => t.view), [view], `this page is the one marked ${at}`);
+      assert.equal(await page.locator('.tabs [aria-current]').count(), 1);
+      assert.equal(await page.locator('.tabs .count').count(), view === 'one' ? 0 : 2, 'the page of the one step shows no counts');
+      // No word over another, none cut off, none outside the row, and the page no wider than the screen.
+      assert.ok(row.wide <= width, `nothing sticks out ${at}`);
+      assert.ok(row.tabs.every((t) => !t.cut), `no word cut off ${at}`);
+      assert.ok(row.tabs.every((t) => t.letters >= 14.4 - 0.01), `the letters are as large as they were ${at}`);
+      assert.ok(row.tabs[0].left >= row.nav.left + 2 && row.tabs.at(-1).right <= row.nav.right - 2, `inside the row ${at}`);
+      assert.ok(row.tabs.every((t) => t.top >= row.nav.top && t.bottom <= row.nav.bottom), `not taller than the row ${at}`);
+      row.tabs.slice(1).forEach((t, i) => assert.ok(t.left - row.tabs[i].right >= 4, `${row.tabs[i].name} and ${t.name} keep ${(t.left - row.tabs[i].right).toFixed(1)} px between them ${at}`));
+      // Each is large enough for a finger, 44 px wide and high, and none lies over the next or outside the screen.
+      row.tabs.forEach((t) => assert.ok(t.box.width >= 44 && t.box.height >= 44, `${t.name} is ${t.box.width.toFixed(1)} by ${t.box.height.toFixed(1)} px ${at}`));
+      row.tabs.slice(1).forEach((t, i) => assert.ok(t.box.left >= row.tabs[i].box.right - 0.01, `${row.tabs[i].name} and ${t.name} do not lie over each other ${at}`));
+      assert.ok(row.tabs[0].box.left >= 0 && row.tabs.at(-1).box.right <= width + 0.01, `the row ends at ${row.tabs.at(-1).box.right.toFixed(2)} px ${at}`);
+    }
+
+    // On the page of the one step the row lies under the page, and nothing of the page under the row.
+    await page.waitForTimeout(450);
+    await page.tap('.tab[data-view="one"]');
+    await page.waitForSelector('.one');
+    const one = await page.evaluate(() => {
+      const box = (s) => document.querySelector(s).getBoundingClientRect();
+      const o = document.querySelector('.one');
+      return {
+        page: box('.one').bottom, row: box('.tabs').top, rowEnd: box('.tabs').bottom,
+        buttons: [...document.querySelectorAll('.one-do > button')].map((b) => b.getBoundingClientRect().bottom),
+        scrolls: o.scrollHeight > o.clientHeight,
+        hit: [...document.querySelectorAll('.one-step, .one-do > button')].every((b) => { const r = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }),
+      };
+    });
+    assert.ok(one.page <= one.row + 0.5, 'the page ends where the row begins');
+    assert.equal(Math.round(one.rowEnd), height, 'the row is at the bottom');
+    assert.ok(one.buttons.every((b) => b <= one.row - 8), 'the buttons stand clear of it');
+    assert.equal(one.scrolls, false, `nothing to scroll for at ${width}x${height}`);
+    assert.equal(one.hit, true, 'the step and its buttons are not covered');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  // With letters twice as large the seven are still on the screen, on the lists and on the page of the one step.
+  // And with a count on Waiting and on Deep, of two digits, which is the widest the row gets.
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  for (let i = 0; i < 11; i += 1) {
+    api.add(`Waiting on shop ${i} for a quote`, { day: day(-1), labels: ['work', 'waiting'] });
+    api.add(`Write chapter ${i}`, { day: day(0), labels: ['work', 'deep'], minutes: 120, at: AT });
+  }
+  const { ctx, page } = await open(api, { view: 'now', mode: 'work', width: 320, height: 568 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = '32px'; });
+  for (const view of ['now', 'waiting', 'deep', 'ahead', 'ledger', 'one']) {
+    await page.click(`.tab[data-view="${view}"]`);
+    await page.waitForTimeout(450);
+    const row = await tabWords(page);
+    assert.deepEqual(await page.locator('.tabs .count').allInnerTexts(), view === 'one' ? [] : ['11', '11'], `the counts are shown with large letters on ${view}`);
+    assert.ok(row.tabs[0].left >= 0 && row.tabs.at(-1).right <= 320 && row.tabs.every((t) => !t.cut), `every tab can be reached with large letters on ${view}`);
+    assert.ok(row.tabs[0].box.left >= 0 && row.tabs.at(-1).box.right <= 320.01 && row.wide <= 320, `the row ends at ${row.tabs.at(-1).box.right.toFixed(2)} px with large letters on ${view}`);
+    row.tabs.forEach((t) => assert.ok(t.box.width >= 44 && t.box.height >= 44, `${t.name} is ${t.box.width.toFixed(1)} px wide with large letters on ${view}`));
+    const counts = await page.locator('.tabs .count').evaluateAll((all) => all.map((c) => { const r = c.getBoundingClientRect(); const b = c.closest('.tab').getBoundingClientRect(); return r.left >= b.left && r.right <= b.right && r.top >= b.top && r.bottom <= b.bottom; }));
+    assert.ok(counts.every(Boolean), `each count is inside its tab with large letters on ${view}`);
+    row.tabs.slice(1).forEach((t, i) => assert.ok(t.left - row.tabs[i].right >= 4, `${row.tabs[i].name} and ${t.name} apart with large letters on ${view}`));
+  }
+  for (const act of ['card-done', 'card-rest', 'one-stuck']) {
+    const clear = await page.locator(`.one [data-act="${act}"]`).evaluate((b) => {
+      b.scrollIntoView({ block: 'nearest' });
+      const r = b.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= document.querySelector('.tabs').getBoundingClientRect().top + 1 && b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    });
+    assert.equal(clear, true, `${act} can be reached above the row with large letters`);
+  }
+  await ctx.close();
+});
+
+test('the tab "One step" asks for the one step as the swipe does, and the row leads away from it', async () => {
+  const USED = { asked: 4, taken: 1, ignored: 3, offered: 5, day: day(-1) };
+  const begin = `localStorage.getItem('keel.use') || localStorage.setItem('keel.use', ${JSON.stringify(JSON.stringify(USED))})`;
+  const used = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('keel.use')));
+  const state = (page) => page.evaluate(() => ({ hash: location.hash, spare: Boolean(history.state && history.state.spare), view: document.body.dataset.view }));
+
+  // By the swipe, for comparison.
+  const a = fakeSheet();
+  a.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const swiped = await open(a, { view: 'home', mode: 'work', touch: true, init: begin });
+  await settle(swiped.page);
+  await (await finger(swiped.ctx, swiped.page)).left();
+  assert.equal(await pageNow(swiped.page), 'one');
+  const bySwipe = await used(swiped.page);
+  assert.deepEqual([bySwipe.asked, bySwipe.taken, bySwipe.ignored], [5, 1, 3], 'a swipe counts as asking, and says nothing about the line on Home');
+  await swiped.ctx.close();
+
+  // By the tab, from a list.
+  const api = fakeSheet();
+  const task = api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  api.add('Order the chairs', { day: day(0), labels: ['work'], at: { ...AT, impact: 10 } });
+  const { ctx, page, errors } = await open(api, { view: 'waiting', mode: 'work', init: begin });
+  await page.click('.tab[data-view="one"]');
+  await page.waitForSelector('.one');
+  assert.deepEqual(await state(page), { hash: '#one', spare: false, view: 'one' });
+  assert.match(await page.locator('.one').innerText(), /^Làm gì\?\s+Book the venue\s+Done\s+Not now\s+I’m stuck$/);
+  assert.deepEqual(await used(page), bySwipe, 'the tab counts exactly as the swipe does');
+  await page.waitForTimeout(450);
+  await page.click('.tab[data-view="one"]');
+  assert.equal((await used(page)).asked, 5, 'a tap on the tab of the page that is open asks nothing');
+  assert.match(await stepText(page), /Book the venue/);
+
+  // The row leads on to a list, and back here the same step is asked for again.
+  await page.click('.tab[data-view="ahead"]');
+  await page.waitForSelector('.view-ahead');
+  assert.equal(await page.locator('.one').count(), 0);
+  await page.waitForTimeout(450);
+  await page.click('.tab[data-view="one"]');
+  await page.waitForSelector('.one');
+  assert.equal((await used(page)).asked, 6);
+
+  // Home from here is as empty as when the app opens, as after a swipe back or the words at the top.
+  await page.waitForTimeout(450);
+  await page.click('.tab[data-view="home"]');
+  await page.waitForSelector('.home');
+  assert.deepEqual(await state(page), { hash: '', spare: true, view: 'home' });
+  assert.equal(await page.locator('.tabs').count(), 0);
+  await page.goBack();
+  await page.waitForSelector('.view-ahead');
+  assert.equal(await page.locator('.one').count(), 0, 'Back never brings up the one step');
+
+  // Done there leaves as it did: the task is finished, and the page is Home.
+  await page.waitForTimeout(450);
+  await page.click('.tab[data-view="one"]');
+  await page.waitForSelector('.one');
+  await page.waitForTimeout(450);
+  await page.click('.one [data-act="card-done"]');
+  await page.waitForSelector('.home');
+  assert.equal(await onHome(page), true);
+  await settle(page);
+  assert.deepEqual(api.open().map((t) => t.id).includes(task.id), false, 'Done finished it');
+  assert.deepEqual(errors, []);
   await ctx.close();
 });
 
@@ -8022,8 +8276,7 @@ test('a sheet broken by hand, with a task that is a step of itself, does not fre
   const { ctx, page, errors } = await open(api, { view: 'ledger' });
   for (const t of [c, a]) {
     await page.fill('#search', t.content);
-    await page.click(`[data-row="${t.id}"] .title`);
-    await page.locator(`[data-row="${t.id}"] [data-act="done"]`).first().click();
+    await finish(page, t.id);
     await settle(page);
     assert.equal(api.rows().get(t.id).checked, true);
   }
@@ -8109,6 +8362,7 @@ test('a bundle is one line in the list, opens with a tap, and a task can be take
   await page.click('.bundle');
   assert.equal(await page.locator('.mates > li').count(), 2);
   await page.locator('.mates .title', { hasText: 'Order lunch' }).click();
+  await page.waitForTimeout(1050); // the page is scrolled to that button, and a tap on the spot of the one before is a second one for a second
   await page.click('[data-act="unbundle"]');
   await settle(page);
   assert.equal(api.rows().get(lunch.id).bundle, '-');
@@ -8255,6 +8509,374 @@ test('on the receipt, a thought made from a task typed for today and made a task
   await ctx.close();
 });
 
+// ---------- the mark beside a task ----------
+
+// The row of a task that is in sight last on the page: in the Ledger one task can stand in more than one list.
+const rowOf = (page, id) => page.locator(`.task[data-row="${id}"]`).last();
+const isOpen = (page, id) => rowOf(page, id).locator('> .task-line .title').getAttribute('aria-expanded').then((v) => v === 'true');
+const choicesOf = (page, id) => rowOf(page, id).locator('> .detail > .choices').first().locator('button').allInnerTexts();
+const asLists = (all) => JSON.stringify(all.map((t) => [t.checked, t.due && t.due.date, t.labels, t.updated_at]));
+
+test('a tap on the mark beside a task opens its options, as the words do, and finishes nothing, in every list', async () => {
+  const api = fakeSheet();
+  const add = (text, impact, more = {}) => api.add(text, { day: day(0), labels: ['work'], at: { ...AT, impact }, ...more });
+  const [lead, chairs] = [add('Book the hall', 95), add('Order the chairs', 85)];
+  const signs = add('Paint the signs', 80, { bundle: 'Open day' });
+  const flags = add('Hang the flags', 20, { bundle: 'Open day' });
+  add('Print the banner', 60);
+  const yard = add('Sweep the yard', 40);
+  const report = add('Write the yearly report', 50, { labels: ['work', 'deep'], minutes: 120 });
+  const loose = api.add('Loose note about the shed', { labels: ['work'] });
+  const all = [lead, chairs, signs, flags, yard, report, loose];
+  const { ctx, page, errors } = await open(api, { mode: 'work', touch: true });
+  await settle(page);
+  const was = asLists(all);
+  const seen = [];
+  const tryIt = async (where, t, { inRow = false } = {}) => {
+    const mark = rowOf(page, t.id).locator('> .task-line > .opens');
+    await page.waitForTimeout(1050); // each one is scrolled to the same place, where the tap before it was
+    const turned = () => mark.evaluate((el) => getComputedStyle(el, '::after').transform);
+    const closed = await turned();
+    assert.equal(await isOpen(page, t.id), false, where);
+    // As large as a finger, and nothing else lies on it.
+    const half = inRow ? 25.6 : 21.6; // half of what the circle before it took: 51.2 px in the first row, 43.2 in the others
+    const reach = await mark.evaluate((el, by) => {
+      el.scrollIntoView({ block: 'center' });
+      const b = el.getBoundingClientRect();
+      const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+      return [[0, 0], [-by, 0], [by, 0], [0, -by], [0, by]].every(([dx, dy]) => document.elementFromPoint(x + dx, y + dy) === el);
+    }, half);
+    assert.equal(reach, true, `${where}: ${half} px each way take the tap`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), true, `${where}: open`);
+    assert.notEqual(await turned(), closed, `${where}: the mark turns`);
+    assert.equal(await page.locator('.is-leaving').count(), 0, `${where}: nothing slides away`);
+    const first = await choicesOf(page, t.id);
+    if (inRow) assert.equal(first.includes('Done'), false, `${where}: no second Done`);
+    else {
+      assert.equal(first[0], 'Done', `${where}: Done comes first`);
+      assert.equal(first.includes('Tomorrow'), true, where);
+      assert.equal(await rowOf(page, t.id).locator('> .detail > .choices > button').first().evaluate((el) => getComputedStyle(el).backgroundColor === getComputedStyle(document.querySelector('.capture .primary')).backgroundColor), true, `${where}: in the look of the main button`);
+    }
+    await page.waitForTimeout(350); // a row that is finished slides away for 260 ms
+    assert.equal(await isOpen(page, t.id), true, `${where}: still there and open`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), false, `${where}: a tap on the mark of an open row closes it`);
+    assert.equal(await turned(), closed, `${where}: and the mark turns back`);
+    // The words lead to the same.
+    await page.waitForTimeout(1050);
+    await rowOf(page, t.id).locator('> .task-line .title').tap();
+    assert.deepEqual([await isOpen(page, t.id), await choicesOf(page, t.id)], [true, first], `${where}: the words do the same`);
+    await mark.tap();
+    assert.equal(await isOpen(page, t.id), false, where);
+    // No tick in a closed row: the only thing there that finishes is the button Done of the first row.
+    assert.deepEqual(await page.locator('.task-line [data-act="done"]').allInnerTexts(), await page.locator('.lead').count() ? ['Done'] : [], where);
+    seen.push(where);
+  };
+  await tryIt('Now, the first row', lead, { inRow: true });
+  await tryIt('Now, the second row', chairs);
+  await tryIt('Now, a row with others behind it', signs);
+  await page.locator('.bundle').tap();
+  await tryIt('Now, a row of a bundle', flags);
+  await tryIt('Now, deep work', report);
+  await page.locator('[data-act="rest"]').tap();
+  await tryIt('Now, the rest of today', yard);
+  await page.locator('.tab[data-view="deep"]').tap();
+  await tryIt('Deep', report);
+  await page.locator('.tab[data-view="ledger"]').tap();
+  await tryIt('Ledger, no date yet', loose);
+  await page.fill('#search', 'the');
+  await tryIt('the search', chairs);
+  await settle(page);
+  assert.equal(seen.length, 9);
+  assert.equal(asLists(all), was, 'nothing was changed on any task');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('Done in the options finishes the task, with Undo, in the lists and in the search', async () => {
+  const api = fakeSheet();
+  const names = ['Book the hall', 'Order the chairs', 'Print the banner'];
+  const [, chairs, banner] = names.map((n, i) => api.add(n, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - i * 10 } }));
+  const call = api.add('Call the caterer', { day: day(9), labels: ['work'] });
+  const report = api.add('Write the yearly report', { day: day(0), labels: ['work', 'deep'], minutes: 120 });
+  const keys = api.add('Waiting on Ms Y for the keys', { day: day(2), labels: ['work', 'waiting'] });
+  const { ctx, page, errors } = await open(api, { mode: 'work' });
+  for (const [view, t] of [['now', chairs], ['deep', report], ['ahead', call], ['waiting', keys], ['ledger', banner]]) {
+    if (view !== 'now') await page.click(`.tab[data-view="${view}"]`);
+    if (view === 'ledger') await page.fill('#search', t.content);
+    await rowOf(page, t.id).locator('> .task-line .title').click();
+    assert.equal((await choicesOf(page, t.id))[0], 'Done', view);
+    // A reader hears which task it finishes, and the name starts with the word on it, so speech control finds it.
+    await rowOf(page, t.id).getByRole('button', { name: `Done: ${t.content}`, exact: true }).click();
+    await settle(page);
+    assert.equal(t.checked, true, view);
+    assert.equal(await toastText(page), 'Done. Undo', view);
+    await page.click('.toast [data-act="undo"]');
+    await settle(page);
+    assert.equal(t.checked, false, `${view}: Undo brings it back`);
+    assert.equal(await isOpen(page, t.id), false, `${view}: with its options closed`);
+  }
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('the small circles of the steps inside an opened task still tick a step at the first tap', async () => {
+  const api = fakeSheet();
+  const party = api.add('Get the open day ready', { day: day(0), labels: ['work'], at: { ...AT, impact: 60 } });
+  const [list, signs] = ['Write the guest list', 'Print the signs'].map((n, i) => api.add(n, { parent: party.id, order: i + 1 }));
+  api.add('Book the hall', { day: day(0), labels: ['work'], at: { ...AT, impact: 95 } });
+  const { ctx, page, errors } = await open(api, { mode: 'work', touch: true });
+  await page.locator(`.task[data-row="${party.id}"] > .task-line > .opens`).tap();
+  const tick = (t) => page.locator(`.kids .check.small[data-id="${t.id}"]`);
+  assert.equal(await tick(list).getAttribute('aria-label'), 'Finish Write the guest list');
+  assert.deepEqual(await tick(list).evaluate((el) => [getComputedStyle(el).borderRadius, Math.round(el.getBoundingClientRect().width * 10)]), ['50%', 184]);
+  // One right after the other: they lie close together, and both count.
+  await page.waitForTimeout(1050);
+  await tick(list).tap();
+  await page.waitForFunction((id) => !document.querySelector(`.kids [data-id="${id}"]`), list.id);
+  await tick(signs).tap();
+  await settle(page);
+  assert.deepEqual([list.checked, signs.checked, party.checked], [true, true, false], 'the steps are done and the task is not');
+  assert.equal(await isOpen(page, party.id), true, 'and it is still open');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('opening and closing leaves the row that was tapped where it is on the screen', async () => {
+  for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], description: 'One line\nand another\nand one more', at: { ...AT, impact: 95 - i * 10 } }));
+    const loose = api.add('Loose note about the shed', { labels: ['work'], description: 'One line\nand another\nand one more' });
+    const { ctx, page, errors } = await open(api, { mode: 'work', touch: true, width, height });
+    await settle(page);
+    const top = (t) => rowOf(page, t.id).locator('> .task-line .title').evaluate((el) => el.getBoundingClientRect().top);
+    const stays = async (what, t, { place = 'center' } = {}) => {
+      const mark = rowOf(page, t.id).locator('> .task-line > .opens');
+      for (const now of ['opens', 'closes']) {
+        await page.waitForTimeout(1050);
+        if (now === 'opens') await mark.evaluate((el, block) => el.scrollIntoView({ block }), place);
+        else if (place === 'end') await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        const before = await top(t);
+        const [x, y] = await mark.evaluate((el) => [el.getBoundingClientRect().x + 12, el.getBoundingClientRect().y + 12]);
+        // Scrolled so far down that the row itself is out of sight, only the words can be asked: a key opens it there.
+        if (await mark.evaluate((el, at) => document.elementFromPoint(...at) !== el, [x, y])) await mark.evaluate((el) => el.click());
+        else await page.touchscreen.tap(x, y);
+        assert.equal(await isOpen(page, t.id), now === 'opens', `${what} ${now} at ${size}`);
+        const moved = await top(t) - before;
+        assert.ok(Math.abs(moved) < 1, `${what} ${now} at ${size}: it moved ${moved} px`);
+      }
+    };
+    await stays('the first row', all[0]);
+    await stays('the second row', all[1]);
+    await page.locator('[data-act="rest"]').tap();
+    // The page ends right below the last row, so it gets too short when that one closes.
+    await stays('the last row, scrolled to the end', all[5], { place: 'end' });
+    const extra = () => page.evaluate(() => document.querySelector('#app').style.paddingBottom);
+    if (height === 390) assert.notEqual(await extra(), '', 'the page was too short for that, so it has some room at its end');
+    await page.locator('.tab[data-view="ledger"]').tap();
+    assert.equal(await extra(), '', 'which is gone with the next page');
+    await page.fill('#search', 'loose');
+    assert.ok(await page.locator(`.task[data-row="${loose.id}"]`).count() >= 2, 'it stands higher up as well, and opens there too');
+    await stays('a row in the search', loose);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+});
+
+test('the second half of a double tap finishes nothing: not on the mark, not on the words, not where Done has just come up', async () => {
+  let nextDone = 0;
+  for (const [width, height] of [[390, 844], [320, 568], [844, 390]]) {
+    const size = `${width}x${height}`;
+    const api = fakeSheet();
+    const all = ['Book the hall', 'Order the chairs', 'Print the banner', 'Sweep the yard', 'Write the list', 'Fold the napkins'].map((t, i) => api.add(t, { day: day(0), labels: ['work'], at: { ...AT, impact: 95 - i * 10 } }));
+    const [hall, chairs, banner] = all;
+    const party = api.add('Get the open day ready', { labels: ['work'] });
+    let steps = [];
+    const water = api.add('Water the plants', { day: day(9), labels: ['work'], every: 'every day' });
+    const call = api.add('Call the caterer', { day: day(9), labels: ['work'] });
+    const offer = api.add('Read the offer', { labels: ['work'], description: 'https://example.com/offer' });
+    const { ctx, page, errors } = await open(api, { mode: 'work', touch: true, width, height, init: `${CLOCK}${LINKS}` });
+    await settle(page);
+    const facts = () => JSON.stringify([...all, party, ...steps, water, call, offer].map((t) => [t.checked, t.due && t.due.date, t.labels]));
+    const under = {};
+    // A tap at a place in a button, and a second one as much later as a slow double tap can be, some pixels beside it.
+    // [fx, fy] is the place: 0 is the left or upper edge, 1 the right or lower one.
+    const twice = async (what, button, [fx, fy], [dx, dy], gap, ready) => {
+      await ahead(page, 1200);
+      await button.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      const b = await button.boundingBox();
+      const [x, y] = [b.x + 3 + (b.width - 6) * fx, b.y + 2 + (b.height - 4) * fy];
+      const first = await page.evaluate(() => Date.now());
+      await page.touchscreen.tap(x, y);
+      await page.waitForFunction(ready[0], ready[1]);
+      await page.waitForTimeout(30);
+      const openOnes = () => page.evaluate(() => [...document.querySelectorAll('[aria-expanded="true"]')].map((el) => el.dataset.id).join(' '));
+      const opened = await openOnes();
+      await page.evaluate((at) => { window.ahead += Math.max(0, at - Date.now()); }, first + gap);
+      const hit = await page.evaluate(([a, c]) => {
+        const el = (document.elementFromPoint(a, c) || document.body).closest('[data-act], a[href]');
+        return el ? [el.dataset.act || 'link', el.dataset.id].join(' ').trim() : '';
+      }, [x + dx, y + dy]);
+      under[what] = [...(under[what] || []), hit];
+      await page.touchscreen.tap(x + dx, y + dy);
+      await page.waitForTimeout(60);
+      const say = `${what}, ${gap} ms later, ${dx} and ${dy} px beside it, at ${size}, on ${hit || 'nothing'}`;
+      assert.equal(await page.locator('.is-leaving').count(), 0, `nothing slides away: ${say}`);
+      return { opened, now: await openOnes(), say };
+    };
+    const expanded = ([id, yes]) => [...document.querySelectorAll(`.title[data-id="${id}"]`)].at(-1).getAttribute('aria-expanded') === String(yes);
+    const shut = async (t) => {
+      await ahead(page, 1200);
+      if (await isOpen(page, t.id)) await rowOf(page, t.id).locator('> .task-line .title').tap();
+    };
+    const beside = [[0, 0], [0, 12], [0, 24], [0, 38], [24, 24], [-24, 24], [0, -24]];
+
+    // On the mark and on the words, right at their lower edge, from where the options are nearest.
+    const start = facts();
+    const opening = async (list, t) => {
+      for (const [what, part] of [['the mark', '> .task-line > .opens'], ['the words', '> .task-line .title']]) {
+        const button = rowOf(page, t.id).locator(part);
+        if (!(await button.count())) continue; // Ahead has the day there
+        for (const [i, off] of beside.entries()) {
+          const { say } = await twice(`${what} in ${list}`, button, [what === 'the mark' ? 0.5 : 0, 1], off, [80, 450, 900][i % 3], [expanded, [t.id, true]]);
+          await page.waitForTimeout(300); // what is finished or moved slides away for 260 ms first
+          assert.equal(facts(), start, say);
+          assert.equal(await page.locator('.toast').count(), 0, say);
+          await shut(t);
+        }
+      }
+    };
+    await opening('Now, the first row', hall);
+    await opening('Now, the second row', chairs);
+    await page.locator('.tab[data-view="ahead"]').tap();
+    await opening('Ahead', call);
+    assert.ok(under['the words in Ahead'].includes(`done ${call.id}`), `Done lies that close there: ${under['the words in Ahead']}`);
+    // The other choices lie as close. Not one of them is taken either.
+    await rowOf(page, call.id).locator('> .task-line .title').tap();
+    const [left, wide, to] = await rowOf(page, call.id).evaluate((el) => {
+      const [t, b] = ['.title', '[data-act="move"][data-days="1"]'].map((q) => el.querySelector(q).getBoundingClientRect());
+      return [t.x, t.width, b.x + b.width / 2];
+    });
+    await shut(call);
+    for (const gap of [80, 900]) {
+      const { say } = await twice('the words over Tomorrow', rowOf(page, call.id).locator('> .task-line .title'), [(to - left - 3) / (wide - 6), 1], [0, 38], gap, [expanded, [call.id, true]]);
+      await page.waitForTimeout(300);
+      assert.equal(facts(), start, say);
+      await shut(call);
+    }
+    assert.deepEqual(under['the words over Tomorrow'], [`move ${call.id}`, `move ${call.id}`]);
+    await page.locator('.tab[data-view="ledger"]').tap();
+    await page.fill('#search', party.content);
+    await opening('the search', party);
+    // A link at the top of the notes, a little below the mark and to the right of it.
+    await page.fill('#search', offer.content);
+    await twice('the mark, over a link', rowOf(page, offer.id).locator('> .task-line > .opens'), [1, 1], [16, 32], 450, [expanded, [offer.id, true]]);
+    assert.deepEqual([under['the mark, over a link'], await links(page)], [['link'], []], 'the link lies there and was not followed');
+    await page.fill('#search', party.content);
+
+    // The last step ticked: its line goes, and Done of the whole task comes up where it was.
+    for (const [i, off] of [[0, 0], [0, 12], [0, 24]].entries()) {
+      steps = [...steps, api.add(`Bring table ${i + 1}`, { parent: party.id })];
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.waitForFunction((id) => document.querySelector(`.task[data-row="${id}"]`).innerText.includes('1 item inside'), party.id);
+      await ahead(page, 1200);
+      if (!(await isOpen(page, party.id))) await rowOf(page, party.id).locator('> .task-line .title').tap();
+      const tick = rowOf(page, party.id).locator('.kids .check.small');
+      const { say } = await twice('the last step', tick, [0.5, 0.5], off, 450, [() => !document.querySelector('.kids')]);
+      await settle(page);
+      assert.deepEqual([steps[i].checked, party.checked, party.due], [true, false, null], say);
+    }
+    assert.ok(under['the last step'].includes(`done ${party.id}`), `Done comes up there: ${under['the last step']}`);
+
+    // One that repeats stays in the search when it is done, so its own Done could be there again.
+    await page.fill('#search', water.content);
+    for (const [i, off] of [[0, 0], [0, 12], [12, 0]].entries()) {
+      await ahead(page, 1200);
+      await rowOf(page, water.id).locator('> .task-line .title').tap();
+      const { say } = await twice('Done of one that repeats', rowOf(page, water.id).locator('> .detail .primary'), [0.5, 0.5], off, 450, [expanded, [water.id, false]]);
+      await settle(page);
+      assert.equal(water.due.date, day(10 + i), `one day further, not two: ${say}`);
+    }
+
+    // Done moves the list up. The next one is open too, so its Done comes to lie where the first one was.
+    await page.locator('.tab[data-view="now"]').tap();
+    await ahead(page, 1200);
+    if (await page.locator('[data-act="all"][aria-expanded="false"]').count()) await page.locator('[data-act="all"]').tap();
+    await ahead(page, 1200);
+    const back = async (t) => {
+      await settle(page);
+      await page.locator('.toast [data-act="undo"]').tap();
+      await settle(page);
+      assert.equal(t.checked, false);
+    };
+    // Or it is closed, and then the words of one further down lie there.
+    for (const [off, both] of [[[0, 0], true], [[0, 24], true], [[24, 0], true], [[0, 0], false], [[0, -14], false], [[0, -28], false], [[24, 24], false]]) {
+      await shut(banner);
+      for (const t of both ? [chairs, banner] : [chairs]) {
+        await ahead(page, 1200);
+        if (!(await isOpen(page, t.id))) await rowOf(page, t.id).locator('> .task-line > .opens').tap();
+      }
+      const { opened, now, say } = await twice('Done in the options', rowOf(page, chairs.id).locator('> .detail .primary'), [0.5, 0.5], off, 450, [(id) => !document.querySelector(`.task[data-row="${id}"]`), chairs.id]);
+      assert.equal(now, opened, `nothing opens or closes: ${say}`);
+      await page.waitForTimeout(300);
+      assert.equal(await toastText(page), 'Done. Undo', say);
+      await settle(page);
+      assert.deepEqual(all.map((t) => [t.checked, t.due.date]), all.map((t) => [t === chairs, day(0)]), say);
+      await back(chairs);
+    }
+    assert.ok(under['Done in the options'].includes(`done ${banner.id}`), `the Done of the next one lies there: ${under['Done in the options']}`);
+    assert.ok(under['Done in the options'].some((what) => what.startsWith('toggle')), `and the words of another one: ${under['Done in the options']}`);
+    await shut(banner);
+    // The first row has its Done in the row, and the next one takes its place there.
+    const { say } = await twice('Done in the first row', rowOf(page, hall.id).locator('.lead-actions .primary'), [0.5, 0.5], [0, 0], 450, [(id) => !document.querySelector(`.task[data-row="${id}"]`), hall.id]);
+    await settle(page);
+    assert.deepEqual([hall.checked, ...all.slice(1).map((t) => t.checked)], [true, false, false, false, false, false], say);
+    if (under['Done in the first row'][0] === `done ${chairs.id}`) nextDone += 1;
+    // A second later it counts again.
+    await ahead(page, 1200);
+    await rowOf(page, chairs.id).locator('.lead-actions .primary').tap();
+    await settle(page);
+    assert.equal(chairs.checked, true);
+    assert.deepEqual(errors, [], size);
+    await ctx.close();
+  }
+  assert.ok(nextDone >= 2, `after Done in the first row the Done of the next one lies there: at ${nextDone} of 3 sizes`);
+});
+
+test('with a keyboard and a reader the words are the one button that opens a task, and Done is the next step from there', async () => {
+  const api = fakeSheet();
+  const [hall, chairs] = ['Book the hall', 'Order the chairs'].map((n, i) => api.add(n, { day: day(0), labels: ['work'], at: { ...AT, impact: 90 - i * 10 } }));
+  const { ctx, page, errors } = await open(api, { mode: 'work' });
+  // The mark is neither named nor reached. What opens the task says its name, and whether it is open.
+  const row = rowOf(page, chairs.id);
+  assert.deepEqual(await row.locator('.opens').evaluate((el) => [el.getAttribute('aria-hidden'), el.tabIndex]), ['true', -1]);
+  assert.equal(await row.getByRole('button').count(), 1);
+  assert.equal(await row.getByRole('button', { name: 'Order the chairs', expanded: false }).count(), 1);
+  const on = () => page.evaluate(() => [document.activeElement.innerText, document.activeElement.dataset.act, document.activeElement.dataset.id]);
+  await page.locator('.lead-actions button').last().focus();
+  await page.keyboard.press('Tab');
+  assert.deepEqual(await on(), ['Order the chairs', 'toggle', chairs.id], 'from the first row straight to the words of the second');
+  await page.keyboard.press('Enter');
+  assert.equal(await row.getByRole('button', { name: 'Order the chairs', expanded: true }).count(), 1);
+  assert.deepEqual(await on(), ['Order the chairs', 'toggle', chairs.id], 'the keyboard is still there');
+  await page.keyboard.press('Tab');
+  assert.deepEqual(await on(), ['Done', 'done', chairs.id]);
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Done: Order the chairs', 'a reader hears which task Done is for');
+  assert.equal(await row.getByRole('button', { name: 'Done: Order the chairs', exact: true }).count(), 1);
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Space');
+  assert.deepEqual([await isOpen(page, chairs.id), await on()], [false, ['Order the chairs', 'toggle', chairs.id]], 'and closed the same way');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter'); // keys one right after the other: none of them is taken for a second tap
+  await settle(page);
+  assert.deepEqual([chairs.checked, hall.checked], [true, false]);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 test('a day you choose is kept: the card offers other things early, but not that one', async () => {
   const api = fakeSheet();
   const a = api.add('Call the bank', { day: day(0), labels: ['work'], at: { ...AT, impact: 90 } });
@@ -8318,3 +8940,171 @@ for (const width of [320, 390, 1280]) {
     await ctx.close();
   });
 }
+
+// ---------- v21, the round after the independent check ----------
+
+test('while the five minutes run a swipe turns no page, in either direction, and the clock goes on', async () => {
+  const api = fakeSheet();
+  api.add('Book the hall', { day: day(0), labels: ['work'], step: 'Email the caretaker', at: AT });
+  for (const [width, height] of PHONES) {
+    const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, width, height, init: CLOCK });
+    const { left, right, swipe } = await finger(ctx, page);
+    await settle(page);
+    await askNow(page);
+    await openWays(page, 'move-ways', 'ways-five');
+    await page.waitForSelector('.five');
+    await ahead(page, 1200);
+    const clock = () => page.evaluate(() => [Boolean(document.querySelector('.five')), Boolean(document.querySelector('#five-clock[role="timer"]')), document.querySelectorAll('[data-act="five-stop"]').length]);
+    for (const [name, move] of [['left', left], ['right', right], ['left, a long way', () => swipe(-(width - 80))], ['right, a long way', () => swipe(width - 80)]]) {
+      await move();
+      const at = `a finger that moves ${name} at ${width}x${height}`;
+      assert.equal(await pageNow(page), 'one', `${at} turns no page`);
+      assert.deepEqual(await clock(), [true, true, 1], `${at} leaves the clock running`);
+      assert.equal(await sprungBack(page), 0, `${at}: the page sprang back`);
+    }
+    assert.equal(await askedTimes(page), 1, 'and nothing more was asked');
+    // Its own button is the way out, and from the step the pages turn again.
+    await ahead(page, 1200);
+    await page.tap('[data-act="five-stop"]');
+    await page.waitForSelector('[data-act="one-stuck"]');
+    await ahead(page, 1200);
+    await left();
+    assert.equal(await pageNow(page), 'now', 'after Stop a swipe turns the page as before');
+    await settle(page);
+    assert.equal(api.open().length, 1, 'no swipe finished the task');
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+});
+
+test('"Asked for N times" counts asking only: from Home by swipe or line, the tab, and words. Passing through from Now is not asking', async () => {
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const claude = fakeClaude();
+  claude.answer = () => sorted({ title: 'Water the plants', day: day(3) });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true, claude, init: withKey() });
+  const { left, right } = await finger(ctx, page);
+  await settle(page);
+  const shows = async (n, how) => {
+    assert.equal(await pageNow(page), 'one', how);
+    assert.match(await stepText(page), /Book the venue/, `the step is shown ${how}`);
+    assert.equal(await askedTimes(page), n, how);
+  };
+
+  await left();
+  await shows(1, 'by a swipe from Home');
+  await left();
+  assert.equal(await pageNow(page), 'now');
+  await right();
+  await shows(1, 'by a swipe from Now, on the way back: shown, and not counted');
+  await left();
+  await right();
+  await shows(1, 'and the same a second time');
+  await right();
+  assert.equal(await pageNow(page), 'home');
+  assert.equal(await askedTimes(page), 1, 'back on Home nothing was added');
+
+  // The line under a saved thought.
+  await page.fill('#dump', 'water the plants');
+  await page.press('#dump', 'Enter');
+  await page.waitForSelector('.what-now');
+  await page.tap('.what-now');
+  await page.waitForSelector('.one');
+  await shows(2, 'by the line "Show me one step"');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('keel.use')).taken), 1, 'and the line knows it was used');
+
+  // The tab, from a list.
+  await left();
+  await left();
+  assert.equal(await pageNow(page), 'waiting');
+  await page.waitForTimeout(450);
+  await page.tap('.tab[data-view="one"]');
+  await page.waitForSelector('.one');
+  await shows(3, 'by a tap on the tab "One step"');
+  // And from Now, where a swipe does not count, the tab does.
+  await left();
+  await page.waitForTimeout(450);
+  await page.tap('.tab[data-view="one"]');
+  await page.waitForSelector('.one');
+  await shows(4, 'by a tap on the tab from Now');
+
+  // Words that ask.
+  await right();
+  assert.equal(await pageNow(page), 'home');
+  await askNow(page);
+  await shows(5, 'by typed words that ask');
+
+  // The Ledger says the same number.
+  await page.waitForTimeout(450);
+  await page.tap('.tab[data-view="ledger"]');
+  await page.waitForSelector('.view-ledger');
+  assert.match(await page.locator('#app').innerText(), /Asked for 5 times on this device/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('with a keyboard, Enter or Space on a tab of the row leaves the keyboard on that tab in the new row', async () => {
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const { ctx, page, errors } = await open(api, { mode: 'work' });
+  const on = () => page.evaluate(() => {
+    const el = document.activeElement;
+    return [el.tagName, el.className, el.dataset.view || el.id, el.getAttribute('aria-current'), document.body.dataset.view, el.isConnected && el.closest('.tabs') !== null];
+  });
+  for (const [view, key] of [['waiting', 'Enter'], ['deep', 'Space'], ['ledger', 'Enter'], ['one', 'Space'], ['ahead', 'Enter'], ['one', 'Enter'], ['now', 'Space']]) {
+    await page.waitForTimeout(450);
+    await page.focus(`.tab[data-view="${view}"]`);
+    await page.keyboard.press(key);
+    await page.waitForFunction((v) => document.body.dataset.view === v, view);
+    assert.deepEqual(await on(), ['BUTTON', 'tab is-on', view, 'page', view, true], `${key} on the tab ${view}`);
+  }
+  // From there the next key goes on along the row, not to the top of the page.
+  await page.keyboard.press('Tab');
+  assert.deepEqual((await on()).slice(0, 3), ['BUTTON', 'tab', 'waiting'], 'Tab leads on to the next tab');
+  // Home has no row: there the keyboard is in the box, as always.
+  await page.focus('.tab[data-view="home"]');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#dump');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'dump');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('a touch the phone takes away (touchcancel) leaves the page where it was, at 0 px, on Home, One step and Now', async () => {
+  const api = fakeSheet();
+  api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
+  const { ctx, page, errors } = await open(api, { view: 'home', mode: 'work', touch: true });
+  const cdp = await ctx.newCDPSession(page);
+  const { left } = await finger(ctx, page);
+  await settle(page);
+  const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchCancel' ? [] : [{ x, y }] });
+  const moved = () => page.evaluate(() => {
+    const el = document.querySelector('.home') || document.querySelector('.one') || document.querySelector('#main');
+    return new DOMMatrix(getComputedStyle(el).transform).e;
+  });
+  for (const view of ['home', 'one', 'now']) {
+    assert.equal(await pageNow(page), view);
+    const asked = await askedTimes(page);
+    for (const dx of [-200, 200]) {
+      const x = dx < 0 ? 330 : 60;
+      await touch('touchStart', x, 422);
+      for (let i = 1; i <= 6; i += 1) {
+        await touch('touchMove', x + (dx * i) / 6, 422);
+        await page.waitForTimeout(16);
+      }
+      assert.notEqual(await moved(), 0, `the page follows the finger on ${view}`);
+      await touch('touchCancel');
+      await page.waitForTimeout(420);
+      assert.equal(await moved(), 0, `after the touch was taken away the page is at 0 px on ${view}, finger ${dx < 0 ? 'left' : 'right'}`);
+      assert.equal(await pageNow(page), view, `and no page was turned on ${view}`);
+    }
+    assert.equal(await askedTimes(page), asked, 'nothing was asked');
+    // The next swipe is a whole one again.
+    await left();
+    assert.equal(await pageNow(page), PAGES[PAGES.indexOf(view) + 1], `from ${view} the next swipe turns the page`);
+  }
+  await settle(page);
+  assert.equal(api.open().length, 1, 'nothing was finished');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
