@@ -1,0 +1,10 @@
+/* The brain dump page. It looks like Home in the app and takes its styles from css/app.css. Only what is different is here. */
+
+.home-bar { min-height: calc(3.35rem + env(safe-area-inset-top)); } /* as high as on Home, where a button stands in it */
+
+.steps { margin: 1.75rem 0 0; padding: 0; list-style: none; counter-reset: step; }
+.steps li { position: relative; padding: 0.55rem 0 0.55rem 2.4rem; font-size: 1.05rem; line-height: 1.45; counter-increment: step; }
+.steps li::before { content: counter(step); position: absolute; left: 0; color: var(--accent); font: 700 1.05rem/1.45 var(--display); }
+.gate-lede { text-wrap: balance; }
+.gate .field { min-height: 2.75rem; }
+.gate .link { display: inline-flex; align-items: center; min-height: 2.75rem; }
