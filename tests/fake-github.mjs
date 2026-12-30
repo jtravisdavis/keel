@@ -109,6 +109,13 @@ export function fakeGitHub({ isPrivate = true, login = 'someone', repo = 'lam-gi
     const at = saves.find((c) => c.sha === q.get('ref'));
     const now = at ? at.file : files.get(file);
     if (method === 'GET') {
+      const inside = [...files].filter(([p]) => p.startsWith(`${file}/`));
+      if (!now && inside.length) {
+        // A folder: the names and versions of what is in it.
+        const tag = `"${inside.map(([, f]) => f.sha).join()}"`;
+        if (etag === tag) return { status: 304, data: null, headers: { etag: tag } };
+        return { status: 200, data: inside.map(([p, f]) => ({ type: 'file', name: p.split('/').pop(), path: p, sha: f.sha })), headers: { etag: tag } };
+      }
       if (!now) return no(404, 'Not Found');
       let give = now;
       if (gh.slow > 0 && old.has(file) && !at) {
@@ -121,6 +128,12 @@ export function fakeGitHub({ isPrivate = true, login = 'someone', repo = 'lam-gi
       return { status: 200, data: { content: encodeBase64(give.text), encoding: 'base64', size: give.text.length, sha: give.sha }, headers: { etag: tag } };
     }
     if (gh.readOnly) return no(403, 'Resource not accessible by personal access token');
+    if (method === 'DELETE') {
+      if (!now) return no(404, 'Not Found');
+      if (now.sha !== body.sha) return no(409, `${file} does not match ${body.sha}`);
+      files.delete(file);
+      return { status: 200, data: { content: null }, headers: {} };
+    }
     if (now && !body.sha) return no(422, 'Invalid request. "sha" wasn\'t supplied.');
     if ((now ? now.sha : undefined) !== body.sha) return no(409, `${file} does not match ${body.sha}`);
     const sha = gh.put(file, decodeBase64(body.content), body.message);

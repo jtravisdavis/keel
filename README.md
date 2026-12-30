@@ -65,8 +65,26 @@ The app needs a private repository named `lam-gi-data` and a fine-grained access
 | `finished-2026.csv` and so on | Tasks finished more than two weeks ago, moved out in batches so the sheet stays quick. |
 | `settings.json` | Work hours, work days, the extra words that mean personal, and the burst and deep-work lengths. |
 | `copied-from-todoist.json` | When the tasks were copied out of Todoist, and which ones, so none is copied twice. |
+| `inbox/` | Thoughts from the brain dump page that the app has not taken in yet, one small file each. Usually empty or not there. |
 
 The files can be edited by hand on GitHub. A row typed in needs only a title; the app gives it an id. Dates like 12/31/2026 and times like 9am are understood, and words the app cannot use in a cell are moved to the notes of that task. Columns you add are kept. When a settings change is made on two devices, the later one wins. Tokens and keys are never written to the repository.
+
+## The brain dump page
+
+`dump/` is a second app at its own address (`/keel/dump/`) with an icon of its own, for a phone that should only put thoughts in. It is Home and nothing else: a blank page, one button that listens or saves, and one line that says whether the thought is safe. There is no list, no arrow, no other page and no link to the app.
+
+**Set up a phone.** Open the address in Safari, tap ••• and Share (on an older iPhone, Share at the bottom), then Add to Home Screen, and open it from the new icon. Follow "Create a token on GitHub", give it access to `lam-gi-data` only, and paste it. An icon on the Home Screen has a memory of its own, so a token pasted in Safari does not count there.
+
+**What happens to a thought.** It is kept on the phone first. Then it goes to the folder `inbox/` of `lam-gi-data` as one small file (commit `dump: 1 thought`), and leaves the phone once GitHub has it. Without a connection it waits on the phone and goes out when the page is open and online. The app, on any device where it is open and in sight, looks in that folder at every sync, once a minute. It puts the thought on the list, takes the file away (commit `dump: taken in`) and sorts it with Claude like any other. A day like "tomorrow" counts from the day it was written. Cut off halfway, the next sync finishes the job, and two devices that do it at once still make one task. Home never speaks of a thought from the phone; if Claude has a question about one, it waits on Now. If thoughts cannot be brought in, the Ledger says so.
+
+**What the phone can reach.** The page never asks for the list, the settings or the inbox, never shows or stores any of it, and holds no Claude key. Its own rules let it talk to GitHub and to nothing else. But GitHub has no kind of token that can only add files: whoever gets the token out of the phone can read and change everything in `lam-gi-data`. So give the phone a token of its own. To cut it off, delete that token on GitHub under Settings, Developer settings, Personal access tokens, Fine-grained tokens. The other devices keep working, and thoughts still waiting on the phone stay there until it gets a new one.
+
+**Known limits.**
+
+- Thoughts are not on the list until the app has been open somewhere.
+- Voice in web apps on an iPhone depends on the iOS version, and in some it starts and hears nothing. The page then says so after 10 seconds. The microphone on the keyboard is not affected by this.
+- Half a thought that was not saved is still in the box the next time the page is opened, so that it is not lost.
+- `dump/` uses `css/app.css`, `js/inbox.js` and `js/github.js` of the app. A change to one of them, or to a file of the page, needs a new `VERSION` in `dump/sw.js`; a test says which.
 
 ## Moving out of Todoist
 

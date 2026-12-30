@@ -239,6 +239,7 @@ export function sortRequest(entry, { rows, lessons = [], today, now = new Date()
   const others = new Map([...rows].filter(([id]) => id !== entry.taskId));
   const { system, refs } = context(SORT_INSTRUCTIONS, others, { lessons, today, now, settings, zone }, `\n\nHow full the days are. ${howFull(others, today)}`);
   const lines = [`They ${entry.via === 'voice' ? 'said this out loud, so some words may be misheard' : 'typed'}:`, entry.said];
+  if (entry.on && entry.on !== today) lines.push('', `They wrote this down on ${weekdayName(entry.on)}, ${entry.on}. A day they name, such as “tomorrow”, counts from that day.`);
   if (entry.side) lines.push('', `They marked it as ${entry.side} themselves.`);
   if (entry.asked) lines.push('', `You asked: ${entry.asked}`);
   if (entry.answer) lines.push('', `${entry.asked ? 'They answered' : 'You filed it, and they corrected you'}: ${entry.answer}`);
@@ -366,6 +367,26 @@ export function placeText(row, today, { shown = false } = {}) {
   return row.thought ? `${sideName(row.area)}, a thought to look at ${day}` : `${sideName(row.area)}, ${day}`;
 }
 
+/**
+ * What was put down, as a plain task that can be saved at once, before anything is known about it. Or null when there
+ * is nothing in it. saidOn: the day it was said, when that is not today. A day named then can have passed by now, and
+ * such a day is nobody's promise.
+ */
+export function asTask(said, { today, saidOn = today, side }) {
+  const words = String(said || '').trim();
+  const short = oneLine(words).length <= TITLE_MOST;
+  const parsed = parseCapture(words, saidOn, side);
+  if (!parsed.content) return null;
+  const theirs = parsed.named && parsed.day >= today; // a day they typed is theirs, today included
+  return {
+    content: short ? parsed.content : clip(oneLine(words), 120),
+    description: short ? '' : words,
+    labels: [parsed.area],
+    day: theirs ? parsed.day : today,
+    fixed: theirs,
+  };
+}
+
 // What a correction by hand teaches, in a sentence the person can read and Claude can use.
 function lessonFrom(said, was, now, today) {
   const bits = [];
@@ -472,22 +493,26 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
   function capture(said, { via = 'typed', marked = null } = {}) {
     const words = String(said || '').trim();
     if (!words) return null;
-    const { today } = view();
-    const short = oneLine(words).length <= TITLE_MOST;
-    const parsed = parseCapture(words, today, marked || side());
-    if (!parsed.content) return null;
-    const taskId = store.add({
-      content: short ? parsed.content : clip(oneLine(words), 120),
-      description: short ? '' : words,
-      labels: [parsed.area],
-      day: parsed.day,
-      fixed: parsed.named, // a day they typed is theirs, today included
-    });
+    const task = asTask(words, { today: view().today, side: marked || side() });
+    if (!task) return null;
+    const taskId = store.add(task);
     const entry = { id: taskId, owner: me, taskId, said: words, via, side: marked, at: Date.now(), state: 'new', mark: mark(store.item(taskId)) };
     entries.push(entry);
     changed();
     run();
     return entry;
+  }
+
+  /**
+   * A thought from the brain dump page. The store has put it on the list, and this device is the one to sort it, as if
+   * it was put down here. `phone` keeps Home from speaking of it: nobody here has just said it.
+   */
+  function arrive({ id, said, via = 'typed', day = null }) {
+    const item = taskNow(id);
+    if (!item || (item.at && item.at.on) || find(id)) return;
+    entries.push({ id, owner: me, taskId: id, said, via, side: null, on: day, phone: true, at: Date.now(), state: 'new', mark: mark(item) });
+    changed();
+    if (going) run();
   }
 
   const drop = (item, label) => {
@@ -958,6 +983,7 @@ export function createSorter({ assistant, store, view, side, storage = globalThi
 
   return {
     capture,
+    arrive,
     run,
     findStep,
     smaller,
