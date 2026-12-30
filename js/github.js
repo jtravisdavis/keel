@@ -5,15 +5,10 @@ const API = 'https://api.github.com';
 const CFG_KEY = 'keel.gh.v1';
 
 export const DEFAULT_REPO = 'lam-gi-data';
-export const TOKEN_URL =
-  'https://github.com/settings/personal-access-tokens/new?' +
-  new URLSearchParams({
-    // Plain letters only: GitHub's token form is not known to accept accented names.
-    name: 'Lam Gi',
-    description: `Lets the Lam Gi app read and write the private ${DEFAULT_REPO} repository.`,
-    expires_in: '366',
-    contents: 'write',
-  });
+/** GitHub's form for a new token, filled in. Plain letters only: it is not known to accept accented names. */
+export const tokenUrl = (name, description) =>
+  `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({ name, description, expires_in: '366', contents: 'write' })}`;
+export const TOKEN_URL = tokenUrl('Lam Gi', `Lets the Lam Gi app read and write the private ${DEFAULT_REPO} repository.`);
 
 export function encodeBase64(text) {
   const bytes = new TextEncoder().encode(text);
@@ -181,6 +176,32 @@ export function createFiles(cfg, { fetch = globalFetch, timeoutMs } = {}) {
         throw new GitHubError('refused', `GitHub did not send the text of ${path}`);
       }
       return { text: decodeBase64(f.content), sha: f.sha, etag: answer.etag };
+    },
+
+    /** The files in one folder as { files: [{ name, path, sha }], etag }, or { same: true } when nothing changed since `etag`. No folder is an empty one. */
+    async list(path, { etag } = {}) {
+      let answer;
+      try {
+        answer = await call(`${at(path)}?ref=${encodeURIComponent(cfg.branch)}`, { ...opts, etag });
+      } catch (e) {
+        // Git keeps no empty folders, so the folder goes when its last file does. A repository without a first commit answers 409.
+        if (e.kind === 'missing' || (e.kind === 'conflict' && e.status === 409)) return { files: [], etag: null };
+        throw e;
+      }
+      if (answer.same) return { same: true };
+      if (!Array.isArray(answer.data)) throw new GitHubError('refused', `GitHub did not send the list of ${path}`);
+      return { files: answer.data.filter((f) => f.type === 'file').map(({ name, path: where, sha }) => ({ name, path: where, sha })), etag: answer.etag };
+    },
+
+    /** Take a file away, but only when it still is the version `sha`. True when this call did it, false when it was gone already. */
+    async remove(path, sha, { message } = {}) {
+      try {
+        await call(at(path), { ...opts, method: 'DELETE', body: { message: message || `app: remove ${path}`, sha, branch: cfg.branch } });
+        return true;
+      } catch (e) {
+        if (e.kind === 'missing') return false;
+        throw e;
+      }
     },
 
     /**

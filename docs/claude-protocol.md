@@ -10,6 +10,7 @@ Làm Gì keeps its tasks in `tasks.csv`, in the private repository `lam-gi-data`
 4. Use a real CSV reader and writer. Titles and notes hold commas, quotes and line breaks.
 5. Never remove a row. To retire a task, set Status to `dropped` and Finished to the time.
 6. Never put the sheet, or anything from it, in a public repository.
+7. Leave the folder `inbox/` alone. It holds thoughts from the brain dump page that the app has not taken in yet: the app puts each one in the sheet and then deletes its file. A thought that is still there is not lost and not yet a task.
 
 ## The columns
 

@@ -14,6 +14,7 @@ import { fromCsv, toCsv, project, inside, shelvable, SheetError } from './sheet.
 import { checkToken, config, createFiles } from './github.js';
 import { readTodoist, rowsFromTodoist, opsFromWaiting, finishedInTodoist } from './todoist.js';
 import { createDemoFiles } from './demo.js';
+import { INBOX, inboxId, readThought } from './inbox.js';
 
 export const SHEET = 'tasks.csv';
 const COPIED = 'copied-from-todoist.json'; // when the tasks were copied, so that no device copies them again
@@ -49,8 +50,10 @@ const NO_SHEET = { text: null, sha: null, etag: null, lastSyncAt: null, lastEnd:
 // timeoutMs: how long one request may take before it is given up on and counted as no connection.
 // settleMs: the pause after a change, so that quick taps go out together as one new version of the sheet.
 // away: says whether the app is out of sight right now (put away, or behind another app).
+// intake: what to do with a thought from the brain dump page: task(thought) makes a plain task of it,
+//   arrived(thought) hears of it once it is in the sheet and this device is the one to sort it.
 const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
-export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, settleMs = 300, away = hidden, now = () => new Date(), fetch, storage = globalThis.localStorage }) {
+export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, settleMs = 300, away = hidden, intake = null, now = () => new Date(), fetch, storage = globalThis.localStorage }) {
   const read = (key, fallback) => {
     try {
       const raw = storage.getItem(key);
@@ -462,6 +465,60 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
     saveTodoist();
   }
 
+  // ----- thoughts from the brain dump page -----
+
+  // Each one is a small file of its own in a folder of the repository, see inbox.js. It is put on the list first, and
+  // its file is taken away only when it is in the sheet: cut off in between, the same is done again with the same
+  // result, because the task has the name of the file. Taking the file away also says who sorts the thought. Two
+  // devices can both put it on the list, which is one task, but only one of them can take its file away.
+  let inbox = { etag: null, files: [] };
+  let inboxProblem = ''; // why thoughts could not be brought in the last time. Shown in the Ledger
+  const thoughts = new Map(); // what was read of them, until they are in
+
+  async function readOne(file) {
+    const got = await mine(files.read(file.path));
+    if (got) thoughts.set(file.id, readThought(got.text, now()));
+    return thoughts.get(file.id) || null;
+  }
+
+  async function takeAway(file) {
+    for (let tries = 0; ; tries += 1) {
+      try {
+        return await mine(files.remove(file.path, file.sha, { message: 'dump: taken in' }));
+      } catch (err) {
+        // Something else was saved in the repository at that very moment.
+        if (err.kind !== 'conflict' || tries >= 2) throw err;
+        await wait(400 * (tries + 1));
+      }
+    }
+  }
+
+  async function takeIn() {
+    if (!intake || demo) return;
+    try {
+      const got = await mine(files.list(INBOX, { etag: inbox.etag }));
+      if (!got.same) inbox = { etag: got.etag, files: got.files.map((f) => ({ ...f, id: inboxId(f) })).filter((f) => f.id) };
+      for (const file of [...inbox.files]) {
+        const thought = thoughts.get(file.id) || (await readOne(file));
+        if (base.has(file.id)) {
+          const first = await takeAway(file);
+          inbox.files = inbox.files.filter((f) => f !== file);
+          thoughts.delete(file.id);
+          if (first && thought) intake.arrived({ ...thought, id: file.id });
+        } else if (thought && !view.has(file.id)) {
+          const task = intake.task(thought);
+          // Sent by the sync that is running, which then comes back here for the file.
+          if (task) queue({ kind: 'add', id: file.id, createdAt: thought.at, today: dayString(now()), label: `From your phone: "${task.content}"`, args: argsOf(task) });
+        }
+      }
+      inboxProblem = '';
+    } catch (err) {
+      if (err instanceof Stale) throw err;
+      // The list itself is fine. What did not come in is still in its file, and the next sync looks again.
+      if (!err.passing && err.kind !== 'conflict') inboxProblem = err.message || 'Something went wrong';
+    }
+  }
+
   // ----- waiting changes -----
 
   function queue(op) {
@@ -546,6 +603,7 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
           if (!leaving && !away()) {
             await copyFromTodoist({ force: fullPass });
             await shelve();
+            await takeIn();
           }
         } while (again || outbox.length);
         retryOff();
@@ -575,6 +633,9 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
   /** Let go of the list in memory. */
   function forgetAll() {
     epoch += 1;
+    inbox = { etag: null, files: [] };
+    inboxProblem = '';
+    thoughts.clear();
     retryOff();
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -592,6 +653,19 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
   }
 
   // ----- public actions -----
+
+  /** A new task, as the change that adds it carries it. */
+  function argsOf({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, at = null, why = '', fixed = false, step = '', stepMinutes = 0, bundle = '', parentId = null, order = 0 }) {
+    const args = { content, description, labels, at, why, due: day ? { date: time ? `${day}T${time}:00` : day, string: repeat || '', is_recurring: Boolean(repeat) } : null };
+    if (minutes) args.duration = { amount: minutes, unit: 'minute' };
+    if (deadline) args.deadline = { date: deadline };
+    if (step) Object.assign(args, { step, step_minutes: stepMinutes });
+    if (bundle) args.bundle = bundle;
+    if (fixed) args.fixed = true;
+    if (parentId) args.parent_id = parentId;
+    if (order) args.child_order = order;
+    return args;
+  }
 
   const isOpen = (t) => t && t.status === 'open';
   const item = (id) => (isOpen(view.get(id)) ? view.get(id) : null);
@@ -641,6 +715,10 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
     },
     get sheetUrl() {
       return cfg ? `https://github.com/${cfg.owner}/${cfg.repo}/blob/${cfg.branch}/${SHEET}` : '';
+    },
+    /** Thoughts from the brain dump page that are not on the list yet, and why, when something is wrong. */
+    get inbox() {
+      return { waiting: inbox.files.length, problem: inboxProblem };
     },
     /** This device still has the Todoist key and copies from there: { problem }, or null. */
     get todoist() {
@@ -760,17 +838,9 @@ export function createStore({ onChange, retryDelays = [], timeoutMs = 25000, set
       refresh();
     },
 
-    add({ content, description = '', labels = [], day, time = null, repeat = '', minutes = 0, deadline = null, at = null, why = '', fixed = false, step = '', stepMinutes = 0, bundle = '', parentId = null, order = 0 }) {
+    add(task) {
       const id = `t-${uuid()}`;
-      const args = { content, description, labels, at, why, due: day ? { date: time ? `${day}T${time}:00` : day, string: repeat || '', is_recurring: Boolean(repeat) } : null };
-      if (minutes) args.duration = { amount: minutes, unit: 'minute' };
-      if (deadline) args.deadline = { date: deadline };
-      if (step) Object.assign(args, { step, step_minutes: stepMinutes });
-      if (bundle) args.bundle = bundle;
-      if (fixed) args.fixed = true;
-      if (parentId) args.parent_id = parentId;
-      if (order) args.child_order = order;
-      enqueue({ kind: 'add', id, label: `Add "${content}"`, args });
+      enqueue({ kind: 'add', id, label: `Add "${task.content}"`, args: argsOf(task) });
       return id;
     },
 

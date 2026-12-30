@@ -4,10 +4,11 @@ import {
   FIND, ALONE, unfold, dayWords, dayMeaning, selectNow, selectWaiting, selectDeep, selectAhead, selectThoughts, selectUnclear, selectCarried, pillFor,
 } from './core.js';
 import { createStore } from './data.js';
+import { INBOX } from './inbox.js';
 import { createSync, cleanSettings } from './sync.js';
 import { config, DEFAULT_REPO, TOKEN_URL } from './github.js';
 import { createAssistant, resolveEdit, KEY_URL } from './assistant.js';
-import { createSorter, placeText } from './triage.js';
+import { asTask, createSorter, placeText } from './triage.js';
 import { afterDone, afterRest, asksWhy, freshMemory, pickCard, shownFace, stepOf, withTiny, withoutTiny, withoutSkips } from './card.js';
 import { IGNORED_MOST, SMALLER_MOST, afterAsk, afterOffer, askedBack, closes, freshUse, handLine, mayOffer, moveLine, twoMinutes } from './one.js';
 import { FIVE as FIVE_MS, before as stepBefore, calendarEvent, canHand, canPass, clockWords, handedWords, leftOf, placeFor, plain, planLink } from './move.js';
@@ -134,6 +135,11 @@ const store = createStore({
   // A sync that fails for a passing reason is tried again by itself after 5, 15 and 30 seconds,
   // then once a minute until it works.
   retryDelays: [5000, 15000, 30000, 60000],
+  // Thoughts from the brain dump page (dump/) go on the list, and are sorted like the ones put down here.
+  intake: {
+    task: ({ said, at, day }) => asTask(said, { today: dayString(new Date()), saidOn: day, side: autoMode(new Date(at), settings) }),
+    arrived: (thought) => sorter.arrive(thought),
+  },
 });
 
 // Tell Claude: the official SDK is large, so it is fetched the first time it is needed.
@@ -601,10 +607,13 @@ function handOver(id) {
   return Boolean(row) && canHand(row, model.rows) && store.hand(id);
 }
 
+// What was put down here, in this visit. Only that is spoken of: a thought that came in from the brain dump page is not.
+const putDownHere = (entry) => entry.at >= ui.since && !entry.phone;
+
 // Away from Home there is no receipt to read, so a short message says where the thought went.
 function sayFiled() {
   if (ui.view === 'home' || ui.view === 'one') return;
-  const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && e.at >= ui.since && !ui.told.has(e.id));
+  const entry = sorter.entries.find((e) => e.state === 'filed' && !e.seen && putDownHere(e) && !ui.told.has(e.id));
   if (!entry) return;
   ui.told.add(entry.id);
   const line = entry.lines[0];
@@ -1022,6 +1031,8 @@ function viewLedger() {
     </section>
 
     ${store.outboxCount ? `<section><h3>Waiting to send</h3><p>${plural(store.outboxCount, 'change')} saved on this device and not yet in the sheet. ${store.trouble && store.trouble.state === 'offline' ? 'They send when the connection returns.' : ''}</p></section>` : ''}
+
+    ${store.inbox.problem ? `<section id="inbox"><h3>Thoughts from your phone</h3><p>${store.inbox.waiting ? `${plural(store.inbox.waiting, 'thought')} from the brain dump page ${store.inbox.waiting === 1 ? 'is' : 'are'} not on your list yet` : 'The app could not look for new ones from the brain dump page'}. ${esc(store.inbox.problem.replace(/\.$/, ''))}. Nothing is lost: they stay in the folder ${esc(INBOX)} of your repository, and the app tries again once a minute.</p></section>` : ''}
 
     ${unplacedHtml()}
 
@@ -1841,10 +1852,10 @@ function changesHtml(list) {
 // One line, once a thought is saved and there is nothing left to say about it: a way to ask, in words that also work
 // when they are typed or said. It names no task. The first letter typed takes it away (see app.css).
 function offerHtml() {
-  const mine = sorter.entries.filter((e) => e.at >= ui.since);
+  const mine = sorter.entries.filter(putDownHere);
   if (!(mine.some((e) => !e.seen) || ui.closed) || ui.dumpError) return '';
   const busy = mine.some((e) => e.state === 'new') && assistant.hasKey && !sorter.trouble;
-  if (busy || mine.some((e) => e.state === 'asking') || sorter.changes.some((c) => c.entry.at >= ui.since)) return '';
+  if (busy || mine.some((e) => e.state === 'asking') || sorter.changes.some((c) => putDownHere(c.entry))) return '';
   if (ui.offered !== ui.since) {
     if (!mayOffer(use()) || !pickCard(model.rows, { mode: model.mode, today: model.today, memory: cardMemory() })) return '';
     if (document.visibilityState === 'visible') { // what nobody saw does not count
@@ -1860,7 +1871,7 @@ function offerHtml() {
 function homeAfter() {
   const parts = [];
   if (ui.closed) parts.push('<p class="home-note">It’s all kept.</p>');
-  const now = (e) => e.at >= ui.since;
+  const now = putDownHere;
   const waiting = sorter.waiting.filter(now);
   const n = waiting.length;
   if (n && !assistant.hasKey) {
@@ -2427,7 +2438,7 @@ function popQuestion() {
   if (document.visibilityState === 'hidden' || ui.view === 'one') return; // there it would be a second thing. It waits on Now
   if (ui.ask || ui.claude || ui.sheet || ui.sweep || ui.burst || ui.welcome || hearing || ui.dump.trim()) return;
   if ($('#capture') && $('#capture').value.trim()) return;
-  const entry = sorter.questions.find((e) => e.at >= ui.since && !ui.asked.has(e.id));
+  const entry = sorter.questions.find((e) => putDownHere(e) && !ui.asked.has(e.id));
   if (!entry) return;
   ui.asked.add(entry.id);
   ui.ask = entry.id;
