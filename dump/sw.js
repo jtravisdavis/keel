@@ -3,7 +3,7 @@
 //
 // VERSION carries a mark of what is in the files. When one of them changes, a test says what to write here
 // (tests/inbox.test.mjs). Phones fetch the new files the next time the page is opened, and use them the time after.
-const VERSION = 'lam-gi-dump-629bc599';
+const VERSION = 'lam-gi-dump-3e00f4d0';
 const FILES = [
   './', 'dump.js', 'listen.js', 'dump.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png',
   '../css/app.css', '../js/inbox.js', '../js/github.js',

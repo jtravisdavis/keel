@@ -883,9 +883,9 @@ body[data-view='home'], body[data-view='one'] { --bg: #FFFFFF; --surface: #FFFFF
   padding: 0.6rem 0 calc(1.6rem + env(safe-area-inset-bottom));
 }
 .kb-up .home-foot { padding-bottom: 0.85rem; }
-/* One small arrow at the right edge, pointing out to it: Home is the page on the far left, and the next one lies
-   there. It is only a sign: a tap on it is a tap on the page, and where there is no finger to swipe with it is not
-   there. */
+/* One small arrow at the right edge, pointing left, the way the finger goes: Home is the page on the far left, and the
+   finger pulls the next one in from that edge. It is only a sign: a tap on it is a tap on the page, and where there is
+   no finger to swipe with it is not there. */
 .swipe-hint {
   --beside: max(0px, (100vw - 44rem) / 2); /* on a wide screen Home stands in the middle, and the edge is further out */
   display: none;

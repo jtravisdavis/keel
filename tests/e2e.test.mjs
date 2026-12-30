@@ -3079,7 +3079,7 @@ test('which way was once learned from the first swipes is not read any more: a s
   assert.equal(new Set(seen).size, 1, 'the same pages and the same arrow, whatever is stored');
 });
 
-test('one small arrow at the right edge of Home points to the next page, and is only a sign', async () => {
+test('one small arrow at the right edge of Home points the way the finger goes to the next page, and is only a sign', async () => {
   for (const [width, height] of PHONES) {
     const api = fakeSheet();
     api.add('Book the venue', { day: day(0), labels: ['work'], at: AT });
@@ -3091,14 +3091,18 @@ test('one small arrow at the right edge of Home points to the next page, and is 
     assert.equal(await arrows.getAttribute('aria-hidden'), 'true');
     assert.equal(await page.locator('.tabs, .count, .pill').count(), 0, 'Home has nothing else: no row of pages, no count');
 
-    // At the right edge and pointing out to it, low on the screen, also with a keyboard of 300 px laid over the page.
+    // At the right edge and pointing left, low on the screen, also with a keyboard of 300 px laid over the page.
     const lies = async (bottom, wide = width, on = page) => {
       const a = await on.locator('.swipe-hint').evaluate((el) => {
         const { x, y, width: w, height: h } = el.getBoundingClientRect();
-        // The point of the arrow is drawn on the right; turned round it would be on the left.
-        return { x, y, width: w, height: h, way: Math.sign(new DOMMatrix(getComputedStyle(el).transform).a) };
+        // The barbs reach furthest up and down, and lie on the side it points to.
+        const path = el.querySelector('path');
+        const at = path.getScreenCTM();
+        const drawn = Array.from({ length: 101 }, (_, i) => path.getPointAtLength((path.getTotalLength() * i) / 100).matrixTransform(at));
+        const barb = drawn.reduce((top, point) => (point.y < top.y ? point : top));
+        return { x, y, width: w, height: h, way: Math.sign(barb.x - x - w / 2) };
       });
-      assert.equal(a.way, 1, 'it points right');
+      assert.equal(a.way, -1, 'it points left');
       const gap = wide - a.x - a.width;
       assert.ok(gap >= 4 && gap <= 16, `at the right edge of ${wide}: ${gap}`);
       assert.ok(a.width <= 24, 'small');
@@ -3138,12 +3142,12 @@ test('one small arrow at the right edge of Home points to the next page, and is 
     await page.tap('#home-go');
     await page.waitForSelector('#home-go[data-state="talk"]');
 
-    // The next page lies where it points: the finger pulls it in from there. The other way there is nothing.
+    // A finger that goes the way it points brings the next page. The other way there is nothing.
     const { swipe } = await finger(ctx, page);
-    await swipe(170, { x: width / 2, y: a.y });
+    await swipe(a.way * -170, { x: width / 2, y: a.y });
     assert.equal(await pageNow(page), 'home');
     assert.equal(await arrows.count(), 1);
-    await swipe(-170, { x: width / 2, y: a.y });
+    await swipe(a.way * 170, { x: width / 2, y: a.y });
     assert.equal(await pageNow(page), 'one');
     assert.equal(await arrows.count(), 0, 'on Home only');
     assert.deepEqual(errors, []);
